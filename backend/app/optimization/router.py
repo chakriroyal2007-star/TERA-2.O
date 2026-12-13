@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select, func, and_, or_, delete
 from app.db import get_db
+from app.config import settings
 from app.security import current, roles
 from app.models import (
     Incident,
@@ -153,6 +154,7 @@ async def run_ambulance_allocation(
         incidents=pending_incidents,
         ambulances=available_ambulances,
         weights=_CURRENT_WEIGHTS,
+        db=db,
     )
 
     exec_ms = round((time.perf_counter() - t_start) * 1000, 2)
@@ -357,6 +359,8 @@ async def load_emergency_simulation(
     user=Depends(roles("operator", "admin")),
 ):
     """Seeds the reproducible 5-incident research demonstration scenario into database."""
+    if not settings().testing:
+        raise HTTPException(404, "Simulation is available only in isolated testing")
     now_dt = datetime.now(timezone.utc)
     org = db.scalar(select(Organization).order_by(Organization.created_at).limit(1))
     if not org:
@@ -495,6 +499,8 @@ async def reset_emergency_simulation(
     user=Depends(roles("operator", "admin")),
 ):
     """Safely resets demonstration records (tagged with DEMO-) without modifying production data."""
+    if not settings().testing:
+        raise HTTPException(404, "Simulation is available only in isolated testing")
     # Find demo incidents
     demo_incidents = db.scalars(select(Incident).where(Incident.case_id.like("DEMO-%"))).all()
     demo_ids = [i.id for i in demo_incidents]

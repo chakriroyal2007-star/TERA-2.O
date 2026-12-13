@@ -20,21 +20,6 @@ from .optimization.router import router as optimization_router
 app = FastAPI(title="TERA coordination API", version="2.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 
-@app.on_event("startup")
-def startup_event():
-    import os
-    if os.environ.get("TESTING") == "true":
-        return
-    try:
-        from .db import engine, Base, SessionLocal
-        from .bootstrap import bootstrap_defaults
-        Base.metadata.create_all(engine)
-        with SessionLocal() as db:
-            bootstrap_defaults(db)
-    except Exception as e:
-        print("Startup bootstrap warning:", e)
-
-
 # CORS setup
 cors_origins_list = [o.strip() for o in settings().cors_origins.split(",") if o.strip()]
 if settings().public_url not in cors_origins_list:

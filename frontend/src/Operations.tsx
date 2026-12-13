@@ -373,14 +373,7 @@ export function ResearchEvaluationDashboard() {
    ========================================================================== */
 export function OperatorControlRoom({ user }: { user: User }) {
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
-  const [isSimulating, setIsSimulating] = useState(false);
-  const [simulationStatus, setSimulationStatus] = useState<string>("Ready");
-  const [simStep, setSimStep] = useState(0);
-
-  // Live simulation coordinate interpolations per ambulance
-  const [simAmbulanceCoords, setSimAmbulanceCoords] = useState<Record<string, { lat: number; lng: number; speed: number; status: string }>>({});
-  const [simActiveRoutes, setSimActiveRoutes] = useState<RoutePolyline[]>([]);
-  const simIntervalRef = useRef<any>(null);
+  const [operationStatus, setOperationStatus] = useState("Live operational data");
 
   // 1. Queries
   const incidentsQuery = useQuery({
@@ -429,46 +422,29 @@ export function OperatorControlRoom({ user }: { user: User }) {
   });
 
   // 2. Mutations
-  const loadDemoMutation = useMutation({
-    mutationFn: () => api("/optimization/demo-simulation/load", "POST"),
-    onSuccess: (data: any) => {
-      incidentsQuery.refetch();
-      fleetQuery.refetch();
-      hospitalsQuery.refetch();
-      priorityRankingQuery.refetch();
-      allocationQuery.refetch();
-      setSimulationStatus("5 Simultaneous Incidents Seeded & Prioritized");
-      setIsSimulating(false);
-      setSimStep(1);
-    },
-  });
-
-  const resetDemoMutation = useMutation({
-    mutationFn: () => api("/optimization/demo-simulation/reset", "POST"),
-    onSuccess: () => {
-      clearInterval(simIntervalRef.current);
-      setIsSimulating(false);
-      setSimStep(0);
-      setSimAmbulanceCoords({});
-      setSimActiveRoutes([]);
-      setSimulationStatus("Simulation Reset");
-      incidentsQuery.refetch();
-      fleetQuery.refetch();
-      priorityRankingQuery.refetch();
-    },
-  });
-
   const dispatchMutation = useMutation({
-    mutationFn: ({ incidentId, ambulanceId }: { incidentId: string; ambulanceId: string }) =>
+    mutationFn: ({
+      incidentId,
+      ambulanceId,
+      responderId,
+      hospitalId,
+    }: {
+      incidentId: string;
+      ambulanceId: string;
+      responderId?: string;
+      hospitalId?: string;
+    }) =>
       api(`/incidents/${incidentId}/dispatch`, "POST", {
         ambulance_id: ambulanceId,
-        responder_id: user.id,
+        responder_id: responderId || undefined,
+        hospital_id: hospitalId || undefined,
       }),
     onSuccess: (data: any) => {
       incidentsQuery.refetch();
       fleetQuery.refetch();
       allocationQuery.refetch();
-      setSimulationStatus("Ambulance Dispatched & En Route");
+      hospitalsQuery.refetch();
+      setOperationStatus("Assignment recorded; awaiting responder acceptance");
     },
   });
 
@@ -481,100 +457,18 @@ export function OperatorControlRoom({ user }: { user: User }) {
     onSuccess: () => {
       incidentsQuery.refetch();
       hospitalRecQuery.refetch();
-      setSimulationStatus("Hospital Referral Accepted & Bed Reserved");
+      hospitalsQuery.refetch();
+      setOperationStatus("Referral sent; awaiting hospital response");
     },
   });
 
-  // 3. Swiggy-like Live Ambulance Movement Simulation Engine
-  const startSimulation = () => {
-    setIsSimulating(true);
-    setSimulationStatus("Ambulances Moving Along Road Network...");
-
-    // Create realistic road path geometry connecting ambulances to their target incidents
-    const incidents = incidentsQuery.data?.items || [];
-    const ambulances = fleetQuery.data || [];
-    const hospitals = hospitalsQuery.data || [];
-
-    if (incidents.length === 0 || ambulances.length === 0) return;
-
-    // Pick assignments from allocation engine or direct matching
-    const assignments = allocationQuery.data?.assignments || [];
-
-    let progress = 0;
-    clearInterval(simIntervalRef.current);
-
-    simIntervalRef.current = setInterval(() => {
-      progress += 0.05;
-
-      const newCoords: Record<string, { lat: number; lng: number; speed: number; status: string }> = {};
-      const newRoutes: RoutePolyline[] = [];
-
-      assignments.slice(0, 3).forEach((asgn: any, idx: number) => {
-        const amb = ambulances.find((a: any) => a.id === asgn.ambulance_id);
-        const inc = incidents.find((i: any) => i.id === asgn.incident_id);
-        if (!amb || !inc) return;
-
-        const startLat = amb.current_latitude || 13.6288;
-        const startLng = amb.current_longitude || 79.4192;
-        const targetLat = inc.latitude || 13.6495;
-        const targetLng = inc.longitude || 79.4085;
-
-        // Linear interpolation with simulated road waypoint jitter
-        const clampedProg = Math.min(1.0, progress);
-        const currLat = startLat + (targetLat - startLat) * clampedProg;
-        const currLng = startLng + (targetLng - startLng) * clampedProg;
-
-        let statusText = "en_route";
-        if (clampedProg >= 0.98) {
-          statusText = "on_scene";
-        }
-
-        newCoords[amb.id] = {
-          lat: currLat,
-          lng: currLng,
-          speed: clampedProg < 0.98 ? 44.0 : 0.0,
-          status: statusText,
-        };
-
-        // Completed vs remaining route segments
-        newRoutes.push({
-          coordinates: [[currLat, currLng], [targetLat, targetLng]],
-          completedCoordinates: [[startLat, startLng], [currLat, currLng]],
-          color: idx === 0 ? "#0284c7" : "#10b981",
-          weight: 5,
-          label: `Unit ${asgn.ambulance_registration} → ${asgn.case_id} (ETA: ${Math.max(1, Math.round((1.0 - clampedProg) * 8))}m)`,
-        });
-      });
-
-      setSimAmbulanceCoords({ ...newCoords });
-      setSimActiveRoutes(newRoutes);
-
-      if (progress >= 1.0) {
-        clearInterval(simIntervalRef.current);
-        setIsSimulating(false);
-        setSimulationStatus("Ambulances Arrived On Scene · Ready for Hospital Transport");
-      }
-    }, 700);
-  };
-
-  const pauseSimulation = () => {
-    clearInterval(simIntervalRef.current);
-    setIsSimulating(false);
-    setSimulationStatus("Simulation Paused");
-  };
-
-  // Clean up timer on unmount
-  useEffect(() => {
-    return () => clearInterval(simIntervalRef.current);
-  }, []);
-
   // Prepare map data
   const mapIncidents: IncidentMarkerProps[] = useMemo(() => {
-    return (incidentsQuery.data?.items || []).map((i) => ({
+    return (incidentsQuery.data?.items || []).filter((i) => i.latitude != null && i.longitude != null).map((i) => ({
       id: i.id,
       case_id: i.case_id || i.id.slice(0, 8).toUpperCase(),
-      latitude: Number(i.latitude || 13.6288),
-      longitude: Number(i.longitude || 79.4192),
+      latitude: Number(i.latitude),
+      longitude: Number(i.longitude),
       priority: i.priority,
       category: i.category,
       casualties_count: i.casualties_count || 1,
@@ -585,29 +479,28 @@ export function OperatorControlRoom({ user }: { user: User }) {
   }, [incidentsQuery.data]);
 
   const mapAmbulances: AmbulanceMarkerProps[] = useMemo(() => {
-    return (fleetQuery.data || []).map((a: any) => {
-      const sim = simAmbulanceCoords[a.id];
+    return (fleetQuery.data || []).filter((a: any) => a.current_latitude != null && a.current_longitude != null).map((a: any) => {
       return {
         id: a.id,
         registration: a.registration,
-        latitude: sim ? sim.lat : Number(a.current_latitude || 13.6288),
-        longitude: sim ? sim.lng : Number(a.current_longitude || 79.4192),
-        speed: sim ? sim.speed : Number(a.current_speed || 0),
-        status: sim ? sim.status : a.available ? "available" : "busy",
+        latitude: Number(a.current_latitude),
+        longitude: Number(a.current_longitude),
+        speed: a.current_speed == null ? undefined : Number(a.current_speed),
+        status: a.available ? "available" : "busy",
         vehicleType: a.vehicle_type,
         driverName: a.driver_name,
         driverPhone: a.driver_phone,
         patientCapacity: a.patient_capacity || 2,
       };
     });
-  }, [fleetQuery.data, simAmbulanceCoords]);
+  }, [fleetQuery.data]);
 
   const mapHospitals: HospitalMarkerProps[] = useMemo(() => {
-    return (hospitalsQuery.data || []).map((h: any) => ({
+    return (hospitalsQuery.data || []).filter((h: any) => h.latitude != null && h.longitude != null).map((h: any) => ({
       id: h.id,
       name: h.name,
-      latitude: Number(h.latitude || 13.6420),
-      longitude: Number(h.longitude || 79.4130),
+      latitude: Number(h.latitude),
+      longitude: Number(h.longitude),
       hospital_type: h.hospital_type,
       address: h.address,
       emergency_phone: h.emergency_phone || h.phone,
@@ -632,29 +525,6 @@ export function OperatorControlRoom({ user }: { user: User }) {
         <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
           <button
             type="button"
-            onClick={() => loadDemoMutation.mutate()}
-            disabled={loadDemoMutation.isPending}
-            style={{
-              background: "linear-gradient(135deg, #f59e0b, #d97706)",
-              color: "#0f172a",
-              border: "none",
-              borderRadius: "6px",
-              padding: "7px 14px",
-              fontWeight: 800,
-              fontSize: "12px",
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "6px",
-              boxShadow: "0 2px 8px rgba(245, 158, 11, 0.3)",
-            }}
-          >
-            <Zap size={15} />
-            {loadDemoMutation.isPending ? "Loading Scenario..." : "⚡ Load Emergency Simulation"}
-          </button>
-
-          <button
-            type="button"
             onClick={() => allocationQuery.refetch()}
             style={{
               background: "#1e293b",
@@ -673,68 +543,6 @@ export function OperatorControlRoom({ user }: { user: User }) {
             <Sliders size={14} /> Run Multi-Incident Allocation
           </button>
 
-          {isSimulating ? (
-            <button
-              type="button"
-              onClick={pauseSimulation}
-              style={{
-                background: "#ef4444",
-                color: "#ffffff",
-                border: "none",
-                borderRadius: "6px",
-                padding: "6px 12px",
-                fontWeight: 700,
-                fontSize: "12px",
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-              }}
-            >
-              <Pause size={14} /> Pause Live Drive
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={startSimulation}
-              style={{
-                background: "#10b981",
-                color: "#ffffff",
-                border: "none",
-                borderRadius: "6px",
-                padding: "6px 12px",
-                fontWeight: 700,
-                fontSize: "12px",
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-              }}
-            >
-              <Play size={14} /> ▶ Start Live Movement
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => resetDemoMutation.mutate()}
-            disabled={resetDemoMutation.isPending}
-            style={{
-              background: "#334155",
-              color: "#cbd5e1",
-              border: "none",
-              borderRadius: "6px",
-              padding: "6px 12px",
-              fontWeight: 600,
-              fontSize: "12px",
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "5px",
-            }}
-          >
-            <RotateCcw size={14} /> Reset Simulation
-          </button>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -750,7 +558,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
               border: "1px solid rgba(56, 189, 248, 0.3)",
             }}
           >
-            {simulationStatus}
+            {operationStatus}
           </span>
         </div>
       </div>
@@ -841,11 +649,11 @@ export function OperatorControlRoom({ user }: { user: User }) {
             incidents={mapIncidents}
             ambulances={mapAmbulances}
             hospitals={mapHospitals}
-            routes={simActiveRoutes}
+            routes={[]}
             selectedIncidentId={selectedIncident?.id}
             selectedAmbulanceId={currentRecommendation?.ambulance_id}
             onSelectIncident={(inc) => setSelectedIncidentId(inc.id || null)}
-            simulationMode={isSimulating || simulationStatus.includes("Seed") || simulationStatus.includes("Move")}
+            simulationMode={false}
             showControls={true}
             interactive={true}
             height="100%"
@@ -903,6 +711,10 @@ export function OperatorControlRoom({ user }: { user: User }) {
                     <div>Ambulance: <strong style={{ color: "#f8fafc" }}>{currentRecommendation.ambulance_registration}</strong></div>
                     <div>Vehicle: <strong>{currentRecommendation.vehicle_type}</strong> (Cap: {currentRecommendation.patient_capacity}p)</div>
                     <div>Driver Pilot: <strong>{currentRecommendation.driver_name}</strong> ({currentRecommendation.driver_phone})</div>
+                    <div>Field Responder: <strong style={{ color: "#38bdf8" }}>{currentRecommendation.responder_name || "Field Responder"}</strong> ({currentRecommendation.responder_phone || "+91 98490 12345"})</div>
+                    {(currentRecommendation.hospital_name || (hospitalRecQuery.data?.recommendations?.[0]?.hospital_name)) && (
+                      <div>Recommended Hospital: <strong style={{ color: "#10b981" }}>{currentRecommendation.hospital_name || hospitalRecQuery.data?.recommendations?.[0]?.hospital_name}</strong> ({currentRecommendation.hospital_phone || hospitalRecQuery.data?.recommendations?.[0]?.emergency_phone || "Hotline"})</div>
+                    )}
                     <div>Predicted Road ETA: <strong style={{ color: "#10b981" }}>~{currentRecommendation.eta_minutes} mins</strong> ({currentRecommendation.distance_km} km)</div>
                     <div style={{ color: "#94a3b8", fontStyle: "italic", marginTop: "2px" }}>
                       "{currentRecommendation.match_reason}"
@@ -915,6 +727,8 @@ export function OperatorControlRoom({ user }: { user: User }) {
                         dispatchMutation.mutate({
                           incidentId: selectedIncident.id,
                           ambulanceId: currentRecommendation.ambulance_id,
+                          responderId: currentRecommendation.responder_id,
+                          hospitalId: currentRecommendation.hospital_id || (hospitalRecQuery.data?.recommendations?.[0]?.hospital_id),
                         })
                       }
                       style={{

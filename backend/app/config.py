@@ -75,13 +75,15 @@ class Settings(BaseSettings):
 def settings():
     s = Settings()
     if os.getenv("VERCEL"):
-        if "@postgres" in s.database_url or "localhost" in s.database_url:
-            s.database_url = "sqlite:////tmp/tera.db"
+        if s.environment != "production":
+            raise RuntimeError("Vercel deployment requires ENVIRONMENT=production")
         if not s.public_url or "localhost" in s.public_url:
             s.public_url = "https://tera-2-0.vercel.app"
     if len(s.secret_key) < 32:
         raise RuntimeError("SECRET_KEY must contain at least 32 characters")
     if s.environment == "production":
+        if not s.database_url.startswith(("postgresql://", "postgresql+psycopg://")) or "@postgres" in s.database_url or "localhost" in s.database_url:
+            raise RuntimeError("Production requires a persistent external PostgreSQL DATABASE_URL")
         if not s.cookie_secure or not s.public_url.startswith("https://"):
             raise RuntimeError("Production requires HTTPS and secure cookies")
         if s.dev_mode:
