@@ -157,7 +157,7 @@ def test_administrator_resource_crud_and_empty_analytics(client, staff, authenti
     cap = admin.post("/api/v1/capacities", json={"department_id": dep.json()["id"], "kind": "icu", "total": 4})
     assert cap.status_code == 201
     assert admin.patch("/api/v1/capacities/" + cap.json()["id"], json={"total": 4, "occupied": 2}).status_code == 200
-    fleet = admin.post("/api/v1/ambulances", json={"organization_id": org_id, "registration": "NEW-FIXTURE-002"})
+    fleet = admin.post("/api/v1/ambulances", json={"organization_id": org_id, "registration": "NEW-FIXTURE-002", "vehicle_type": "Basic Life Support (BLS)", "patient_capacity": 1, "operating_region": "Test City", "vehicle_document_ref": "private/test/vehicle-002"})
     assert fleet.status_code == 201
     assert admin.patch("/api/v1/ambulances/" + fleet.json()["id"], json={"active": False}).status_code == 200
     analytics = admin.get("/api/v1/analytics")

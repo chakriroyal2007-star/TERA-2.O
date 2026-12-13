@@ -243,6 +243,8 @@ class SetHospitalRequest(BaseModel):
 
 @router.post("/set-hospital")
 def set_hospital(data: SetHospitalRequest, user=Depends(current), db=Depends(get_db)):
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators may assign hospital access")
     if data.hospital_id:
         h = db.get(Hospital, data.hospital_id)
         if not h:

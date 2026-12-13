@@ -77,6 +77,11 @@ def test_hospital_onboarding_and_referral_lifecycle(client, staff, authenticated
     assert res.status_code == 200, res.text
     hosp_data = res.json()["hospital"]
     assert hosp_data["name"] == "Apollo Multi-Speciality Emergency Hospital"
+    assert hosp_data["verification_status"] == "Submitted"
+    approval = operator.post(f"/api/v1/admin/hospitals/{hosp_data['id']}/verify?action=approve")
+    assert approval.status_code == 403
+    admin = authenticated("admin")
+    assert admin.post(f"/api/v1/admin/hospitals/{hosp_data['id']}/verify?action=approve").status_code == 200
 
     # Verify updated profile
     prof2 = hospital_client.get("/api/v1/hospital/profile").json()

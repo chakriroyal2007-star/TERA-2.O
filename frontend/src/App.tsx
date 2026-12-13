@@ -277,6 +277,10 @@ function Shell() {
                     <Link to="/report">Report an emergency</Link> or{" "}
                     <Link to="/track">track an existing report</Link>.
                   </Empty>
+                ) : user.role === "hospital" ? (
+                  <Navigate to="/app/hospitals" replace />
+                ) : user.role === "responder" ? (
+                  <Navigate to="/app/missions" replace />
                 ) : (
                   <IncidentList user={user} />
                 )

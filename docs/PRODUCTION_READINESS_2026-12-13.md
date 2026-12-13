@@ -1,29 +1,23 @@
-# TERA production readiness audit — 13 December 2026
+# TERA production readiness — 13 December 2026
 
 ## Status
 
-**Not ready for public emergency operations or a production backend deployment.** This is a repository and configuration audit, not a supervised field validation. The frontend build and nine component tests passed. Database-backed tests could not run because the configured local PostgreSQL server was unavailable in this environment. No physical-device GPS, telephone, hospital, or ambulance partner test was performed.
+The hospital and field responder workflows are implemented and covered by local integration tests. TERA is **not ready for public emergency use or a production backend deployment**. The currently linked Vercel production project has no persistent `DATABASE_URL` or production environment configuration. No staffed hospital or ambulance partner, device GPS, phone/SMS delivery, clinical review, or failover exercise has been validated.
 
-## Findings and changes in this pass
+## Completed in this branch
 
-| Area | Finding | Action |
-| --- | --- | --- |
-| Vercel database | The serverless entry point and config could create or use ephemeral SQLite, losing emergency records. Production Vercel has no `DATABASE_URL` configured. | Removed serverless import-time table creation and seeding; require production mode and persistent external PostgreSQL. |
-| Startup | Startup invoked `bootstrap_defaults`, which contains fixed-password privileged accounts and fabricated hospitals and ambulances. | Removed automatic startup bootstrap. Database migrations and explicit administrator setup are required. |
-| Research simulation | Operator controls could seed fake incidents and animate vehicle positions as though live. | Removed those operator controls and map interpolation. Simulation API now returns 404 outside `TESTING=true`. |
-| Operator map | Missing coordinates were replaced with fixed Tirupati positions. | Omit markers without recorded coordinates. |
-| Responder GPS | Device geolocation and telemetry APIs exist, but browser background updates are not reliable on locked devices. | Physical-device and native/background tracking work remains. |
-| Routing and OPTIMA | Road routing adapters exist, but some optimization paths still use fixed coordinates and speed-based ETA estimates. | Must be corrected before operational recommendations are trusted. |
-| Clinical guidance | AI and static companion material exist. | Medical review and approval are still required. |
-| Communications | Provider boundaries exist. | Configured calls, SMS, and end-to-end delivery require live provider tests. |
+- Hospital registration collects real facility, emergency entrance, department, bed, contact, and verification reference data. A coordinator can only operate an assigned hospital. Administrator review is required before a hospital appears as available.
+- Hospital referral acceptance reserves the requested number of beds atomically. Arrival and handover update the reservation and occupancy; unavailable beds cannot be accepted.
+- Ambulance and responder profiles require administrator approval. A verified responder must start an exclusive vehicle shift before production dispatch. Vehicle and responder double assignments are blocked.
+- Mission progress requires accepted referral and hospital handover before completion. Simulation progress endpoints are limited to test mode. One-time and streamed GPS use explicit consent and reject stale or future-order updates.
+- The operator and responder views remove several fabricated defaults. The local frontend build and component suite pass. The backend PostgreSQL suite is run separately and must pass before push.
 
-## Deployment gate
+## Remaining release gates
 
-Configure `ENVIRONMENT=production`, `COOKIE_SECURE=true`, a unique `SECRET_KEY`, a persistent externally reachable PostgreSQL `DATABASE_URL`, private storage credentials, and required communication and routing providers. Run `alembic upgrade head` against that database before starting the API. Verify `/api/ready`, incident persistence after restart, role isolation, and a staffed end-to-end pilot. Do not direct the public to this service as an official emergency channel before authorisation and operational partnerships.
+1. Provision an externally reachable persistent PostgreSQL service, storage, secure production cookies, and provider secrets. Set `ENVIRONMENT=production`, `COOKIE_SECURE=true`, and `DATABASE_URL`; run `alembic upgrade head` before deployment.
+2. Remove remaining simulated coordinates, contacts, capabilities, and speed-based ETAs from all optimization paths. Validate road routing and GPS freshness against live devices.
+3. Replace manual document references with secure uploads and a real organization verification procedure.
+4. Validate calls, SMS, browser notifications, backup dispatch, medical content, and incident retention with approved partners.
+5. Run a staffed end-to-end pilot, restart/persistence check, role access review, and outage exercise. Browser background GPS needs a supported device strategy.
 
-## Next implementation phases
-
-1. Remove remaining fabricated coordinates, contacts, vehicle capabilities, and ETA calculations from optimization and responder views.
-2. Complete verified hospital and responder onboarding with transactional capacity and mission assignment.
-3. Validate GPS freshness, road routing, multi-patient allocation, and failover against a real PostgreSQL environment.
-4. Configure and test communications, medical guidance approval, and supervised physical-device workflows.
+Do not publish this as an official emergency service until these gates are met.

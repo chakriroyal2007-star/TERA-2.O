@@ -276,21 +276,26 @@ class Hospital(Identity, Base):
     email: Mapped[str | None] = mapped_column(String(120))
     address: Mapped[str | None] = mapped_column(String(255))
     city: Mapped[str | None] = mapped_column(String(100))
+    district: Mapped[str | None] = mapped_column(String(100))
     state: Mapped[str | None] = mapped_column(String(100))
     postal_code: Mapped[str | None] = mapped_column(String(20))
     country: Mapped[str | None] = mapped_column(String(100), default="India")
     contact_person: Mapped[str | None] = mapped_column(String(120))
     contact_designation: Mapped[str | None] = mapped_column(String(120))
     emergency_phone: Mapped[str | None] = mapped_column(String(40))
+    emergency_entrance_latitude: Mapped[float | None] = mapped_column(Float)
+    emergency_entrance_longitude: Mapped[float | None] = mapped_column(Float)
+    verification_document_ref: Mapped[str | None] = mapped_column(String(255))
+    emergency_24h: Mapped[bool] = mapped_column(Boolean, default=False)
     operating_status: Mapped[str] = mapped_column(String(40), default="Operational")
-    verification_status: Mapped[str] = mapped_column(String(40), default="approved")
+    verification_status: Mapped[str] = mapped_column(String(40), default="Submitted")
     rejection_reason: Mapped[str | None] = mapped_column(Text)
     capabilities: Mapped[list] = mapped_column(JSON, default=list)
     specialties: Mapped[list | None] = mapped_column(JSON, default=list)
     diversion_status: Mapped[bool] = mapped_column(Boolean, default=False)
     operating_hours: Mapped[str | None] = mapped_column(String(100), default="24/7 Emergency")
     last_capacity_update: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    __table_args__ = (CheckConstraint("latitude BETWEEN -90 AND 90"), CheckConstraint("longitude BETWEEN -180 AND 180"))
+    __table_args__ = (CheckConstraint("latitude BETWEEN -90 AND 90"), CheckConstraint("longitude BETWEEN -180 AND 180"), CheckConstraint("emergency_entrance_latitude BETWEEN -90 AND 90"), CheckConstraint("emergency_entrance_longitude BETWEEN -180 AND 180"))
 
 
 class Department(Identity, Base):
@@ -316,6 +321,7 @@ class Capacity(Identity, Base):
     __table_args__ = (
         UniqueConstraint("department_id", "kind"),
         CheckConstraint("total >= 0 AND occupied >= 0 AND reserved >= 0 AND out_of_service >= 0"),
+        CheckConstraint("occupied + reserved + out_of_service <= total", name="capacity_beds_within_total"),
     )
 
 
@@ -356,13 +362,39 @@ class Ambulance(Identity, Base):
     registration: Mapped[str] = mapped_column(String(40), unique=True)
     driver_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     driver_phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    vehicle_type: Mapped[str | None] = mapped_column(String(50), nullable=True, default="Advanced Life Support (ALS)")
-    active: Mapped[bool] = mapped_column(Boolean, default=True)
-    patient_capacity: Mapped[int] = mapped_column(Integer, default=2)
-    equipment_level: Mapped[str | None] = mapped_column(String(50), default="ALS")
+    vehicle_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+    verification_status: Mapped[str] = mapped_column(String(24), default="Submitted")
+    patient_capacity: Mapped[int] = mapped_column(Integer, default=1)
+    equipment_level: Mapped[str | None] = mapped_column(String(50))
+    equipment: Mapped[list] = mapped_column(JSON, default=list)
+    operating_region: Mapped[str | None] = mapped_column(String(120))
+    vehicle_document_ref: Mapped[str | None] = mapped_column(String(255))
     current_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     current_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     current_speed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    __table_args__ = (CheckConstraint("patient_capacity > 0", name="ambulance_positive_capacity"),)
+
+
+class ResponderProfile(Identity, Base):
+    __tablename__ = "responder_profiles"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
+    license_ref: Mapped[str] = mapped_column(String(255))
+    certifications: Mapped[list] = mapped_column(JSON, default=list)
+    document_ref: Mapped[str] = mapped_column(String(255))
+    verification_status: Mapped[str] = mapped_column(String(24), default="Submitted")
+
+
+class ResponderShift(Identity, Base):
+    __tablename__ = "responder_shifts"
+    responder_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    ambulance_id: Mapped[str] = mapped_column(ForeignKey("ambulances.id"), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        Index("one_active_responder_shift", "responder_id", unique=True, postgresql_where=text("ended_at IS NULL")),
+        Index("one_active_vehicle_shift", "ambulance_id", unique=True, postgresql_where=text("ended_at IS NULL")),
+    )
 
 
 class Mission(Identity, Base):
@@ -466,8 +498,9 @@ class Reservation(Identity, Base):
     __tablename__ = "reservations"
     referral_id: Mapped[str] = mapped_column(ForeignKey("referrals.id"), unique=True)
     capacity_id: Mapped[str] = mapped_column(ForeignKey("capacities.id"))
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(24), default="reserved")
-    __table_args__ = (CheckConstraint("status IN ('reserved','occupied')"),)
+    __table_args__ = (CheckConstraint("status IN ('reserved','occupied')"), CheckConstraint("quantity > 0", name="reservation_positive_quantity"))
 
 
 class Event(Base):

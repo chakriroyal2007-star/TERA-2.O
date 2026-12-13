@@ -711,7 +711,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
                     <div>Ambulance: <strong style={{ color: "#f8fafc" }}>{currentRecommendation.ambulance_registration}</strong></div>
                     <div>Vehicle: <strong>{currentRecommendation.vehicle_type}</strong> (Cap: {currentRecommendation.patient_capacity}p)</div>
                     <div>Driver Pilot: <strong>{currentRecommendation.driver_name}</strong> ({currentRecommendation.driver_phone})</div>
-                    <div>Field Responder: <strong style={{ color: "#38bdf8" }}>{currentRecommendation.responder_name || "Field Responder"}</strong> ({currentRecommendation.responder_phone || "+91 98490 12345"})</div>
+                    <div>Field Responder: <strong style={{ color: "#38bdf8" }}>{currentRecommendation.responder_name || "Field Responder"}</strong> ({currentRecommendation.responder_phone || "Phone unavailable"})</div>
                     {(currentRecommendation.hospital_name || (hospitalRecQuery.data?.recommendations?.[0]?.hospital_name)) && (
                       <div>Recommended Hospital: <strong style={{ color: "#10b981" }}>{currentRecommendation.hospital_name || hospitalRecQuery.data?.recommendations?.[0]?.hospital_name}</strong> ({currentRecommendation.hospital_phone || hospitalRecQuery.data?.recommendations?.[0]?.emergency_phone || "Hotline"})</div>
                     )}
@@ -864,7 +864,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
         <div className="cr-metric-card">
           <span>Hospital Beds Ready</span>
           <strong style={{ color: "#10b981" }}>
-            {mapHospitals.reduce((acc, h) => acc + (h.total_available_beds || 0), 0) || 58}
+            {mapHospitals.reduce((acc, h) => acc + (h.total_available_beds || 0), 0)}
           </strong>
           <small>ICU & Emergency ready</small>
         </div>
@@ -2118,7 +2118,6 @@ export function Missions({ user }: { user: User }) {
   });
   const [geoError, setGeoError] = useState<unknown>(null);
   const [sharing, setSharing] = useState("");
-  const [advancing, setAdvancing] = useState("");
   const [activeStreamId, setActiveStreamId] = useState<string | null>(null);
   const order = [
     "assigned",
@@ -2139,9 +2138,11 @@ export function Missions({ user }: { user: User }) {
           await api("/missions/" + activeStreamId + "/telemetry", "POST", {
             latitude: pos.coords.latitude,
             longitude: pos.coords.longitude,
-            speed: pos.coords.speed || 0,
-            heading: pos.coords.heading || 0,
-            accuracy: pos.coords.accuracy || 5,
+            speed: pos.coords.speed,
+            heading: pos.coords.heading,
+            accuracy: pos.coords.accuracy,
+            recorded_at: new Date(pos.timestamp).toISOString(),
+            source: "browser-geolocation",
             consent: true,
           });
           q.refetch();
@@ -2158,18 +2159,6 @@ export function Missions({ user }: { user: User }) {
     return () => navigator.geolocation.clearWatch(watchId);
   }, [activeStreamId, q]);
 
-  async function advanceMission(id: string) {
-    setGeoError(null);
-    setAdvancing(id);
-    try {
-      await api("/missions/" + id + "/advance", "POST");
-      await q.refetch();
-    } catch (e) {
-      setGeoError(e);
-    } finally {
-      setAdvancing("");
-    }
-  }
   async function share(id: string) {
     setGeoError(null);
     setSharing(id);
@@ -2179,6 +2168,7 @@ export function Missions({ user }: { user: User }) {
           await api("/missions/" + id + "/location", "POST", {
             latitude: p.coords.latitude,
             longitude: p.coords.longitude,
+            consent: true,
           });
           q.refetch();
         } catch (e) {
@@ -2196,6 +2186,7 @@ export function Missions({ user }: { user: User }) {
   }
   return (
     <>
+      {user.role === "responder" && <ResponderReadiness />}
       <PageHead
         eyebrow="TERA Network / Field operations"
         title={
@@ -2568,19 +2559,9 @@ export function Missions({ user }: { user: User }) {
                         <MapPin size={16} />
                         {sharing === m.id ? "Broadcasting…" : "One-Time Fix"}
                       </button>
-                      <button
-                        type="button"
-                        className="secondary"
-                        disabled={!!advancing}
-                        onClick={() => advanceMission(m.id)}
-                        style={{ display: "inline-flex", alignItems: "center", gap: "6px", background: "rgba(2, 132, 199, 0.1)", color: "#0284c7", borderColor: "rgba(2, 132, 199, 0.3)", fontWeight: 600 }}
-                      >
-                        <Navigation size={16} />
-                        {advancing === m.id ? "Advancing…" : "▶ Advance Route (+500m)"}
-                      </button>
                     </div>
                     <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
-                      Sends live telemetry or simulates vehicle progression towards the emergency scene.
+                      Shares device GPS while this page remains open. Background tracking requires a native responder app.
                     </p>
                   </div>
                 </div>
@@ -2644,6 +2625,42 @@ export function Missions({ user }: { user: User }) {
       )}
     </>
   );
+}
+
+function ResponderReadiness() {
+  const [licenseRef, setLicenseRef] = useState("");
+  const [documentRef, setDocumentRef] = useState("");
+  const [certifications, setCertifications] = useState("");
+  const [vehicleId, setVehicleId] = useState("");
+  const profile = useQuery({ queryKey: ["responder-profile"], queryFn: () => api<any>("/responder/profile") });
+  const vehicles = useQuery({ queryKey: ["responder-vehicles"], queryFn: () => api<any[]>("/responder/vehicles"), enabled: profile.data?.profile?.verification_status === "Approved" && !profile.data?.shift });
+  const submit = useMutation({
+    mutationFn: () => api("/responder/profile", "POST", { license_ref: licenseRef, document_ref: documentRef, certifications: certifications.split(",").map((item) => item.trim()).filter(Boolean) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["responder-profile"] }),
+  });
+  const start = useMutation({
+    mutationFn: () => api("/responder/shift/start", "POST", { ambulance_id: vehicleId }),
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["responder-profile"] }); queryClient.invalidateQueries({ queryKey: ["responder-vehicles"] }); },
+  });
+  const end = useMutation({
+    mutationFn: () => api("/responder/shift/end", "POST"),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["responder-profile"] }),
+  });
+  if (profile.isLoading) return <Loading />;
+  return <Panel title="Responder registration and shift">
+    <ErrorBox error={profile.error || vehicles.error || submit.error || start.error || end.error} />
+    {profile.data?.registered && <p>Registration: <Badge value={profile.data.profile.verification_status} /></p>}
+    {profile.data?.profile?.verification_status !== "Approved" && <div style={{ display: "grid", gap: "0.5rem" }}>
+      <p>Submit your driving licence and professional documents for administrator verification.</p>
+      <input aria-label="Driving licence reference" placeholder="Driving licence reference" value={licenseRef} onChange={(e) => setLicenseRef(e.target.value)} />
+      <input aria-label="Verification document reference" placeholder="Verification document reference" value={documentRef} onChange={(e) => setDocumentRef(e.target.value)} />
+      <input aria-label="Certifications" placeholder="Certifications, separated by commas" value={certifications} onChange={(e) => setCertifications(e.target.value)} />
+      <button type="button" disabled={submit.isPending || licenseRef.length < 3 || documentRef.length < 3} onClick={() => submit.mutate()}>Submit registration for review</button>
+    </div>}
+    {profile.data?.profile?.verification_status === "Approved" && (profile.data.shift ?
+      <div><p>On duty with vehicle {profile.data.shift.ambulance_id}.</p><button type="button" disabled={end.isPending} onClick={() => end.mutate()}>End shift</button></div> :
+      <div><label htmlFor="responder-vehicle">Verified vehicle</label> <select id="responder-vehicle" value={vehicleId} onChange={(e) => setVehicleId(e.target.value)}><option value="">Select vehicle</option>{(vehicles.data || []).map((a: any) => <option key={a.id} value={a.id}>{a.registration} · {a.vehicle_type}</option>)}</select> <button type="button" disabled={!vehicleId || start.isPending} onClick={() => start.mutate()}>Start shift</button></div>)}
+  </Panel>;
 }
 /* ==========================================================================
    PART 5: OPERATOR-TO-HOSPITAL ASSIGNMENT & RECOMMENDATION WORKFLOW
@@ -3247,11 +3264,16 @@ function HospitalRecommendationModal({
 
 export function Hospitals({ user }: { user: User }) {
   const [isEditing, setIsEditing] = useState(false);
-  const [activeHospitalId, setActiveHospitalId] = useState<string>(user.hospital_id || "");
+  const [activeHospitalId] = useState<string>(user.hospital_id || "");
+  const verifyHospital = useMutation({
+    mutationFn: (id: string) => api(`/admin/hospitals/${id}/verify?action=approve`, "POST"),
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["hospitals"] }); queryClient.invalidateQueries({ queryKey: ["hospital-profile"] }); },
+  });
 
   const allHospitals = useQuery({
     queryKey: ["hospitals"],
     queryFn: () => apiList<any>("/hospitals"),
+    enabled: user.role !== "hospital",
   });
 
   const profile = useQuery({
@@ -3263,23 +3285,13 @@ export function Hospitals({ user }: { user: User }) {
   const referrals = useQuery({
     queryKey: ["referrals", activeHospitalId],
     queryFn: () => api<any[]>(`/referrals${activeHospitalId ? `?hospital_id=${activeHospitalId}` : ""}`),
-    enabled: user.role !== "responder",
-  });
-
-  const switchHospitalMutation = useMutation({
-    mutationFn: (hid: string) => api("/auth/set-hospital", "POST", { hospital_id: hid }),
-    onSuccess: (_, hid) => {
-      setActiveHospitalId(hid);
-      queryClient.invalidateQueries({ queryKey: ["hospital-profile"] });
-      queryClient.invalidateQueries({ queryKey: ["referrals"] });
-      queryClient.invalidateQueries({ queryKey: ["incidents"] });
-      queryClient.invalidateQueries({ queryKey: ["me"] });
-    },
+    enabled: user.role !== "responder" && (user.role !== "hospital" || !!profile.data?.registered),
   });
 
   // If coordinator is not yet registered or wants to reconfigure:
   if (user.role === "hospital") {
     if (profile.isLoading) return <Loading />;
+    if (profile.error) return <ErrorBox error={profile.error} />;
     if (!profile.data?.registered || isEditing) {
       return (
         <HospitalOnboardingWizard
@@ -3298,11 +3310,7 @@ export function Hospitals({ user }: { user: User }) {
         hospital={profile.data.hospital}
         referrals={referrals.data || []}
         onEditProfile={() => setIsEditing(true)}
-        hospitalsList={allHospitals.data || []}
-        onSwitchHospital={(hId: string) => {
-          setActiveHospitalId(hId);
-          switchHospitalMutation.mutate(hId);
-        }}
+        hospitalsList={[]}
       />
     );
   }
@@ -3313,7 +3321,7 @@ export function Hospitals({ user }: { user: User }) {
       <PageHead eyebrow="TERA Emergency Network" title="Central Hospital Registry & Network Capacity">
         Search registered operational hospitals and verify live bed availability.
       </PageHead>
-      <ErrorBox error={allHospitals.error || referrals.error} />
+      <ErrorBox error={allHospitals.error || referrals.error || verifyHospital.error} />
       <Panel title="Network Hospital Facilities">
         {allHospitals.isLoading ? (
           <Loading />
@@ -3329,10 +3337,10 @@ export function Hospitals({ user }: { user: User }) {
                   <div>
                     <h3 style={{ margin: 0 }}>{h.name}</h3>
                     <span style={{ fontSize: "0.8rem", color: "var(--muted)" }}>
-                      {h.hospital_type || "General Hospital"} · {h.address || h.city || "Tirupati"}
+                      {h.hospital_type || "General Hospital"} · {h.address || h.city || "Location pending"}
                     </span>
                   </div>
-                  <Badge value={h.operating_status || "Operational"} />
+                  <div><Badge value={h.verification_status || "Submitted"} /> <Badge value={h.operating_status || "Pending"} /> {user.role === "admin" && h.verification_status !== "Approved" && <button type="button" disabled={verifyHospital.isPending} onClick={() => verifyHospital.mutate(h.id)}>Approve registration</button>}</div>
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", margin: "0.5rem 0" }}>
                   {(h.capabilities || h.facilities || []).map((c: string) => (
@@ -3384,12 +3392,17 @@ function HospitalOnboardingWizard({
   const [phone, setPhone] = useState(existingHospital?.phone || "");
   const [email, setEmail] = useState(existingHospital?.email || "");
   const [address, setAddress] = useState(existingHospital?.address || "");
-  const [city, setCity] = useState(existingHospital?.city || "Tirupati");
-  const [state, setState] = useState(existingHospital?.state || "Andhra Pradesh");
-  const [postalCode, setPostalCode] = useState(existingHospital?.postal_code || "517501");
+  const [city, setCity] = useState(existingHospital?.city || "");
+  const [district, setDistrict] = useState(existingHospital?.district || "");
+  const [state, setState] = useState(existingHospital?.state || "");
+  const [postalCode, setPostalCode] = useState(existingHospital?.postal_code || "");
   const [country, setCountry] = useState(existingHospital?.country || "India");
-  const [lat, setLat] = useState<string>(existingHospital?.latitude !== undefined && existingHospital?.latitude !== null ? String(existingHospital.latitude) : "13.6288");
-  const [lng, setLng] = useState<string>(existingHospital?.longitude !== undefined && existingHospital?.longitude !== null ? String(existingHospital.longitude) : "79.4192");
+  const [lat, setLat] = useState<string>(existingHospital?.latitude !== undefined && existingHospital?.latitude !== null ? String(existingHospital.latitude) : "");
+  const [lng, setLng] = useState<string>(existingHospital?.longitude !== undefined && existingHospital?.longitude !== null ? String(existingHospital.longitude) : "");
+  const [entranceLat, setEntranceLat] = useState<string>(existingHospital?.emergency_entrance_latitude != null ? String(existingHospital.emergency_entrance_latitude) : "");
+  const [entranceLng, setEntranceLng] = useState<string>(existingHospital?.emergency_entrance_longitude != null ? String(existingHospital.emergency_entrance_longitude) : "");
+  const [documentRef, setDocumentRef] = useState(existingHospital?.verification_document_ref || "");
+  const [emergency24h, setEmergency24h] = useState(Boolean(existingHospital?.emergency_24h));
   const [contactPerson, setContactPerson] = useState(existingHospital?.contact_person || "");
   const [contactDesignation, setContactDesignation] = useState(existingHospital?.contact_designation || "Medical Superintendent / Chief Medical Officer");
   const [emergencyPhone, setEmergencyPhone] = useState(existingHospital?.emergency_phone || "");
@@ -3397,33 +3410,18 @@ function HospitalOnboardingWizard({
 
   // Step 2: Departments
   const STANDARD_DEPTS = [
-    { name: "Emergency & Trauma Care", dept_type: "Emergency", head_name: "Dr. V. Prasad", contact_number: "+91-877-2234501", operating_hours: "24/7" },
-    { name: "Intensive Care Unit (ICU)", dept_type: "Critical Care", head_name: "Dr. K. Ramesh", contact_number: "+91-877-2234502", operating_hours: "24/7" },
-    { name: "General Surgery & OT", dept_type: "Surgical", head_name: "Dr. S. Reddy", contact_number: "+91-877-2234503", operating_hours: "24/7" },
-    { name: "Cardiology & Cath Lab", dept_type: "Cardiology", head_name: "Dr. A. Sharma", contact_number: "+91-877-2234504", operating_hours: "24/7" },
-    { name: "Neurology & Stroke Care", dept_type: "Neurology", head_name: "Dr. P. Rao", contact_number: "+91-877-2234505", operating_hours: "24/7" },
-    { name: "Orthopaedics & Fracture Clinic", dept_type: "Orthopaedics", head_name: "Dr. N. Naidu", contact_number: "+91-877-2234506", operating_hours: "24/7" },
-    { name: "Paediatrics & NICU", dept_type: "Paediatrics", head_name: "Dr. L. Swathi", contact_number: "+91-877-2234507", operating_hours: "24/7" },
-    { name: "Burns Care Unit", dept_type: "Burns", head_name: "Dr. M. Suresh", contact_number: "+91-877-2234508", operating_hours: "24/7" },
-    { name: "Blood Bank (24/7)", dept_type: "Blood Bank", head_name: "Dr. H. Kiran", contact_number: "+91-877-2234509", operating_hours: "24/7" },
-  ];
+    "Emergency & Trauma Care", "Intensive Care Unit (ICU)", "General Surgery & OT",
+    "Cardiology & Cath Lab", "Neurology & Stroke Care", "Orthopaedics",
+    "Paediatrics & NICU", "Burns Care Unit", "Blood Bank",
+  ].map((name) => ({ name, dept_type: name, head_name: "", contact_number: "", operating_hours: "" }));
   const [selectedDepts, setSelectedDepts] = useState<any[]>(
-    existingHospital?.departments?.length ? existingHospital.departments : STANDARD_DEPTS.slice(0, 4)
+    existingHospital?.departments || []
   );
   const [customDeptName, setCustomDeptName] = useState("");
 
   // Step 3: Bed Capacities
-  const DEFAULT_BEDS = [
-    { kind: "Emergency Bed", department: "Emergency & Trauma Care", total: 20, occupied: 6, out_of_service: 1 },
-    { kind: "ICU Bed", department: "Intensive Care Unit (ICU)", total: 12, occupied: 4, out_of_service: 0 },
-    { kind: "Trauma Bed", department: "Emergency & Trauma Care", total: 8, occupied: 2, out_of_service: 0 },
-    { kind: "General Ward Bed", department: "General Surgery & OT", total: 40, occupied: 18, out_of_service: 2 },
-    { kind: "Burns Bed", department: "Burns Care Unit", total: 6, occupied: 1, out_of_service: 0 },
-    { kind: "Paediatric Bed", department: "Paediatrics & NICU", total: 10, occupied: 3, out_of_service: 0 },
-    { kind: "Isolation Bed", department: "Emergency & Trauma Care", total: 6, occupied: 1, out_of_service: 0 },
-  ];
   const [capacities, setCapacities] = useState<any[]>(
-    existingHospital?.capacities?.length ? existingHospital.capacities : DEFAULT_BEDS
+    existingHospital?.capacities || []
   );
 
   // Step 4: Capabilities
@@ -3440,7 +3438,7 @@ function HospitalOnboardingWizard({
     "Paediatric emergency care",
   ];
   const [capabilities, setCapabilities] = useState<string[]>(
-    existingHospital?.capabilities?.length ? existingHospital.capabilities : STANDARD_CAPABILITIES.slice(0, 6)
+    existingHospital?.capabilities || []
   );
 
   const detectLocation = () => {
@@ -3497,11 +3495,16 @@ function HospitalOnboardingWizard({
         email,
         address,
         city,
+        district,
         state,
         postal_code: postalCode,
         country,
         latitude: lat ? parseFloat(lat) : null,
         longitude: lng ? parseFloat(lng) : null,
+        emergency_entrance_latitude: entranceLat ? parseFloat(entranceLat) : null,
+        emergency_entrance_longitude: entranceLng ? parseFloat(entranceLng) : null,
+        verification_document_ref: documentRef,
+        emergency_24h: emergency24h,
         contact_person: contactPerson,
         contact_designation: contactDesignation,
         emergency_phone: emergencyPhone,
@@ -3509,7 +3512,6 @@ function HospitalOnboardingWizard({
         departments: selectedDepts,
         capacities,
         capabilities,
-        auto_approve: true,
       };
       return await api("/hospital/onboard", "POST", payload);
     },
@@ -3651,6 +3653,10 @@ function HospitalOnboardingWizard({
                 <input type="text" value={state} onChange={(e) => setState(e.target.value)} style={{ width: "100%", padding: "8px 12px" }} />
               </div>
               <div>
+                <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.3rem" }}>District *</label>
+                <input type="text" value={district} onChange={(e) => setDistrict(e.target.value)} style={{ width: "100%", padding: "8px 12px" }} />
+              </div>
+              <div>
                 <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.3rem" }}>Postal Code</label>
                 <input type="text" value={postalCode} onChange={(e) => setPostalCode(e.target.value)} style={{ width: "100%", padding: "8px 12px" }} />
               </div>
@@ -3658,6 +3664,11 @@ function HospitalOnboardingWizard({
                 <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.3rem" }}>Country</label>
                 <input type="text" value={country} onChange={(e) => setCountry(e.target.value)} style={{ width: "100%", padding: "8px 12px" }} />
               </div>
+            </div>
+
+            <div>
+              <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.3rem" }}>Licence or verification document reference *</label>
+              <input value={documentRef} onChange={(e) => setDocumentRef(e.target.value)} placeholder="Private document reference supplied to administrator" style={{ width: "100%", padding: "8px 12px" }} />
             </div>
 
             {/* GPS Coordinates & Interactive Detection */}
@@ -3693,6 +3704,13 @@ function HospitalOnboardingWizard({
             </div>
 
             {/* Contact Person & Designation */}
+            {lat && lng && <div>
+              <strong>Confirm the emergency ambulance entrance</strong>
+              <p className="muted">Tap the exact entrance on the map. Drivers navigate to this point.</p>
+              <Map height="320px" points={[{ latitude: Number(lat), longitude: Number(lng), name: "Hospital building" }, ...(entranceLat && entranceLng ? [{ latitude: Number(entranceLat), longitude: Number(entranceLng), name: "Ambulance entrance" }] : [])]} onLocationSelect={(a, b) => { setEntranceLat(String(a)); setEntranceLng(String(b)); }} />
+              <div>Entrance: {entranceLat && entranceLng ? `${entranceLat}, ${entranceLng}` : "Select on map"}</div>
+            </div>}
+            <label><input type="checkbox" checked={emergency24h} onChange={(e) => setEmergency24h(e.target.checked)} /> Emergency department operates 24/7</label>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "1rem" }}>
               <div>
                 <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.3rem" }}>
@@ -3740,7 +3758,7 @@ function HospitalOnboardingWizard({
               <button
                 type="button"
                 className="primary"
-                disabled={!name.trim() || !address.trim()}
+                disabled={!name.trim() || !address.trim() || !city.trim() || !state.trim() || !district.trim() || !regId.trim() || !emergencyPhone.trim() || !lat || !lng || !entranceLat || !entranceLng || !documentRef.trim()}
                 onClick={() => setStep(2)}
               >
                 Continue to Facilities & Departments →
@@ -3786,7 +3804,7 @@ function HospitalOnboardingWizard({
                     <div>
                       <strong style={{ fontSize: "0.9rem", display: "block" }}>{dept.name}</strong>
                       <span style={{ fontSize: "0.75rem", color: "var(--muted)" }}>
-                        {dept.dept_type} · {dept.operating_hours} · In-charge: {dept.head_name}
+                        {dept.dept_type}
                       </span>
                     </div>
                   </div>
@@ -3812,7 +3830,7 @@ function HospitalOnboardingWizard({
                   onClick={() => {
                     setSelectedDepts((prev) => [
                       ...prev,
-                      { name: customDeptName.trim(), dept_type: "Speciality", head_name: "Dept Head", contact_number: phone, operating_hours: "24/7" },
+                      { name: customDeptName.trim(), dept_type: "Speciality", head_name: "", contact_number: "", operating_hours: "" },
                     ]);
                     setCustomDeptName("");
                   }}
@@ -3864,8 +3882,8 @@ function HospitalOnboardingWizard({
                     const avail = Math.max(0, c.total - c.occupied - (c.reserved || 0) - c.out_of_service);
                     return (
                       <tr key={idx} style={{ borderBottom: "1px solid var(--border)" }}>
-                        <td style={{ padding: "8px", fontWeight: 600 }}>{c.kind}</td>
-                        <td style={{ padding: "8px", color: "var(--muted)" }}>{c.department}</td>
+                        <td style={{ padding: "8px" }}><input value={c.kind} placeholder="Bed category" onChange={(e) => setCapacities((prev) => prev.map((row, i) => i === idx ? { ...row, kind: e.target.value } : row))} /></td>
+                        <td style={{ padding: "8px" }}><select value={c.department} onChange={(e) => setCapacities((prev) => prev.map((row, i) => i === idx ? { ...row, department: e.target.value } : row))}>{selectedDepts.map((d: any) => <option key={d.name} value={d.name}>{d.name}</option>)}</select></td>
                         <td style={{ padding: "8px" }}>
                           <input
                             type="number"
@@ -3902,6 +3920,8 @@ function HospitalOnboardingWizard({
                 </tbody>
               </table>
             </div>
+
+            <button type="button" className="secondary" disabled={!selectedDepts.length} onClick={() => setCapacities((prev) => [...prev, { kind: "", department: selectedDepts[0].name, total: 0, occupied: 0, out_of_service: 0 }])}>+ Add bed category</button>
 
             <div style={{ display: "flex", justifyContent: "space-between", marginTop: "1rem" }}>
               <button type="button" className="secondary" onClick={() => setStep(2)}>
@@ -4037,7 +4057,7 @@ function HospitalOnboardingWizard({
               <button
                 type="button"
                 className="primary"
-                disabled={onboardMutation.isPending}
+                disabled={onboardMutation.isPending || !selectedDepts.length || !capacities.length || capacities.some((c: any) => !c.kind?.trim() || !selectedDepts.some((d: any) => d.name === c.department) || c.occupied + (c.reserved || 0) + c.out_of_service > c.total)}
                 onClick={() => onboardMutation.mutate()}
                 style={{ padding: "8px 20px", fontWeight: 700 }}
               >
@@ -4182,7 +4202,7 @@ function HospitalOperationsDashboard({
             >
               {hospitalsList.map((h: any) => (
                 <option key={h.id} value={h.id}>
-                  {h.name} ({h.city || "Bangalore"})
+                  {h.name} ({h.city || "City pending"})
                 </option>
               ))}
             </select>

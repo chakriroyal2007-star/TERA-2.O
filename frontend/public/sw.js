@@ -1,5 +1,5 @@
 // TERA Emergency PWA Service Worker (Offline-First Caching)
-const CACHE_NAME = "tera-offline-v2.0.0";
+const CACHE_NAME = "tera-offline-v2.0.1";
 const STATIC_ASSETS = [
   "/",
   "/report",
@@ -35,6 +35,24 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // HTML navigation requests should be Network-First to immediately pick up newly deployed bundles
+  if (event.request.mode === "navigate") {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const responseToCache = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(event.request, responseToCache);
+            });
+          }
+          return networkResponse;
+        })
+        .catch(() => caches.match(event.request).then((res) => res || caches.match("/")))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cached) => {
       const fetchPromise = fetch(event.request).then((networkResponse) => {
@@ -45,11 +63,6 @@ self.addEventListener("fetch", (event) => {
           });
         }
         return networkResponse;
-      }).catch(() => {
-        // Fallback to cached index.html for navigation requests
-        if (event.request.mode === "navigate") {
-          return caches.match("/");
-        }
       });
 
       return cached || fetchPromise;

@@ -141,6 +141,8 @@ def test_rubric_cat3_core_workflows_end_to_end(client, staff, authenticated):
 
     # Hospital coordinator logs in, reviews and accepts the referral (reserving capacity)
     hosp_client = authenticated("hospital")
+    capacity_update = hosp_client.patch(f"/api/v1/capacities/{cap_id}", json={"total": 3, "occupied": 0, "out_of_service": 0, "reason": "Three confirmed beds available"})
+    assert capacity_update.status_code == 200, capacity_update.text
     r_hosp = hosp_client.post(f"/api/v1/referrals/{ref_id}/decision", json={"accept": True, "reason": "Bed reserved in Trauma ICU"})
     assert r_hosp.status_code == 200, r_hosp.text
     assert r_hosp.json()["status"] == "accepted"

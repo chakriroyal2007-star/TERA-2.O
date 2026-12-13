@@ -307,7 +307,19 @@ export function Resources() {
     queryKey: ["ambulances"],
     queryFn: () => apiList<any>("/ambulances"),
   });
+  const responders = useQuery({ queryKey: ["responders"], queryFn: () => apiList<any>("/responders") });
   const opts = (org.data || []).map((o) => ({ value: o.id, label: o.name }));
+  const [verificationError, setVerificationError] = useState<string | null>(null);
+  const verifyVehicle = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" | "suspend" }) =>
+      api(`/admin/ambulances/${id}/verify`, "POST", { action, reason: action === "approve" ? undefined : window.prompt("Reason for this decision") }),
+    onSuccess: () => { setVerificationError(null); fleet.refetch(); },
+    onError: (error: any) => setVerificationError(error?.message || "Verification failed"),
+  });
+  const verifyResponder = useMutation({
+    mutationFn: (id: string) => api(`/admin/responders/${id}/verify`, "POST", { action: "approve" }),
+    onSuccess: () => responders.refetch(),
+  });
   return (
     <>
       <PageHead
@@ -316,7 +328,7 @@ export function Resources() {
       >
         Register real organizations, hospitals and ambulances before dispatch.
       </PageHead>
-      <ErrorBox error={org.error || fleet.error} />
+      <ErrorBox error={org.error || fleet.error || responders.error || verificationError || verifyResponder.error} />
       <div className="two-col">
         <Panel title="Organizations">
           <DataForm
@@ -361,6 +373,9 @@ export function Resources() {
           fields={[
             { name: "organization_id", label: "Organization", options: opts },
             { name: "registration", label: "Registration number (e.g. TERA-AMB-03)" },
+            { name: "operating_region", label: "Operating region" },
+            { name: "vehicle_document_ref", label: "Verified vehicle document reference" },
+            { name: "patient_capacity", label: "Patient transport capacity", type: "number" },
             { name: "driver_name", label: "Assigned Pilot / Driver name (e.g. Ramesh Kumar)", required: false },
             { name: "driver_phone", label: "Driver contact phone (e.g. +91 98490 12345)", required: false },
             {
@@ -370,8 +385,8 @@ export function Resources() {
               options: [
                 { value: "Advanced Life Support (ALS)", label: "Advanced Life Support (ALS)" },
                 { value: "Basic Life Support (BLS)", label: "Basic Life Support (BLS)" },
-                { value: "Mobile ICU / Critical Care", label: "Mobile ICU / Critical Care" },
-                { value: "Patient Transport Vehicle (PTV)", label: "Patient Transport Vehicle (PTV)" },
+                { value: "Critical Care", label: "Critical Care" },
+                { value: "Patient Transport", label: "Patient Transport" },
               ],
             },
           ]}
@@ -385,6 +400,7 @@ export function Resources() {
                   <th>Driver / Pilot</th>
                   <th>Driver Phone</th>
                   <th>Availability</th>
+                  <th>Verification</th>
                   <th>Service</th>
                 </tr>
               </thead>
@@ -412,6 +428,7 @@ export function Resources() {
                         value={a.available ? "available" : "unavailable"}
                       />
                     </td>
+                    <td><Badge value={a.verification_status || "Submitted"} /> {a.verification_status !== "Approved" && <button type="button" disabled={verifyVehicle.isPending} onClick={() => verifyVehicle.mutate({ id: a.id, action: "approve" })}>Approve</button>}</td>
                     <td>
                       <Action
                         secondary
@@ -431,6 +448,9 @@ export function Resources() {
           <Empty title="No ambulances registered" />
         )}
       </Panel>
+      <Panel title="Responder verification">
+        {responders.data?.length ? responders.data.map((r: any) => <div className="record" key={r.id}>{r.name} <Badge value={r.profile_status} /> {r.profile_status === "Submitted" && <button type="button" disabled={verifyResponder.isPending} onClick={() => verifyResponder.mutate(r.id)}>Approve responder</button>}</div>) : <Empty title="No responder accounts" />}
+      </Panel>
     </>
   );
 }
@@ -443,6 +463,11 @@ export function Users() {
   const org = useQuery({
     queryKey: ["organizations"],
     queryFn: () => apiList<any>("/organizations"),
+  });
+  const hospitals = useQuery({ queryKey: ["hospitals"], queryFn: () => apiList<any>("/hospitals") });
+  const assignHospital = useMutation({
+    mutationFn: ({ userId, hospitalId }: { userId: string; hospitalId: string }) => api(`/admin/users/${userId}/hospital`, "PATCH", { hospital_id: hospitalId }),
+    onSuccess: () => q.refetch(),
   });
   return (
     <>
@@ -481,7 +506,7 @@ export function Users() {
         />
       </Panel>
       <Panel title="User accounts">
-        <ErrorBox error={q.error || org.error} />
+        <ErrorBox error={q.error || org.error || hospitals.error || assignHospital.error} />
         {q.isLoading ? (
           <Loading />
         ) : (
@@ -522,6 +547,7 @@ export function Users() {
                         >
                           {u.suspended ? "Recover account" : "Suspend account"}
                         </Action>
+                        {u.role === "hospital" && <select aria-label={`Assign hospital to ${u.name}`} value={u.hospital_id || ""} disabled={assignHospital.isPending} onChange={(e) => { if (e.target.value) assignHospital.mutate({ userId: u.id, hospitalId: e.target.value }); }}><option value="">Assign facility</option>{(hospitals.data || []).filter((h: any) => h.organization_id === u.organization_id).map((h: any) => <option key={h.id} value={h.id}>{h.name}</option>)}</select>}
                       </td>
                     </tr>
                   ))}

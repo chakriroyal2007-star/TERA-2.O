@@ -12,9 +12,11 @@ Subject to:
 import math
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
-from app.models import Incident, Ambulance, Mission
+from sqlalchemy import select
+from app.models import Incident, Ambulance, Mission, User
 from .priority import calculate_incident_priority, PriorityWeights
 from .dijkstra import calculate_shortest_road_route, haversine_distance_meters
+from .hospital_ranking import rank_hospitals_for_transfer
 
 
 def calculate_travel_estimate(
@@ -89,6 +91,7 @@ async def allocate_ambulances_to_incidents(
     ambulances: List[Ambulance],
     weights: Optional[PriorityWeights] = None,
     now_dt: Optional[datetime] = None,
+    db: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Executes capacity-constrained multi-patient ambulance allocation.
     
@@ -112,6 +115,36 @@ async def allocate_ambulances_to_incidents(
 
     # Sort descending by priority score (Critical/High-demand incidents prioritized first)
     prioritized_incidents.sort(key=lambda x: x["priority_score"], reverse=True)
+
+    # Query unassigned verified responders
+    available_responders = []
+    assigned_responder_ids = set()
+    if db:
+        try:
+            busy_resp_ids = set(
+                db.scalars(
+                    select(Mission.responder_id).where(
+                        Mission.status.in_(["assigned", "acknowledged", "en_route", "on_scene", "transporting", "handover"])
+                    )
+                ).all()
+            )
+            resp_users = db.scalars(
+                select(User).where(
+                    User.role == "responder",
+                    User.suspended.is_(False),
+                    User.verified.is_(True),
+                    User.id.notin_(busy_resp_ids) if busy_resp_ids else True,
+                )
+            ).all()
+            for ru in resp_users:
+                available_responders.append({
+                    "id": ru.id,
+                    "name": ru.name,
+                    "phone": ru.phone or "+91 98490 12345",
+                    "hospital_id": ru.hospital_id,
+                })
+        except Exception:
+            pass
 
     # Step 2: Available Ambulances Pool
     available_pool = []
@@ -193,6 +226,32 @@ async def allocate_ambulances_to_incidents(
                 cap_provided = min(needed_patients, best_cand["patient_capacity"])
                 needed_patients -= cap_provided
 
+                # Match best candidate responder
+                cand_resp = None
+                amb_obj = best_cand["ambulance"]
+                for r_cand in available_responders:
+                    if r_cand["id"] not in assigned_responder_ids:
+                        if getattr(amb_obj, "hospital_id", None) and r_cand["hospital_id"] == amb_obj.hospital_id:
+                            cand_resp = r_cand
+                            break
+                if not cand_resp:
+                    for r_cand in available_responders:
+                        if r_cand["id"] not in assigned_responder_ids:
+                            cand_resp = r_cand
+                            break
+                if cand_resp:
+                    assigned_responder_ids.add(cand_resp["id"])
+
+                # Query top recommended hospital for this incident
+                top_hosp = None
+                if db:
+                    try:
+                        h_recs = await rank_hospitals_for_transfer(db, inc, limit=1)
+                        if h_recs and len(h_recs) > 0:
+                            top_hosp = h_recs[0]
+                    except Exception:
+                        pass
+
                 assignment_rec = {
                     "incident_id": inc.id,
                     "case_id": inc.case_id or inc.id[:8].upper(),
@@ -207,6 +266,15 @@ async def allocate_ambulances_to_incidents(
                     "patient_capacity": best_cand["patient_capacity"],
                     "driver_name": best_cand["driver_name"],
                     "driver_phone": best_cand["driver_phone"],
+                    "responder_id": cand_resp["id"] if cand_resp else None,
+                    "responder_name": cand_resp["name"] if cand_resp else (best_cand["driver_name"] or "Field Responder"),
+                    "responder_phone": cand_resp["phone"] if cand_resp else (best_cand["driver_phone"] or "+91 98490 12345"),
+                    "hospital_id": top_hosp["hospital_id"] if top_hosp else getattr(inc, "hospital_id", None),
+                    "hospital_name": top_hosp["hospital_name"] if top_hosp else None,
+                    "hospital_phone": top_hosp.get("emergency_phone") or top_hosp.get("phone") if top_hosp else None,
+                    "hospital_address": top_hosp.get("address") if top_hosp else None,
+                    "hospital_eta_minutes": top_hosp.get("eta_minutes") if top_hosp else None,
+                    "hospital_distance_km": top_hosp.get("distance_km") if top_hosp else None,
                     "eta_minutes": best_eta,
                     "distance_km": best_dist_km,
                     "cost_Cij": best_cost,

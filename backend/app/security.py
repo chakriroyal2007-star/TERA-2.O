@@ -147,33 +147,6 @@ def identity(token, db):
     sid = claims.get("sid", "")
     sess = db.get(Session, sid) if sid else None
     user = db.get(User, user_id) if user_id else None
-    if not user and "email" in claims:
-        user = db.scalar(select(User).where(User.email == claims["email"].lower()))
-        if not user:
-            from .bootstrap import bootstrap_defaults
-            try:
-                bootstrap_defaults(db)
-                user = db.scalar(select(User).where(User.email == claims["email"].lower()))
-            except Exception:
-                pass
-
-    # If session was not found in this container/replica DB, reconstruct it from valid token claims:
-    if not sess and user and not user.suspended and sid:
-        sess = Session(
-            id=sid,
-            user_id=user.id,
-            refresh_hash=digest(sid),
-            csrf_hash=claims.get("csrf_hash", digest(sid)),
-            expires_at=now() + timedelta(days=14),
-            revoked=False,
-        )
-        db.add(sess)
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-            sess = db.get(Session, sid)
-
     # If session was rotated recently during concurrent requests, allow active sibling session:
     if sess and sess.revoked:
         active_sibling = db.scalar(

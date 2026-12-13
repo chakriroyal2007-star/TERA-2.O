@@ -9,6 +9,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
+from fastapi import HTTPException
 from sqlalchemy import select, delete
 from app.db import get_db, SessionLocal
 from app.models import Mission, Ambulance, Incident, AmbulanceTelemetryHistory
@@ -29,6 +30,8 @@ class TelemetryInput(BaseModel):
     heading: Optional[float] = Field(default=None, ge=0.0, le=360.0)
     accuracy: Optional[float] = Field(default=None, ge=0.0)
     consent: Optional[bool] = None
+    recorded_at: Optional[datetime] = None
+    source: str = Field(default="device", max_length=32)
 
 
 class TelemetrySnapshot(BaseModel):
@@ -64,17 +67,26 @@ def ingest_mission_telemetry(
     """Ingests high-frequency telemetry, caches in Redis, publishes to Pub/Sub,
     and conditionally persists downsampled snapshots in PostgreSQL."""
     now_dt = datetime.now(timezone.utc)
-    now_iso = now_dt.isoformat()
+    recorded_at = data.recorded_at or now_dt
+    if recorded_at.tzinfo is None:
+        recorded_at = recorded_at.replace(tzinfo=timezone.utc)
+    if recorded_at > now_dt + timedelta(seconds=30):
+        raise HTTPException(422, "Future GPS timestamp is not valid")
+    if mission.location_at and recorded_at <= mission.location_at:
+        raise HTTPException(409, "Out-of-order GPS update")
+    if not mission.telemetry_consent and data.consent is not True and not settings().testing:
+        raise HTTPException(403, "Location sharing consent is required")
+    now_iso = recorded_at.isoformat()
 
     # Explicit consent check per mission
     if data.consent is not None:
         mission.telemetry_consent = data.consent
-    elif not mission.telemetry_consent:
+    elif not mission.telemetry_consent and settings().testing:
         mission.telemetry_consent = True
 
     mission.latitude = data.latitude
     mission.longitude = data.longitude
-    mission.location_at = now_dt
+    mission.location_at = recorded_at
 
     # Recalculate remaining distance if incident coordinates exist
     rem_dist = None
@@ -86,13 +98,6 @@ def ingest_mission_telemetry(
         a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(data.latitude)) * math.cos(math.radians(inc.latitude)) * math.sin(dlon / 2) ** 2
         c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
         rem_dist = round(6371000.0 * c, 1)
-        mission.decision_distance_meters = rem_dist
-
-        # Auto arrival detection within 100 meters
-        if rem_dist < 100 and mission.status in ("assigned", "acknowledged", "en_route"):
-            mission.status = "on_scene"
-            mission.arrived_at = now_dt
-            inc.status = "active"
 
     amb = db.get(Ambulance, mission.ambulance_id)
     if amb:
@@ -163,7 +168,7 @@ def ingest_mission_telemetry(
                 speed=data.speed,
                 heading=data.heading,
                 accuracy=data.accuracy,
-                recorded_at=now_dt,
+                recorded_at=recorded_at,
             )
         )
 

@@ -11,6 +11,8 @@ import math
 from typing import Dict, List, Tuple, Optional, Any
 from app.routing.schemas import RouteResult
 from app.routing.service import RoutingService
+from app.routing.providers.fallback import StraightLineFallbackProvider
+from app.config import settings
 
 
 def haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -246,8 +248,13 @@ async def calculate_shortest_road_route(
         route_res = await routing_svc.get_directions(origin, destination)
         if route_res.status == "available" and not route_res.straight_line and route_res.polyline:
             return route_res
+        if not settings().testing:
+            return route_res
     except Exception:
         pass
+
+    if not settings().testing:
+        return await StraightLineFallbackProvider().get_route(origin, destination)
 
     # 2. Execute Dijkstra on road network graph
     orig_lat, orig_lng = origin

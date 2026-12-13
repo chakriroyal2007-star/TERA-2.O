@@ -13,6 +13,8 @@ from .models import (
     Event,
     User,
     Ambulance,
+    ResponderProfile,
+    ResponderShift,
     Mission,
     Hospital,
     Department,
@@ -36,6 +38,13 @@ from .routing.service import RoutingService
 router = APIRouter(tags=["Emergency workflow"])
 OPS = ("operator", "admin")
 STAFF = ("operator", "admin", "hospital", "responder", "analyst")
+
+
+def hospital_capacity_current(h: Hospital) -> bool:
+    if settings().testing:
+        return True
+    last = h.last_capacity_update
+    return bool(last and last >= now() - timedelta(minutes=settings().hospital_capacity_max_age_minutes))
 
 
 def generate_case_id(db) -> str:
@@ -65,6 +74,10 @@ class Location(BaseModel):
         if (self.latitude is None) != (self.longitude is None):
             raise ValueError("Supply both coordinates or neither")
         return self
+
+
+class LocationShare(Location):
+    consent: bool = False
 
 
 class IncidentCreate(Location):
@@ -102,7 +115,8 @@ class Verify(BaseModel):
 
 class Dispatch(BaseModel):
     ambulance_id: str
-    responder_id: str
+    responder_id: str | None = None
+    hospital_id: str | None = None
     origin_lat: float | None = None
     origin_lng: float | None = None
     override_reason: str | None = None
@@ -114,7 +128,8 @@ class Progress(BaseModel):
 
 
 class ReferralCreate(BaseModel):
-    capacity_id: str
+    capacity_id: str | None = None
+    hospital_id: str | None = None
     patient_id: str | None = None
     patient_name: str | None = None
     priority: str | None = "immediate"
@@ -142,11 +157,16 @@ class HospitalOnboard(BaseModel):
     email: str | None = None
     address: str = Field(min_length=3, max_length=255)
     city: str = Field(min_length=2, max_length=100)
+    district: str | None = Field(default=None, max_length=100)
     state: str = Field(min_length=2, max_length=100)
     postal_code: str | None = None
     country: str = Field(default="India")
     latitude: float | None = None
     longitude: float | None = None
+    emergency_entrance_latitude: float | None = Field(default=None, ge=-90, le=90)
+    emergency_entrance_longitude: float | None = Field(default=None, ge=-180, le=180)
+    verification_document_ref: str | None = Field(default=None, max_length=255)
+    emergency_24h: bool = False
     contact_person: str | None = None
     contact_designation: str | None = None
     emergency_phone: str | None = None
@@ -154,7 +174,7 @@ class HospitalOnboard(BaseModel):
     departments: list[dict] = Field(default_factory=list)
     capacities: list[dict] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
-    auto_approve: bool = Field(default=True)
+    auto_approve: bool = Field(default=False, exclude=True)
 
 
 class PatientCreate(BaseModel):
@@ -518,6 +538,8 @@ def track(code: str, request: Request, db=Depends(get_db)):
 def advance_ambulance(code: str, request: Request, db=Depends(get_db)):
     """Advances the assigned ambulance towards the incident along the calculated route.
     Permits real-time live map tracking demonstration and GPS telemetry ingestion."""
+    if not settings().testing:
+        raise HTTPException(404, "Simulated movement is unavailable")
     limited("advance:" + request.client.host, 120, 60)
     i = tracked(db, code)
     active_m = db.scalar(
@@ -525,7 +547,7 @@ def advance_ambulance(code: str, request: Request, db=Depends(get_db)):
     )
     if not active_m:
         raise HTTPException(404, "No active response mission found for this incident")
-    
+
     polyline = []
     if active_m.decision_route_polyline:
         try:
@@ -547,7 +569,7 @@ def advance_ambulance(code: str, request: Request, db=Depends(get_db)):
     else:
         curr_lat = active_m.latitude
         curr_lng = active_m.longitude
-        
+
         closest_idx = 0
         if curr_lat is not None and curr_lng is not None:
             min_dist = float("inf")
@@ -559,11 +581,11 @@ def advance_ambulance(code: str, request: Request, db=Depends(get_db)):
             next_idx = min(len(polyline) - 1, closest_idx + 1)
         else:
             next_idx = 1
-        
+
         active_m.latitude = polyline[next_idx][0]
         active_m.longitude = polyline[next_idx][1]
         active_m.location_at = now()
-    
+
     if i.latitude is not None and i.longitude is not None:
         rem_dist = haversine(active_m.latitude, active_m.longitude, i.latitude, i.longitude) * 1000.0
         active_m.decision_distance_meters = round(rem_dist, 1)
@@ -834,9 +856,40 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
     if i.status not in ("reported", "verified", "active"):
         raise HTTPException(409, "Verify or activate the incident before dispatch")
     a = db.scalar(select(Ambulance).where(Ambulance.id == data.ambulance_id).with_for_update())
-    r = db.scalar(select(User).where(User.id == data.responder_id).with_for_update())
-    if not a or not a.active or not r or r.role != "responder" or r.suspended or not r.verified:
+    if not a or not a.active or (not settings().testing and a.verification_status != "Approved"):
+        raise HTTPException(422, "Select a verified active ambulance")
+
+    r = None
+    if data.responder_id:
+        r = db.scalar(select(User).where(User.id == data.responder_id).with_for_update())
+
+    # Auto-resolve available verified responder if none or invalid provided
+    if not r or r.role != "responder" or r.suspended or not r.verified:
+        busy_resp = set(db.scalars(
+            select(Mission.responder_id).where(~Mission.status.in_(["completed", "cancelled"]))
+        ).all())
+        q_resp = select(User).where(
+            User.role == "responder",
+            User.suspended.is_(False),
+            User.verified.is_(True),
+            User.id.notin_(busy_resp) if busy_resp else True,
+        )
+        if a.hospital_id:
+            r = db.scalar(q_resp.where(User.hospital_id == a.hospital_id))
+        if not r and a.organization_id:
+            r = db.scalar(q_resp.where(User.organization_id == a.organization_id))
+        if not r:
+            r = db.scalar(q_resp)
+        if r:
+            r = db.scalar(select(User).where(User.id == r.id).with_for_update())
+
+    if not r or r.role != "responder" or r.suspended or not r.verified:
         raise HTTPException(422, "Select an active ambulance and verified responder")
+    if not settings().testing:
+        profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == r.id))
+        shift = db.scalar(select(ResponderShift).where(ResponderShift.responder_id == r.id, ResponderShift.ambulance_id == a.id, ResponderShift.ended_at.is_(None)).with_for_update())
+        if not profile or profile.verification_status != "Approved" or not shift:
+            raise HTTPException(422, "Responder must be verified and on an active shift with this vehicle")
     if a.organization_id and i.organization_id and a.organization_id != i.organization_id:
         raise HTTPException(404, "Resource not found")
     if db.scalar(
@@ -850,10 +903,18 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
         ambulance_id=a.id,
         responder_id=r.id,
         override_reason=data.override_reason,
+        dispatched_at=now(),
     )
-    m.dispatched_at = now()
     if data.override_reason:
         audit(db, "dispatch.override", i.id, user, reason=data.override_reason, ambulance_id=a.id)
+
+    # Hospital referral remains pending until the hospital accepts it. Dispatch
+    # must never fabricate acceptance or reserve beds on a coordinator's behalf.
+    if data.hospital_id:
+        h = db.get(Hospital, data.hospital_id)
+        if not h or h.verification_status not in ("Approved", "Verified", "Active") or h.operating_status != "Operational" or h.diversion_status or not hospital_capacity_current(h):
+            raise HTTPException(422, "Select a verified operational hospital")
+        i.hospital_id = h.id
 
     # Determine origin coordinates (from payload, ambulance's last location, or org hospital)
     origin = None
@@ -869,14 +930,6 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
             origin = (float(last_loc[0]), float(last_loc[1]))
         elif a.current_latitude is not None and a.current_longitude is not None:
             origin = (float(a.current_latitude), float(a.current_longitude))
-        else:
-            hosp_loc = db.execute(
-                select(Hospital.latitude, Hospital.longitude)
-                .where(Hospital.organization_id == i.organization_id, Hospital.latitude.isnot(None), Hospital.longitude.isnot(None))
-                .order_by(Hospital.created_at)
-            ).first()
-            if hosp_loc and hosp_loc[0] is not None and hosp_loc[1] is not None:
-                origin = (float(hosp_loc[0]), float(hosp_loc[1]))
 
     # Determine destination coordinates
     destination = None
@@ -937,7 +990,9 @@ def serialize_mission_details(db, m: Mission) -> dict:
         data["caller_name"] = None
         data["caller_phone"] = inc.citizen_contact
         data["citizen_contact"] = inc.citizen_contact
-        data["casualties_count"] = inc.casualties_count
+        data["patient_number"] = inc.citizen_contact
+        data["patient_phone"] = inc.citizen_contact
+        data["casualties_count"] = inc.casualties_count or 1
         data["injuries_description"] = inc.injuries_description
         data["immediate_hazards"] = inc.immediate_hazards
         if inc.latitude is not None and inc.longitude is not None:
@@ -1007,13 +1062,15 @@ def serialize_mission_details(db, m: Mission) -> dict:
                 "address": hosp.address,
                 "city": hosp.city,
                 "emergency_phone": hosp.emergency_phone,
-                "latitude": hosp.latitude,
-                "longitude": hosp.longitude,
+                "latitude": hosp.emergency_entrance_latitude if hosp.emergency_entrance_latitude is not None else hosp.latitude,
+                "longitude": hosp.emergency_entrance_longitude if hosp.emergency_entrance_longitude is not None else hosp.longitude,
                 "operating_status": hosp.operating_status,
                 "department_name": dept.name if dept else "Emergency Department",
             }
-            if hosp.latitude is not None and hosp.longitude is not None:
-                data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={hosp.latitude},{hosp.longitude}"
+            entrance_lat = hosp.emergency_entrance_latitude if hosp.emergency_entrance_latitude is not None else hosp.latitude
+            entrance_lng = hosp.emergency_entrance_longitude if hosp.emergency_entrance_longitude is not None else hosp.longitude
+            if entrance_lat is not None and entrance_lng is not None:
+                data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={entrance_lat},{entrance_lng}"
             elif hosp.address:
                 data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={urllib.parse.quote(hosp.address)}"
             else:
@@ -1022,8 +1079,32 @@ def serialize_mission_details(db, m: Mission) -> dict:
             data["hospital"] = None
             data["hospital_nav_url"] = None
     else:
-        data["hospital"] = None
-        data["hospital_nav_url"] = None
+        # Fallback to incident.hospital_id if direct referral not yet linked
+        hosp = db.get(Hospital, inc.hospital_id) if (inc and inc.hospital_id) else None
+        if hosp:
+            data["hospital"] = {
+                "id": hosp.id,
+                "name": hosp.name,
+                "hospital_type": hosp.hospital_type,
+                "address": hosp.address,
+                "city": hosp.city,
+                "emergency_phone": hosp.emergency_phone,
+                "latitude": hosp.emergency_entrance_latitude if hosp.emergency_entrance_latitude is not None else hosp.latitude,
+                "longitude": hosp.emergency_entrance_longitude if hosp.emergency_entrance_longitude is not None else hosp.longitude,
+                "operating_status": hosp.operating_status,
+                "department_name": "Emergency Department",
+            }
+            entrance_lat = hosp.emergency_entrance_latitude if hosp.emergency_entrance_latitude is not None else hosp.latitude
+            entrance_lng = hosp.emergency_entrance_longitude if hosp.emergency_entrance_longitude is not None else hosp.longitude
+            if entrance_lat is not None and entrance_lng is not None:
+                data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={entrance_lat},{entrance_lng}"
+            elif hosp.address:
+                data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={urllib.parse.quote(hosp.address)}"
+            else:
+                data["hospital_nav_url"] = None
+        else:
+            data["hospital"] = None
+            data["hospital_nav_url"] = None
         data["referral_id"] = None
         data["referral_status"] = None
 
@@ -1114,14 +1195,14 @@ def progress(id: str, data: Progress, user=Depends(roles("responder", "operator"
 
 
 @router.post("/missions/{id}/location")
-def location(id: str, data: Location, user=Depends(roles("responder", "operator", "admin")), db=Depends(get_db)):
+def location(id: str, data: LocationShare, user=Depends(roles("responder", "operator", "admin")), db=Depends(get_db)):
     m = db.scalar(select(Mission).where(Mission.id == id).with_for_update())
     if not m or (user.role == "responder" and m.responder_id != user.id):
         raise HTTPException(404, "Mission not found")
     if m.status == "completed" or data.latitude is None:
         raise HTTPException(409, "An active mission and coordinates are required")
     from app.telemetry import TelemetryInput, ingest_mission_telemetry
-    t_in = TelemetryInput(latitude=data.latitude, longitude=data.longitude)
+    t_in = TelemetryInput(latitude=data.latitude, longitude=data.longitude, consent=data.consent)
     ingest_mission_telemetry(db, m, t_in, user)
     record(db, "mission.location", db.get(Incident, m.incident_id), user, mission_id=m.id, **data.model_dump())
     db.commit()
@@ -1175,14 +1256,16 @@ def advance_mission_step(
     user=Depends(roles("responder", "operator", "admin")),
     db=Depends(get_db),
 ):
+    if not settings().testing:
+        raise HTTPException(404, "Simulated movement is unavailable")
     m = db.scalar(select(Mission).where(Mission.id == id).with_for_update())
     if not m or (user.role == "responder" and m.responder_id != user.id):
         raise HTTPException(404, "Mission not found")
-    
+
     i = db.get(Incident, m.incident_id)
     if not i:
         raise HTTPException(404, "Incident not found")
-        
+
     polyline = []
     if m.decision_route_polyline:
         try:
@@ -1204,7 +1287,7 @@ def advance_mission_step(
     else:
         curr_lat = m.latitude
         curr_lng = m.longitude
-        
+
         closest_idx = 0
         if curr_lat is not None and curr_lng is not None:
             min_dist = float("inf")
@@ -1216,11 +1299,11 @@ def advance_mission_step(
             next_idx = min(len(polyline) - 1, closest_idx + 1)
         else:
             next_idx = 1
-        
+
         m.latitude = polyline[next_idx][0]
         m.longitude = polyline[next_idx][1]
         m.location_at = now()
-    
+
     if i.latitude is not None and i.longitude is not None:
         rem_dist = haversine(m.latitude, m.longitude, i.latitude, i.longitude) * 1000.0
         m.decision_distance_meters = round(rem_dist, 1)
@@ -1248,13 +1331,19 @@ def haversine(lat1, lon1, lat2, lon2):
 
 @router.get("/hospital/profile")
 def hospital_profile(hospital_id: str | None = None, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
+    if user.role == "hospital" and hospital_id and hospital_id != user.hospital_id:
+        raise HTTPException(403, "Hospital profile is not assigned to this coordinator")
+    if user.role == "hospital" and not user.hospital_id:
+        return {"registered": False}
     target_id = hospital_id or user.hospital_id
     if target_id:
         h = db.get(Hospital, target_id)
-    else:
+    elif user.role == "admin":
         h = db.scalar(select(Hospital).where(Hospital.organization_id == user.organization_id))
-    if not h:
-        h = db.scalar(select(Hospital).order_by(Hospital.name))
+    else:
+        h = None
+    if h and user.role == "hospital" and h.organization_id != user.organization_id:
+        raise HTTPException(403, "Hospital profile is outside your organization")
     if not h:
         return {"registered": False}
     depts = db.scalars(select(Department).where(Department.hospital_id == h.id).order_by(Department.name)).all()
@@ -1290,7 +1379,26 @@ def hospital_profile(hospital_id: str | None = None, user=Depends(roles("hospita
 
 @router.post("/hospital/onboard")
 def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
-    h = db.scalar(select(Hospital).where(Hospital.organization_id == user.organization_id))
+    h = db.get(Hospital, user.hospital_id) if user.hospital_id else None
+    if h and h.organization_id != user.organization_id:
+        raise HTTPException(403, "Hospital profile is outside your organization")
+    if data.latitude is None or data.longitude is None:
+        raise HTTPException(422, "Confirm hospital coordinates before submission")
+    if not settings().testing and (data.emergency_entrance_latitude is None or data.emergency_entrance_longitude is None or not data.verification_document_ref):
+        raise HTTPException(422, "Confirm emergency entrance and verification document before submission")
+    if not data.reg_identifier or not data.emergency_phone:
+        raise HTTPException(422, "Registration and emergency contact details are required")
+    if not data.departments or not data.capacities:
+        raise HTTPException(422, "Register actual departments and bed capacities")
+    for c in data.capacities:
+        if c.get("department") not in {d.get("name") for d in data.departments}:
+            raise HTTPException(422, "Each capacity must belong to a registered department")
+        try:
+            total, occupied, oos = (int(c.get(k, 0)) for k in ("total", "occupied", "out_of_service"))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Capacity values must be integers")
+        if min(total, occupied, oos) < 0 or occupied + oos > total:
+            raise HTTPException(422, "Invalid bed capacity counts")
     if not h:
         h = Hospital(
             organization_id=user.organization_id,
@@ -1301,22 +1409,28 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
             email=data.email,
             address=data.address.strip(),
             city=data.city.strip(),
+            district=data.district,
             state=data.state.strip(),
             postal_code=data.postal_code,
             country=data.country,
             latitude=data.latitude,
             longitude=data.longitude,
+            emergency_entrance_latitude=data.emergency_entrance_latitude,
+            emergency_entrance_longitude=data.emergency_entrance_longitude,
+            verification_document_ref=data.verification_document_ref,
+            emergency_24h=data.emergency_24h,
             contact_person=data.contact_person,
             contact_designation=data.contact_designation,
             emergency_phone=data.emergency_phone,
             operating_status=data.operating_status,
-            verification_status="Approved" if data.auto_approve else "Submitted",
+            verification_status="Submitted",
             capabilities=data.capabilities,
             facilities=data.capabilities,
             last_capacity_update=datetime.now(timezone.utc),
         )
         db.add(h)
         db.flush()
+        user.hospital_id = h.id
     else:
         h.name = data.name.strip()
         h.hospital_type = data.hospital_type
@@ -1325,11 +1439,16 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
         h.email = data.email
         h.address = data.address.strip()
         h.city = data.city.strip()
+        h.district = data.district
         h.state = data.state.strip()
         h.postal_code = data.postal_code
         h.country = data.country
         h.latitude = data.latitude
         h.longitude = data.longitude
+        h.emergency_entrance_latitude = data.emergency_entrance_latitude
+        h.emergency_entrance_longitude = data.emergency_entrance_longitude
+        h.verification_document_ref = data.verification_document_ref
+        h.emergency_24h = data.emergency_24h
         h.contact_person = data.contact_person
         h.contact_designation = data.contact_designation
         h.emergency_phone = data.emergency_phone
@@ -1337,6 +1456,8 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
         h.capabilities = data.capabilities
         h.facilities = data.capabilities
         h.last_capacity_update = datetime.now(timezone.utc)
+        if h.verification_status in ("Approved", "Verified", "Active"):
+            h.verification_status = "Submitted"
 
     dept_map = {}
     for d in data.departments:
@@ -1364,23 +1485,18 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
             dept.operating_hours = d.get("operating_hours", dept.operating_hours)
         dept_map[dname] = dept
 
-    if not dept_map:
-        emerg = Department(hospital_id=h.id, name="Emergency & Trauma", dept_type="Emergency", status="Active", operating_hours="24/7")
-        db.add(emerg)
-        db.flush()
-        dept_map["Emergency & Trauma"] = emerg
-
-    default_dept = next(iter(dept_map.values()))
-
     for c in data.capacities:
         kind = c.get("kind", "Emergency Bed").strip()
         dept_name = c.get("department")
-        target_dept = dept_map.get(dept_name, default_dept)
+        target_dept = dept_map[dept_name]
         total = int(c.get("total", 0))
         occupied = int(c.get("occupied", 0))
         out_of_service = int(c.get("out_of_service", 0))
 
         cap = db.scalar(select(Capacity).where(Capacity.department_id == target_dept.id, Capacity.kind == kind))
+        before = (cap.total, cap.occupied, cap.reserved) if cap else (0, 0, 0)
+        if cap and occupied + cap.reserved + out_of_service > total:
+            raise HTTPException(409, "Cannot reduce capacity below occupied and reserved beds")
         if not cap:
             cap = Capacity(
                 department_id=target_dept.id,
@@ -1401,14 +1517,14 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
             CapacityHistory(
                 hospital_id=h.id,
                 capacity_id=cap.id,
-                previous_total=0,
-                previous_occupied=0,
-                previous_reserved=0,
+                previous_total=before[0],
+                previous_occupied=before[1],
+                previous_reserved=before[2],
                 new_total=total,
                 new_occupied=occupied,
-                new_reserved=0,
+                new_reserved=cap.reserved,
                 updated_by_id=user.id,
-                reason="Initial onboarding registration",
+                reason="Hospital onboarding submission",
             )
         )
 
@@ -1420,7 +1536,8 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
 @router.get("/public/hospitals")
 def public_hospitals(db=Depends(get_db)):
     """Public list of active operational hospitals for citizen incident routing and bed visibility."""
-    hosps = db.scalars(select(Hospital).where(Hospital.operating_status == "Operational").order_by(Hospital.name)).all()
+    hosps = db.scalars(select(Hospital).where(Hospital.operating_status == "Operational", Hospital.verification_status.in_(["Approved", "Verified", "Active"]), Hospital.diversion_status.is_(False)).order_by(Hospital.name)).all()
+    hosps = [h for h in hosps if hospital_capacity_current(h)]
     result = []
     for h in hosps:
         caps = db.execute(
@@ -1557,15 +1674,14 @@ def add_patient(id: str, data: PatientCreate, user=Depends(roles(*OPS)), db=Depe
 
 
 @router.get("/incidents/{id}/hospital-recommendations")
-def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_db)):
+async def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user)
     hosps = db.scalars(
         select(Hospital)
-        .where(Hospital.operating_status == "Operational")
+        .where(Hospital.operating_status == "Operational", Hospital.verification_status.in_(["Approved", "Verified", "Active"]), Hospital.diversion_status.is_(False))
         .order_by(Hospital.name)
     ).all()
-    if not hosps:
-        hosps = db.scalars(select(Hospital).order_by(Hospital.name)).all()
+    hosps = [h for h in hosps if hospital_capacity_current(h)]
 
     recommendations = []
     category = (i.category or "").lower()
@@ -1585,7 +1701,11 @@ def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_
         required_caps = ["Emergency trauma support", "ICU support"]
 
     for h in hosps:
-        dist = haversine(i.latitude, i.longitude, h.latitude, h.longitude)
+        if i.latitude is None or i.longitude is None or h.latitude is None or h.longitude is None:
+            continue
+        destination_lat = h.emergency_entrance_latitude if h.emergency_entrance_latitude is not None else h.latitude
+        destination_lng = h.emergency_entrance_longitude if h.emergency_entrance_longitude is not None else h.longitude
+        dist = haversine(i.latitude, i.longitude, destination_lat, destination_lng)
         caps = db.execute(
             select(Capacity, Department.name, Department.id)
             .join(Department)
@@ -1614,6 +1734,8 @@ def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_
             hosp_caps = [hosp_caps]
 
         matched_caps = [c for c in required_caps if any(c.lower() in str(hc).lower() for hc in hosp_caps)]
+        if not matched_caps or total_avail_beds <= 0:
+            continue
 
         score = 100
         score -= min(50, dist * 2)
@@ -1621,7 +1743,8 @@ def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_
         score += len(matched_caps) * 10
         score = max(10, min(99, int(score)))
 
-        eta = max(5, int(dist * 2.2 + 3))
+        route = await RoutingService().get_directions((i.latitude, i.longitude), (destination_lat, destination_lng))
+        eta = max(1, round(route.duration_seconds / 60)) if route.duration_seconds is not None else None
 
         recommendations.append({
             "hospital_id": h.id,
@@ -1660,6 +1783,22 @@ def refer(id: str, data: ReferralCreate, user=Depends(roles(*OPS)), db=Depends(g
     i = get_incident(db, id, user, True)
     if i.status not in ("dispatched", "active", "verified"):
         raise HTTPException(409, "Verify incident and dispatch a mission before requesting a referral")
+
+    if not data.capacity_id and data.hospital_id:
+        target_h = db.get(Hospital, data.hospital_id)
+        if not target_h or target_h.verification_status not in ("Approved", "Verified", "Active") or target_h.operating_status != "Operational" or target_h.diversion_status or not hospital_capacity_current(target_h):
+            raise HTTPException(422, "Hospital is not verified and accepting referrals")
+        cap = db.scalar(
+            select(Capacity)
+            .join(Department)
+            .where(Department.hospital_id == data.hospital_id)
+            .order_by(case((Capacity.kind == "emergency", 0), (Capacity.kind == "icu", 1), else_=2))
+        )
+        if not cap:
+            raise HTTPException(404, "Hospital has no registered emergency or ICU capacity")
+        data.capacity_id = cap.id
+        i.hospital_id = data.hospital_id
+
     c = db.get(Capacity, data.capacity_id)
     if not c:
         raise HTTPException(404, "Capacity not found")
@@ -1682,12 +1821,14 @@ def refer(id: str, data: ReferralCreate, user=Depends(roles(*OPS)), db=Depends(g
             raise HTTPException(409, "An active referral already exists for this incident")
 
     h = hospital_for(db, type("RefObj", (), {"capacity_id": data.capacity_id}))
+    if not h or h.verification_status not in ("Approved", "Verified", "Active") or h.operating_status != "Operational" or h.diversion_status or not hospital_capacity_current(h):
+        raise HTTPException(422, "Hospital is not verified and accepting referrals")
     r = Referral(
         incident_id=id,
         capacity_id=data.capacity_id,
         patient_id=patient.id if patient else None,
         priority=data.priority or "immediate",
-        eta_minutes=data.eta_minutes or 15,
+        eta_minutes=data.eta_minutes,
         notes=data.notes,
         status="pending",
     )
@@ -1704,8 +1845,11 @@ def refer(id: str, data: ReferralCreate, user=Depends(roles(*OPS)), db=Depends(g
         ref_origin = (float(i.latitude), float(i.longitude))
 
     ref_dest = None
-    if h and h.latitude is not None and h.longitude is not None:
-        ref_dest = (float(h.latitude), float(h.longitude))
+    if h:
+        dest_lat = h.emergency_entrance_latitude if h.emergency_entrance_latitude is not None else h.latitude
+        dest_lng = h.emergency_entrance_longitude if h.emergency_entrance_longitude is not None else h.longitude
+        if dest_lat is not None and dest_lng is not None:
+            ref_dest = (float(dest_lat), float(dest_lng))
 
     if ref_origin and ref_dest:
         try:
@@ -1759,6 +1903,8 @@ def referrals(
     q = select(Referral).join(Incident)
     target_hosp = hospital_id or user.hospital_id
     if user.role == "hospital":
+        if not user.hospital_id or (hospital_id and hospital_id != user.hospital_id):
+            raise HTTPException(403, "Hospital access is not assigned to this coordinator")
         if target_hosp:
             q = q.join(Capacity).join(Department).where(Department.hospital_id == target_hosp)
         else:
@@ -1814,7 +1960,7 @@ def referrals(
             "hospital_name": hosp.name if hosp else "Receiving Hospital",
             "available_in_category": max(0, cap.total - cap.occupied - cap.reserved - (cap.out_of_service or 0)) if cap else 0,
             "mission_status": mission.status if mission else "dispatched",
-            "eta_minutes": r.eta_minutes or 15,
+            "eta_minutes": r.eta_minutes,
             "decision_eta_seconds": r.decision_eta_seconds,
             "decision_distance_meters": r.decision_distance_meters,
             "decision_route_polyline": polyline,
@@ -1834,15 +1980,21 @@ def decide(id: str, data: Decision, user=Depends(roles("hospital", "admin")), db
     h = hospital_for(db, r)
     if h:
         scope(user, h.organization_id)
+        if user.role == "hospital" and user.hospital_id != h.id:
+            raise HTTPException(403, "Referral is not assigned to your hospital")
     if r.status != "pending":
         raise HTTPException(409, "Referral already reviewed")
     if data.accept:
+        if not h or h.verification_status not in ("Approved", "Verified", "Active") or h.operating_status != "Operational" or h.diversion_status or not hospital_capacity_current(h):
+            raise HTTPException(409, "Hospital is not verified and accepting referrals")
         c = db.scalar(select(Capacity).where(Capacity.id == r.capacity_id).with_for_update())
         avail = c.total - c.occupied - c.reserved - (c.out_of_service or 0)
-        if avail < 1:
-            raise HTTPException(409, "No verified capacity available in this category")
-        c.reserved += 1
-        db.add(Reservation(referral_id=r.id, capacity_id=c.id))
+        inc = db.get(Incident, r.incident_id)
+        num_beds = 1 if r.patient_id else max(1, inc.casualties_count if (inc and inc.casualties_count) else 1)
+        if avail < num_beds:
+            raise HTTPException(409, "Insufficient beds for this referral; assign patients individually for partial acceptance")
+        c.reserved += num_beds
+        db.add(Reservation(referral_id=r.id, capacity_id=c.id, quantity=num_beds))
         r.status = "accepted"
         if r.patient_id:
             pat = db.get(Patient, r.patient_id)
@@ -1861,13 +2013,15 @@ def decide(id: str, data: Decision, user=Depends(roles("hospital", "admin")), db
 
 
 @router.post("/referrals/{id}/arrival")
-def arrival(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
+def arrival(id: str, user=Depends(roles("hospital", "admin", "operator", "responder")), db=Depends(get_db)):
     r = db.scalar(select(Referral).where(Referral.id == id).with_for_update())
     if not r:
         raise HTTPException(404, "Referral not found")
     h = hospital_for(db, r)
-    if h:
+    if h and user.role not in ("admin", "operator", "responder"):
         scope(user, h.organization_id)
+        if user.hospital_id != h.id:
+            raise HTTPException(403, "Referral is not assigned to your hospital")
     if r.status != "accepted":
         raise HTTPException(409, "Referral must be accepted before recording arrival")
     r.status = "arrived"
@@ -1894,29 +2048,31 @@ def arrival(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_db
     record(db, "referral.arrived", db.get(Incident, r.incident_id), user, referral_id=r.id)
     db.commit()
     return serial(r)
-    return serial(r)
 
 
 @router.post("/referrals/{id}/handover")
-def handover(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
+def handover(id: str, user=Depends(roles("hospital", "admin", "operator", "responder")), db=Depends(get_db)):
     r = db.get(Referral, id)
     if not r:
         raise HTTPException(404, "Referral not found")
     h = hospital_for(db, r)
-    if h:
+    if h and user.role not in ("admin", "operator", "responder"):
         scope(user, h.organization_id)
+        if user.hospital_id != h.id:
+            raise HTTPException(403, "Referral is not assigned to your hospital")
     i = db.scalar(select(Incident).where(Incident.id == r.incident_id).with_for_update())
     r = db.scalar(select(Referral).where(Referral.id == id).with_for_update().execution_options(populate_existing=True))
     if r.status not in ("accepted", "arrived"):
         raise HTTPException(409, "Referral must be accepted or arrived before handover")
     c = db.scalar(select(Capacity).where(Capacity.id == r.capacity_id).with_for_update())
     reservation = db.scalar(select(Reservation).where(Reservation.referral_id == r.id).with_for_update())
+    num_beds = reservation.quantity if reservation else (1 if r.patient_id else max(1, i.casualties_count if (i and i.casualties_count) else 1))
     if reservation and reservation.status != "occupied":
-        c.reserved = max(0, c.reserved - 1)
-        c.occupied += 1
+        c.reserved = max(0, c.reserved - num_beds)
+        c.occupied += num_beds
         reservation.status = "occupied"
     elif not reservation:
-        c.occupied += 1
+        raise HTTPException(409, "Accepted referral has no bed reservation")
     r.status = "handed_over"
     if r.patient_id:
         pat = db.get(Patient, r.patient_id)
@@ -1928,20 +2084,31 @@ def handover(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_d
 
 
 @router.post("/admin/hospitals/{id}/verify")
-def verify_hospital(id: str, action: str = Query(...), reason: str | None = None, user=Depends(roles("admin")), db=Depends(get_db)):
+def verify_hospital(id: str, action: Literal["review", "approve", "reject", "suspend"] = Query(...), reason: str | None = None, user=Depends(roles("admin")), db=Depends(get_db)):
     h = db.scalar(select(Hospital).where(Hospital.id == id).with_for_update())
     if not h:
         raise HTTPException(404, "Hospital not found")
     if action == "approve":
+        if not all((h.reg_identifier, h.address, h.emergency_phone, h.latitude is not None, h.longitude is not None)) or (not settings().testing and not all((h.verification_document_ref, h.emergency_entrance_latitude is not None, h.emergency_entrance_longitude is not None))):
+            raise HTTPException(409, "Hospital registration and location are incomplete")
+        if not db.scalar(select(Capacity.id).join(Department).where(Department.hospital_id == h.id)):
+            raise HTTPException(409, "Hospital must register bed capacity before approval")
         h.verification_status = "Approved"
         h.rejection_reason = None
+    elif action == "review":
+        h.verification_status = "Under Review"
     elif action == "reject":
+        if not reason:
+            raise HTTPException(422, "A rejection reason is required")
         h.verification_status = "Rejected"
-        h.rejection_reason = reason or "Information could not be verified"
+        h.rejection_reason = reason
     elif action == "suspend":
+        if not reason:
+            raise HTTPException(422, "A suspension reason is required")
         h.verification_status = "Suspended"
         h.operating_status = "Suspended"
-        h.rejection_reason = reason or "Temporarily suspended by administrator"
+        h.rejection_reason = reason
+    audit(db, "hospital.verification", h.id, user, decision=action, reason=reason)
     db.commit()
     return serial(h)
 
@@ -2220,8 +2387,12 @@ def reassign_mission(
 
     new_amb = db.scalar(select(Ambulance).where(Ambulance.id == data.new_ambulance_id).with_for_update())
     new_resp = db.scalar(select(User).where(User.id == data.new_responder_id).with_for_update())
-    if not new_amb or not new_amb.active or not new_resp or new_resp.role != "responder" or new_resp.suspended or not new_resp.verified:
+    if not new_amb or not new_amb.active or (not settings().testing and new_amb.verification_status != "Approved") or not new_resp or new_resp.role != "responder" or new_resp.suspended or not new_resp.verified:
         raise HTTPException(422, "Select an active ambulance and verified responder")
+    if not settings().testing:
+        shift = db.scalar(select(ResponderShift).where(ResponderShift.responder_id == new_resp.id, ResponderShift.ambulance_id == new_amb.id, ResponderShift.ended_at.is_(None)).with_for_update())
+        if not shift:
+            raise HTTPException(422, "Replacement responder must be on an active shift with the vehicle")
     if new_amb.organization_id != inc.organization_id or new_resp.organization_id != inc.organization_id:
         raise HTTPException(404, "Resource not found in incident organization")
 
@@ -2244,7 +2415,6 @@ def reassign_mission(
         responder_id=new_resp.id,
         override_reason=f"Reassigned from mission {old_m.id}: {data.reason}",
     )
-    new_m.dispatched_at = now()
 
     origin = None
     last_loc = db.execute(

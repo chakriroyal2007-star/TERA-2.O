@@ -93,7 +93,7 @@ def test_capacity_race_has_one_winner(client, staff, authenticated):
         id, _ = report(client)
         verify(op, id)
         with SessionLocal() as db:
-            a = Ambulance(organization_id=staff["organization"], registration=f"OTHER-{n}")
+            a = Ambulance(organization_id=staff["organization"], registration=f"OTHER-{n}", active=True, verification_status="Approved")
             u = User(
                 email=f"responder{n}@example.com",
                 name="Test responder",

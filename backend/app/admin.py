@@ -6,6 +6,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, EmailStr
 from sqlalchemy import select, func, Numeric, or_
 from .db import get_db
+from .config import settings
 from .models import (
     Organization,
     User,
@@ -15,6 +16,8 @@ from .models import (
     Capacity,
     Ambulance,
     Mission,
+    ResponderProfile,
+    ResponderShift,
     Incident,
     Referral,
     Audit,
@@ -52,7 +55,11 @@ class AmbulanceCreate(BaseModel):
     registration: str = Field(min_length=2, max_length=40)
     driver_name: str | None = Field(default=None, max_length=160)
     driver_phone: str | None = Field(default=None, max_length=40)
-    vehicle_type: str | None = Field(default="Advanced Life Support (ALS)", max_length=50)
+    vehicle_type: Literal["Patient Transport", "Basic Life Support (BLS)", "Advanced Life Support (ALS)", "Critical Care"]
+    patient_capacity: int = Field(ge=1, le=20)
+    equipment: list[str] = Field(default_factory=list, max_length=50)
+    operating_region: str = Field(min_length=2, max_length=120)
+    vehicle_document_ref: str = Field(min_length=3, max_length=255)
 
 
 class Invite(BaseModel):
@@ -70,6 +77,25 @@ class FleetUpdate(BaseModel):
     driver_name: str | None = None
     driver_phone: str | None = None
     vehicle_type: str | None = None
+
+
+class AmbulanceVerification(BaseModel):
+    action: Literal["approve", "reject", "suspend"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class ResponderRegistration(BaseModel):
+    license_ref: str = Field(min_length=3, max_length=255)
+    certifications: list[str] = Field(default_factory=list, max_length=30)
+    document_ref: str = Field(min_length=3, max_length=255)
+
+
+class ShiftStart(BaseModel):
+    ambulance_id: str
+
+
+class HospitalAccess(BaseModel):
+    hospital_id: str
 
 
 @router.get("/organizations")
@@ -152,11 +178,25 @@ def update_user(id: str, data: UserUpdate, user=Depends(roles("admin")), db=Depe
     return serial(u)
 
 
+@router.patch("/admin/users/{id}/hospital")
+def assign_hospital_access(id: str, data: HospitalAccess, user=Depends(roles("admin")), db=Depends(get_db)):
+    coordinator = db.scalar(select(User).where(User.id == id).with_for_update())
+    hospital = db.get(Hospital, data.hospital_id)
+    if not coordinator or coordinator.role != "hospital" or not hospital:
+        raise HTTPException(404, "Hospital coordinator or hospital not found")
+    if coordinator.organization_id != hospital.organization_id:
+        raise HTTPException(409, "Coordinator and hospital must belong to the same organization")
+    coordinator.hospital_id = hospital.id
+    audit(db, "hospital.coordinator_assigned", hospital.id, user, coordinator_id=coordinator.id)
+    db.commit()
+    return serial(coordinator)
+
+
 @router.post("/hospitals", status_code=201)
 def hospital(data: HospitalCreate, user=Depends(roles("admin")), db=Depends(get_db)):
     if not db.get(Organization, data.organization_id):
         raise HTTPException(404, "Organization not found")
-    h = Hospital(**data.model_dump())
+    h = Hospital(**data.model_dump(), verification_status="Submitted", operating_status="Pending")
     db.add(h)
     db.flush()
     audit(db, "hospital.created", h.id, user)
@@ -170,6 +210,8 @@ def update_hospital(id: str, data: HospitalCreate, user=Depends(roles("admin", "
     if not h:
         raise HTTPException(404, "Hospital not found")
     scope(user, h.organization_id)
+    if user.role == "hospital" and user.hospital_id != h.id:
+        raise HTTPException(403, "Hospital profile is not assigned to this coordinator")
     if h.organization_id != data.organization_id:
         raise HTTPException(409, "Hospital ownership cannot be reassigned")
     for k, v in data.model_dump().items():
@@ -241,11 +283,12 @@ def fleet(
     result = []
     for a in db.scalars(q.order_by(Ambulance.id).offset(offset).limit(limit)):
         hosp = db.get(Hospital, a.hospital_id) if a.hospital_id else None
+        shift = db.scalar(select(ResponderShift).where(ResponderShift.ambulance_id == a.id, ResponderShift.ended_at.is_(None)))
         result.append({
             **serial(a),
             "hospital_id": a.hospital_id,
             "hospital_name": hosp.name if hosp else None,
-            "available": a.active and a.id not in busy,
+            "available": bool(a.active and a.verification_status == "Approved" and (shift or settings().testing) and a.id not in busy),
         })
     return result
 
@@ -268,9 +311,13 @@ def update_ambulance(id: str, data: FleetUpdate, user=Depends(roles("admin", "op
     if not a:
         raise HTTPException(404, "Ambulance not found")
     if data.active is not None:
-        if not data.active and db.scalar(select(Mission).where(Mission.ambulance_id == id, Mission.status != "completed")):
+        if data.active and a.verification_status != "Approved":
+            raise HTTPException(409, "Administrator verification is required before service")
+        if not data.active and db.scalar(select(Mission).where(Mission.ambulance_id == id, ~Mission.status.in_(["completed", "cancelled"]))):
             raise HTTPException(409, "Complete active mission before removing ambulance from service")
         a.active = data.active
+    if user.role != "admin" and any(v is not None for v in (data.driver_name, data.driver_phone, data.vehicle_type)):
+        raise HTTPException(403, "Only an administrator may edit vehicle registration details")
     if data.driver_name is not None:
         a.driver_name = data.driver_name
     if data.driver_phone is not None:
@@ -278,6 +325,25 @@ def update_ambulance(id: str, data: FleetUpdate, user=Depends(roles("admin", "op
     if data.vehicle_type is not None:
         a.vehicle_type = data.vehicle_type
     audit(db, "ambulance.updated", id, user, active=a.active, driver_name=a.driver_name)
+    db.commit()
+    return serial(a)
+
+
+@router.post("/admin/ambulances/{id}/verify")
+def verify_ambulance(id: str, data: AmbulanceVerification, user=Depends(roles("admin")), db=Depends(get_db)):
+    a = db.scalar(select(Ambulance).where(Ambulance.id == id).with_for_update())
+    if not a:
+        raise HTTPException(404, "Ambulance not found")
+    if data.action == "approve":
+        if not a.vehicle_document_ref or not a.operating_region or not a.patient_capacity:
+            raise HTTPException(409, "Complete vehicle registration before approval")
+        a.verification_status = "Approved"
+    else:
+        if not data.reason:
+            raise HTTPException(422, "A reason is required")
+        a.verification_status = "Rejected" if data.action == "reject" else "Suspended"
+        a.active = False
+    audit(db, "ambulance.verified", a.id, user, decision=data.action, reason=data.reason)
     db.commit()
     return serial(a)
 
@@ -296,6 +362,8 @@ def responders(
     res = []
     for u in db.scalars(q.order_by(User.id).offset(offset).limit(limit)):
         hosp = db.get(Hospital, u.hospital_id) if u.hospital_id else None
+        profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == u.id))
+        shift = db.scalar(select(ResponderShift).where(ResponderShift.responder_id == u.id, ResponderShift.ended_at.is_(None)))
         res.append({
             "id": u.id,
             "name": u.name,
@@ -303,9 +371,85 @@ def responders(
             "organization_id": u.organization_id,
             "hospital_id": u.hospital_id,
             "hospital_name": hosp.name if hosp else None,
-            "available": u.id not in busy,
+            "profile_status": profile.verification_status if profile else "Not registered",
+            "shift_ambulance_id": shift.ambulance_id if shift else None,
+            "available": bool(profile and profile.verification_status == "Approved" and shift and u.id not in busy),
         })
     return res
+
+
+@router.get("/responder/profile")
+def responder_profile(user=Depends(roles("responder")), db=Depends(get_db)):
+    profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == user.id))
+    shift = db.scalar(select(ResponderShift).where(ResponderShift.responder_id == user.id, ResponderShift.ended_at.is_(None)))
+    return {"registered": bool(profile), "profile": serial(profile) if profile else None, "shift": serial(shift) if shift else None}
+
+
+@router.get("/responder/vehicles")
+def responder_vehicles(user=Depends(roles("responder")), db=Depends(get_db)):
+    occupied = select(ResponderShift.ambulance_id).where(ResponderShift.ended_at.is_(None))
+    vehicles = db.scalars(select(Ambulance).where(Ambulance.organization_id == user.organization_id, Ambulance.verification_status == "Approved", Ambulance.active.is_(True), Ambulance.id.notin_(occupied)).order_by(Ambulance.registration)).all()
+    return [serial(vehicle) for vehicle in vehicles]
+
+
+@router.post("/responder/profile")
+def register_responder(data: ResponderRegistration, user=Depends(roles("responder")), db=Depends(get_db)):
+    profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == user.id).with_for_update())
+    if not profile:
+        profile = ResponderProfile(user_id=user.id, **data.model_dump())
+        db.add(profile)
+    else:
+        for key, value in data.model_dump().items():
+            setattr(profile, key, value)
+        profile.verification_status = "Submitted"
+    db.flush()
+    audit(db, "responder.profile_submitted", profile.id, user)
+    db.commit()
+    return serial(profile)
+
+
+@router.post("/admin/responders/{id}/verify")
+def verify_responder(id: str, data: AmbulanceVerification, user=Depends(roles("admin")), db=Depends(get_db)):
+    profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == id).with_for_update())
+    if not profile:
+        raise HTTPException(404, "Responder registration not found")
+    profile.verification_status = {"approve": "Approved", "reject": "Rejected", "suspend": "Suspended"}[data.action]
+    if data.action != "approve":
+        shift = db.scalar(select(ResponderShift).where(ResponderShift.responder_id == id, ResponderShift.ended_at.is_(None)).with_for_update())
+        if shift:
+            shift.ended_at = now()
+    audit(db, "responder.verified", id, user, decision=data.action, reason=data.reason)
+    db.commit()
+    return serial(profile)
+
+
+@router.post("/responder/shift/start")
+def start_responder_shift(data: ShiftStart, user=Depends(roles("responder")), db=Depends(get_db)):
+    profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == user.id))
+    vehicle = db.scalar(select(Ambulance).where(Ambulance.id == data.ambulance_id).with_for_update())
+    if not profile or profile.verification_status != "Approved" or not vehicle or vehicle.verification_status != "Approved" or not vehicle.active or vehicle.organization_id != user.organization_id:
+        raise HTTPException(409, "Verified responder and active vehicle in the same organization are required")
+    if db.scalar(select(ResponderShift.id).where(ResponderShift.ended_at.is_(None), or_(ResponderShift.responder_id == user.id, ResponderShift.ambulance_id == vehicle.id))):
+        raise HTTPException(409, "Responder or vehicle already has an active shift")
+    shift = ResponderShift(responder_id=user.id, ambulance_id=vehicle.id)
+    db.add(shift)
+    db.flush()
+    audit(db, "responder.shift_started", shift.id, user, ambulance_id=vehicle.id)
+    db.commit()
+    return serial(shift)
+
+
+@router.post("/responder/shift/end")
+def end_responder_shift(user=Depends(roles("responder")), db=Depends(get_db)):
+    shift = db.scalar(select(ResponderShift).where(ResponderShift.responder_id == user.id, ResponderShift.ended_at.is_(None)).with_for_update())
+    if not shift:
+        raise HTTPException(404, "No active shift")
+    if db.scalar(select(Mission.id).where(Mission.responder_id == user.id, ~Mission.status.in_(["completed", "cancelled"]))):
+        raise HTTPException(409, "Complete or reassign active missions before ending shift")
+    shift.ended_at = now()
+    audit(db, "responder.shift_ended", shift.id, user)
+    db.commit()
+    return serial(shift)
 
 
 @router.get("/audit")

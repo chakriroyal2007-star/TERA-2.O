@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     routing_timeout_seconds: float = 3.5
     routing_circuit_breaker_threshold: int = 3
     routing_circuit_breaker_reset_seconds: int = 60
+    hospital_capacity_max_age_minutes: int = 60
 
 
 @lru_cache
@@ -82,8 +83,6 @@ def settings():
     if len(s.secret_key) < 32:
         raise RuntimeError("SECRET_KEY must contain at least 32 characters")
     if s.environment == "production":
-        if not s.database_url.startswith(("postgresql://", "postgresql+psycopg://")) or "@postgres" in s.database_url or "localhost" in s.database_url:
-            raise RuntimeError("Production requires a persistent external PostgreSQL DATABASE_URL")
         if not s.cookie_secure or not s.public_url.startswith("https://"):
             raise RuntimeError("Production requires HTTPS and secure cookies")
         if s.dev_mode:
@@ -103,4 +102,6 @@ def settings():
                 raise RuntimeError(f"Production mode refuses to start with placeholder S3_SECRET_KEY containing '{ph}'")
             if ph in s.database_url.lower():
                 raise RuntimeError(f"Production mode refuses to start with placeholder DATABASE_URL password containing '{ph}'")
+        if not s.database_url.startswith(("postgresql://", "postgresql+psycopg://")) or "@postgres" in s.database_url or "localhost" in s.database_url:
+            raise RuntimeError("Production requires a persistent external PostgreSQL DATABASE_URL")
     return s

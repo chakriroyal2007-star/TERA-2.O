@@ -14,31 +14,30 @@ down_revision = '0022'
 
 def upgrade():
     # 1. Add capacity, equipment and live coordinates to ambulances
-    with op.batch_alter_table("ambulances") as batch_op:
-        batch_op.add_column(sa.Column("patient_capacity", sa.Integer(), nullable=False, server_default="2"))
-        batch_op.add_column(sa.Column("equipment_level", sa.String(50), nullable=True, server_default="ALS"))
-        batch_op.add_column(sa.Column("current_latitude", sa.Float(), nullable=True))
-        batch_op.add_column(sa.Column("current_longitude", sa.Float(), nullable=True))
-        batch_op.add_column(sa.Column("current_speed", sa.Float(), nullable=True))
+    op.execute(sa.text("ALTER TABLE ambulances ADD COLUMN IF NOT EXISTS patient_capacity INTEGER NOT NULL DEFAULT 2"))
+    op.execute(sa.text("ALTER TABLE ambulances ADD COLUMN IF NOT EXISTS equipment_level VARCHAR(50) DEFAULT 'ALS'"))
+    op.execute(sa.text("ALTER TABLE ambulances ADD COLUMN IF NOT EXISTS current_latitude FLOAT"))
+    op.execute(sa.text("ALTER TABLE ambulances ADD COLUMN IF NOT EXISTS current_longitude FLOAT"))
+    op.execute(sa.text("ALTER TABLE ambulances ADD COLUMN IF NOT EXISTS current_speed FLOAT"))
 
     # 2. Add priority_score and priority_breakdown to incidents
-    with op.batch_alter_table("incidents") as batch_op:
-        batch_op.add_column(sa.Column("priority_score", sa.Float(), nullable=True))
-        batch_op.add_column(sa.Column("priority_breakdown", sa.JSON(), nullable=True))
+    op.execute(sa.text("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS priority_score FLOAT"))
+    op.execute(sa.text("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS priority_breakdown JSON"))
 
     # 3. Create optimization_executions table
-    op.create_table(
-        "optimization_executions",
-        sa.Column("id", sa.String(36), primary_key=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("algorithm", sa.String(64), nullable=False),
-        sa.Column("status", sa.String(32), server_default="completed", nullable=False),
-        sa.Column("input_summary", sa.JSON(), nullable=True),
-        sa.Column("output_summary", sa.JSON(), nullable=True),
-        sa.Column("execution_time_ms", sa.Float(), server_default="0.0", nullable=False),
-        sa.Column("created_by_id", sa.String(36), sa.ForeignKey("users.id", ondelete="SET NULL"), nullable=True),
-    )
-    op.create_index("ix_opt_exec_created_at", "optimization_executions", ["created_at"])
+    op.execute(sa.text("""
+        CREATE TABLE IF NOT EXISTS optimization_executions (
+            id VARCHAR(36) PRIMARY KEY,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+            algorithm VARCHAR(64) NOT NULL,
+            status VARCHAR(32) DEFAULT 'completed' NOT NULL,
+            input_summary JSON,
+            output_summary JSON,
+            execution_time_ms FLOAT DEFAULT 0.0 NOT NULL,
+            created_by_id VARCHAR(36) REFERENCES users(id) ON DELETE SET NULL
+        )
+    """))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_opt_exec_created_at ON optimization_executions (created_at)"))
 
     # 4. Drop unique constraint uq_active_mission_per_incident if present to allow multi-ambulance dispatch
     op.execute(sa.text("DROP INDEX IF EXISTS uq_active_mission_per_incident"))
@@ -61,6 +60,17 @@ def upgrade():
     for role in ["operator", "admin", "analyst", "responder", "hospital"]:
         for action in opt_actions:
             op.execute(sa.text(f"INSERT INTO role_permissions (role_id, action) VALUES ('{role}', '{action}') ON CONFLICT DO NOTHING"))
+
+    extra_perms = [
+        ("responder", "GET /api/v1/missions/{id}"),
+        ("responder", "POST /api/v1/referrals/{id}/arrival"),
+        ("responder", "POST /api/v1/referrals/{id}/handover"),
+        ("operator", "POST /api/v1/referrals/{id}/arrival"),
+        ("operator", "POST /api/v1/referrals/{id}/handover"),
+    ]
+    for role, act in extra_perms:
+        op.execute(sa.text(f"INSERT INTO permissions (action) VALUES ('{act}') ON CONFLICT DO NOTHING"))
+        op.execute(sa.text(f"INSERT INTO role_permissions (role_id, action) VALUES ('{role}', '{act}') ON CONFLICT DO NOTHING"))
 
 
 def downgrade():

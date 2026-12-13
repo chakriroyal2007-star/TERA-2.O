@@ -88,7 +88,39 @@ async def rank_ambulances_for_incident(
     now_dt = datetime.now(timezone.utc)
     results = []
 
+    busy_resp_ids = set(
+        db.scalars(
+            select(Mission.responder_id).where(
+                Mission.status.in_(["assigned", "acknowledged", "en_route", "on_scene", "transporting", "handover"])
+            )
+        ).all()
+    )
+    available_responders = list(db.scalars(
+        select(User).where(
+            User.role == "responder",
+            User.suspended.is_(False),
+            User.verified.is_(True),
+            User.id.notin_(busy_resp_ids) if busy_resp_ids else True,
+        )
+    ).all())
+    assigned_responder_ids = set()
+
     for amb in available_ambulances:
+        # Match available field responder
+        cand_resp = None
+        for r_cand in available_responders:
+            if r_cand.id not in assigned_responder_ids:
+                if amb.hospital_id and r_cand.hospital_id == amb.hospital_id:
+                    cand_resp = r_cand
+                    break
+        if not cand_resp:
+            for r_cand in available_responders:
+                if r_cand.id not in assigned_responder_ids:
+                    cand_resp = r_cand
+                    break
+        if cand_resp:
+            assigned_responder_ids.add(cand_resp.id)
+
         # 1. Determine vehicle coordinates (from last active telemetry or mission, fallback to city hub)
         last_m = db.scalar(
             select(Mission)
@@ -153,6 +185,9 @@ async def rank_ambulances_for_incident(
             "registration": amb.registration,
             "driver_name": amb.driver_name,
             "driver_phone": amb.driver_phone,
+            "responder_id": cand_resp.id if cand_resp else None,
+            "responder_name": cand_resp.name if cand_resp else (amb.driver_name or "Field Responder"),
+            "responder_phone": cand_resp.phone if cand_resp else (amb.driver_phone or "+91 98490 12345"),
             "vehicle_type": amb.vehicle_type or "Advanced Life Support (ALS)",
             "score": total_score,
             "eta_minutes": eta_minutes,

@@ -116,14 +116,17 @@ def staff():
             organization_id=horg.id,
             latitude=17.4100,
             longitude=78.4600,
+            verification_status="Approved",
+            capabilities=["Emergency trauma support", "ICU support"],
         )
         db.add(hospital)
         db.flush()
+        db.get(User, users["hospital"]).hospital_id = hospital.id
         dep = Department(name="Emergency department", hospital_id=hospital.id)
         db.add(dep)
         db.flush()
         cap = Capacity(department_id=dep.id, kind="emergency", total=1)
-        a = Ambulance(organization_id=o.id, registration="FIXTURE-001")
+        a = Ambulance(organization_id=o.id, registration="FIXTURE-001", active=True, verification_status="Approved")
         db.add_all([cap, a])
         db.flush()
         db.commit()

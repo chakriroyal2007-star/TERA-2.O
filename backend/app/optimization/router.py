@@ -16,6 +16,7 @@ from app.models import (
     Department,
     Capacity,
     Mission,
+    ResponderShift,
     Referral,
     User,
     Organization,
@@ -146,6 +147,8 @@ async def run_ambulance_allocation(
     available_ambulances = db.scalars(
         select(Ambulance).where(
             Ambulance.active.is_(True),
+            Ambulance.verification_status == "Approved",
+            Ambulance.id.in_(select(ResponderShift.ambulance_id).where(ResponderShift.ended_at.is_(None))),
             Ambulance.id.not_in(busy_ambulance_ids) if busy_ambulance_ids else True,
         )
     ).all()
