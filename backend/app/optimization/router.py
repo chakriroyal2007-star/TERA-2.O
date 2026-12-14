@@ -228,6 +228,8 @@ async def get_baseline_vs_optimized(
     user=Depends(roles("operator", "admin", "analyst")),
 ):
     """Runs empirical comparative evaluation between Baseline and TERA 2.0 Optimized systems."""
+    if not settings().testing:
+        raise HTTPException(503, "Simulation comparisons are unavailable outside isolated testing")
     incidents = db.scalars(select(Incident).where(Incident.is_hoax.is_(False)).limit(30)).all()
     ambulances = db.scalars(select(Ambulance)).all()
     hospitals = db.scalars(select(Hospital)).all()

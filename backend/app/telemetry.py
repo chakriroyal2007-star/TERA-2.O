@@ -74,7 +74,7 @@ def ingest_mission_telemetry(
         raise HTTPException(422, "Future GPS timestamp is not valid")
     if mission.location_at and recorded_at <= mission.location_at:
         raise HTTPException(409, "Out-of-order GPS update")
-    if not mission.telemetry_consent and data.consent is not True and not settings().testing:
+    if data.consent is False or (not mission.telemetry_consent and data.consent is not True and not settings().testing):
         raise HTTPException(403, "Location sharing consent is required")
     now_iso = recorded_at.isoformat()
 

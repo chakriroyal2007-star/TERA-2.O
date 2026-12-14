@@ -11,9 +11,11 @@ Subject to:
 """
 import math
 from typing import List, Dict, Any, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from sqlalchemy import select
-from app.models import Incident, Ambulance, Mission, User
+from app.models import Incident, Ambulance, Mission, User, ResponderShift, ResponderProfile, AmbulanceTelemetryHistory
+from app.config import settings
+from app.routing.service import RoutingService
 from .priority import calculate_incident_priority, PriorityWeights
 from .dijkstra import calculate_shortest_road_route, haversine_distance_meters
 from .hospital_ranking import rank_hospitals_for_transfer
@@ -140,7 +142,7 @@ async def allocate_ambulances_to_incidents(
                 available_responders.append({
                     "id": ru.id,
                     "name": ru.name,
-                    "phone": ru.phone or "+91 98490 12345",
+                    "phone": ru.phone,
                     "hospital_id": ru.hospital_id,
                 })
         except Exception:
@@ -151,21 +153,34 @@ async def allocate_ambulances_to_incidents(
     for amb in ambulances:
         if not amb.active:
             continue
-        lat = amb.current_latitude if amb.current_latitude is not None else 13.6288
-        lng = amb.current_longitude if amb.current_longitude is not None else 79.4192
-        cap = getattr(amb, "patient_capacity", 2) or 2
-        eq = getattr(amb, "equipment_level", "ALS") or "ALS"
+        responder = None
+        if not settings().testing:
+            if db is None or amb.verification_status != "Approved":
+                continue
+            shift = db.scalar(select(ResponderShift).where(ResponderShift.ambulance_id == amb.id, ResponderShift.ended_at.is_(None)))
+            profile = db.scalar(select(ResponderProfile).where(ResponderProfile.user_id == shift.responder_id, ResponderProfile.verification_status == "Approved")) if shift else None
+            responder = db.get(User, shift.responder_id) if profile else None
+            location = db.scalar(select(AmbulanceTelemetryHistory).where(AmbulanceTelemetryHistory.ambulance_id == amb.id, AmbulanceTelemetryHistory.recorded_at >= now_dt - timedelta(seconds=30)).order_by(AmbulanceTelemetryHistory.recorded_at.desc()).limit(1))
+            if not responder or responder.suspended or not responder.verified or not location or location.recorded_at < shift.started_at:
+                continue
+            lat, lng = location.latitude, location.longitude
+        else:
+            lat = amb.current_latitude if amb.current_latitude is not None else 13.6288
+            lng = amb.current_longitude if amb.current_longitude is not None else 79.4192
+        cap = amb.patient_capacity
+        eq = amb.equipment_level
         available_pool.append({
             "ambulance": amb,
             "id": amb.id,
             "registration": amb.registration,
-            "vehicle_type": amb.vehicle_type or "Advanced Life Support (ALS)",
+            "vehicle_type": amb.vehicle_type,
             "patient_capacity": cap,
             "equipment_level": eq,
             "latitude": lat,
             "longitude": lng,
-            "driver_name": amb.driver_name or "Fleet Crew",
-            "driver_phone": amb.driver_phone or "+91 91211 08108",
+            "driver_name": amb.driver_name,
+            "driver_phone": amb.driver_phone,
+            "shift_responder": responder,
         })
 
     assigned_ambulance_ids = set()
@@ -195,10 +210,15 @@ async def allocate_ambulances_to_incidents(
             for cand in available_pool:
                 if cand["id"] in assigned_ambulance_ids:
                     continue
-
-                dist_km, eta_mins = calculate_travel_estimate(
-                    cand["latitude"], cand["longitude"], inc_lat, inc_lng
-                )
+                if settings().testing:
+                    dist_km, eta_mins = calculate_travel_estimate(cand["latitude"], cand["longitude"], inc_lat, inc_lng)
+                else:
+                    if inc.latitude is None or inc.longitude is None:
+                        continue
+                    route = await RoutingService().get_directions((cand["latitude"], cand["longitude"]), (inc.latitude, inc.longitude))
+                    if route.duration_seconds is None:
+                        continue
+                    dist_km, eta_mins = round(route.distance_meters / 1000, 2), round(route.duration_seconds / 60, 1)
 
                 cost, reason = compute_assignment_cost(
                     incident_priority_score=p_score,
@@ -229,7 +249,12 @@ async def allocate_ambulances_to_incidents(
                 # Match best candidate responder
                 cand_resp = None
                 amb_obj = best_cand["ambulance"]
+                if not settings().testing:
+                    shift_user = best_cand["shift_responder"]
+                    cand_resp = {"id": shift_user.id, "name": shift_user.name, "phone": shift_user.phone, "hospital_id": shift_user.hospital_id}
                 for r_cand in available_responders:
+                    if cand_resp:
+                        break
                     if r_cand["id"] not in assigned_responder_ids:
                         if getattr(amb_obj, "hospital_id", None) and r_cand["hospital_id"] == amb_obj.hospital_id:
                             cand_resp = r_cand
@@ -268,7 +293,7 @@ async def allocate_ambulances_to_incidents(
                     "driver_phone": best_cand["driver_phone"],
                     "responder_id": cand_resp["id"] if cand_resp else None,
                     "responder_name": cand_resp["name"] if cand_resp else (best_cand["driver_name"] or "Field Responder"),
-                    "responder_phone": cand_resp["phone"] if cand_resp else (best_cand["driver_phone"] or "+91 98490 12345"),
+                    "responder_phone": cand_resp["phone"] if cand_resp else best_cand["driver_phone"],
                     "hospital_id": top_hosp["hospital_id"] if top_hosp else getattr(inc, "hospital_id", None),
                     "hospital_name": top_hosp["hospital_name"] if top_hosp else None,
                     "hospital_phone": top_hosp.get("emergency_phone") or top_hosp.get("phone") if top_hosp else None,
@@ -295,7 +320,7 @@ async def allocate_ambulances_to_incidents(
                 "priority": inc.priority,
                 "unserved_patients": needed_patients,
                 "total_patients": p_count,
-                "reason": "Insufficient available ambulance fleet capacity in service area",
+                "reason": "No eligible vehicle with current location and an available route, or insufficient capacity",
             })
 
     total_patients_req = sum(item["patient_count"] for item in prioritized_incidents)

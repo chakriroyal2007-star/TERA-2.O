@@ -77,7 +77,7 @@ class Location(BaseModel):
 
 
 class LocationShare(Location):
-    consent: bool = False
+    consent: bool | None = None
 
 
 class IncidentCreate(Location):
@@ -258,7 +258,7 @@ def get_incident(db, id, user=None, lock=False):
             .join(Capacity)
             .join(Department)
             .join(Hospital)
-            .where(Referral.incident_id == i.id, Hospital.organization_id == user.organization_id)
+            .where(Referral.incident_id == i.id, Hospital.id == user.hospital_id)
         )
         if not found:
             raise HTTPException(404, "Incident not found")
@@ -2206,6 +2206,8 @@ async def get_dispatch_recommendations(
     user=Depends(roles("operator", "admin", "analyst")),
     db=Depends(get_db),
 ):
+    if not settings().testing:
+        raise HTTPException(503, "Dispatch recommendations are unavailable until live location and routing are validated")
     inc = get_incident(db, incident_id, user)
     busy = set(db.scalars(select(Mission.ambulance_id).where(Mission.status != "completed")))
     q_amb = select(Ambulance).where(Ambulance.active.is_(True), Ambulance.id.notin_(busy))

@@ -32,6 +32,8 @@ def save_evidence_data(key: str, data: bytes, mime: str):
     try:
         storage().put_object(Bucket=settings().s3_bucket, Key=key, Body=data, ContentType=mime)
     except Exception:
+        if settings().environment == "production":
+            raise HTTPException(503, "Evidence storage is unavailable; please retry")
         local_path = Path(settings().recordings_dir) / "evidence" / key
         local_path.parent.mkdir(parents=True, exist_ok=True)
         local_path.write_bytes(data)
@@ -42,6 +44,8 @@ def get_evidence_stream(key: str):
         obj = storage().get_object(Bucket=settings().s3_bucket, Key=key)
         return obj["Body"].iter_chunks()
     except Exception:
+        if settings().environment == "production":
+            raise HTTPException(503, "Evidence storage is unavailable; please retry")
         local_path = Path(settings().recordings_dir) / "evidence" / key
         if local_path.exists():
             def iter_file():
