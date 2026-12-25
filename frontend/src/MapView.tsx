@@ -11,18 +11,22 @@ import {
   Marker,
 } from "react-leaflet";
 import L from "leaflet";
-import markerIcon from "leaflet/dist/images/marker-icon.png";
-import markerRetinaIcon from "leaflet/dist/images/marker-icon-2x.png";
-import markerShadow from "leaflet/dist/images/marker-shadow.png";
 import { GoogleSatelliteMap, type GooglePin } from "./GoogleSatelliteMap";
 import "leaflet/dist/leaflet.css";
 
 // Fix Leaflet's default icon url issues in bundled environments
+const defaultMarkerSvg = `data:image/svg+xml;utf8,${encodeURIComponent(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 36" width="24" height="36">
+  <path d="M12 0C5.373 0 0 5.373 0 12c0 9 12 24 12 24s12-15 12-24c0-6.627-5.373-12-12-12z" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+  <circle cx="12" cy="12" r="5" fill="#ffffff"/>
+</svg>
+`)}`;
+
 delete (L.Icon.Default.prototype as any)._getIconUrl;
 L.Icon.Default.mergeOptions({
-  iconRetinaUrl: markerRetinaIcon,
-  iconUrl: markerIcon,
-  shadowUrl: markerShadow,
+  iconRetinaUrl: defaultMarkerSvg,
+  iconUrl: defaultMarkerSvg,
+  shadowUrl: "",
 });
 
 const googleMapsKey = import.meta.env.VITE_GOOGLE_MAPS_BROWSER_KEY?.trim();
@@ -288,8 +292,12 @@ function InvalidateSizeHandler() {
     const update = () => map.invalidateSize({ pan: false });
     const observer = new ResizeObserver(update);
     observer.observe(map.getContainer());
+    document.addEventListener("visibilitychange", update);
     update();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", update);
+    };
   }, [map]);
   return null;
 }
