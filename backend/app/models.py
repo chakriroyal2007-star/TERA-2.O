@@ -1072,3 +1072,13 @@ class ServiceComplaint(Identity, Base):
         Index("service_complaint_queue", "status", "created_at"),
         Index("service_complaint_citizen", "citizen_id", "created_at"),
     )
+
+
+class PoliceHandoff(Identity, Base):
+    __tablename__ = "police_handoffs"
+
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), unique=True)
+    status: Mapped[str] = mapped_column(String(20))
+    payload: Mapped[dict] = mapped_column(JSON)
+    acknowledgement_id: Mapped[str | None] = mapped_column(String(160))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

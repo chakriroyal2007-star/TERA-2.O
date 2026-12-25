@@ -1,3 +1,4 @@
+import { PoliceHandoff } from "./PoliceHandoff";
 import { DispatchTrackingUpdates } from "./DispatchTrackingUpdates";
 import { reportingForLabels } from "./components/ReportingForField";
 import { TranscriptHistory } from "./components/voice/TranscriptHistory";
@@ -2125,6 +2126,7 @@ export function IncidentDetail({ user }: { user: User }) {
         <div>
           {ops && (
             <>
+              <PoliceHandoff incidentId={i.id} />
               <Panel title="Coordinate response">
                 {[...(i.events ?? [])].reverse().find((event) => event.kind.startsWith("incident.cancellation_"))?.kind === "incident.cancellation_requested" && (
                   <section>

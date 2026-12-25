@@ -8,7 +8,8 @@ import { replaceSavedTrackingCode } from "./GuestCases";
 type Share = { id: string; created_at: string; expires_at: string };
 
 export function TrackingShareControls({ code }: { code: string }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => window.location.hash === "#inform-family");
+  const [phone, setPhone] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const client = useQueryClient();
   const path = "/public/track/" + encodeURIComponent(code) + "/shares";
@@ -33,8 +34,14 @@ export function TrackingShareControls({ code }: { code: string }) {
     ? new URL("/track/shared#" + create.data.token, window.location.origin).href
     : "";
 
+  const message = `An emergency report was filed in TERA. Follow its shared status: ${shareUrl}`;
+  const recipient = phone.trim().replace(/[ ()-]/g, "");
+  const smsLink = /^\+?[0-9]{7,15}$/.test(recipient)
+    ? `sms:${recipient}${/iPhone|iPad|iPod/.test(navigator.userAgent) ? "&" : "?"}body=${encodeURIComponent(message)}`
+    : "";
+
   return (
-    <Panel title="Share case status">
+    <section id="inform-family"><Panel title="Inform family">
       <p>Create a status-only link for someone you trust. Anyone with the link can see the case number and status for up to 24 hours.</p>
       <button className="secondary" type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
         {open ? "Hide share links" : "Manage share links"}
@@ -59,6 +66,17 @@ export function TrackingShareControls({ code }: { code: string }) {
                   setCopyStatus("Select the status link to copy it.");
                 }
               }}>Copy status link</button>
+              {typeof navigator.share === "function" && <button className="secondary" type="button"
+                onClick={() => { void navigator.share({ text: message }).catch((error: unknown) => {
+                  if (!(error instanceof DOMException && error.name === "AbortError")) setCopyStatus("Copy the status link to share it.");
+                }); }}>Share with a contact</button>}
+              <label>Family phone number
+                <input type="tel" value={phone} maxLength={24} onChange={(event) => setPhone(event.target.value)}
+                  placeholder="Enter a number you have permission to notify" />
+              </label>
+              {smsLink && <a className="secondary" href={smsLink}>Open SMS draft</a>}
+              {phone && !smsLink && <p>Enter a valid number with the country code if needed.</p>}
+              <p>Review the recipient and send the message in your phone’s messaging app. TERA doesn’t store this number or confirm delivery.</p>
               {copyStatus && <p role="status">{copyStatus}</p>}
             </>
           )}
@@ -73,7 +91,7 @@ export function TrackingShareControls({ code }: { code: string }) {
           <ErrorBox error={shares.error || create.error || revoke.error} />
         </div>
       )}
-    </Panel>
+    </Panel></section>
   );
 }
 

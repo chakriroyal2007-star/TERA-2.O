@@ -11,6 +11,16 @@ class CampusAccessPoint(BaseModel):
     longitude: float = Field(ge=-180, le=180)
 
 
+class PoliceStation(BaseModel):
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    organization_id: str = Field(min_length=1, max_length=36)
+    name: str = Field(min_length=1, max_length=160)
+    phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$")
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    coverage_km: float = Field(gt=0, le=250)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     database_url: str = "sqlite:////tmp/tera.db"
@@ -24,6 +34,9 @@ class Settings(BaseSettings):
     demo_mode: bool = False
     campus_access_points: list[CampusAccessPoint] = Field(default_factory=list, max_length=100)
     pilot_dispatch_enforced: bool = False
+    police_stations: list[PoliceStation] = Field(default_factory=list, max_length=2000)
+    police_gateway_url: str = ""
+    police_gateway_token: str = ""
     crew_acknowledgement_minutes: int = Field(default=3, ge=1, le=60)
     hospital_capacity_fresh_minutes: int = Field(default=30, ge=1, le=1440)
     hospital_reservation_minutes: int = Field(default=60, ge=5, le=240)

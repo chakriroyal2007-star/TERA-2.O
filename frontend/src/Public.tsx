@@ -909,6 +909,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 <Navigation size={18} /> Track My Incident Status
               </Link>
             </div>
+            <Link className="secondary" to={`/track/${encodeURIComponent(submittedIncident.tracking_code)}#inform-family`}>Inform family</Link>
             <SaveGuestCase caseId={submittedIncident.case_id} trackingCode={submittedIncident.tracking_code} />
 
 

@@ -11,7 +11,7 @@ logger = logging.getLogger("tera.access")
 from .config import settings
 from .db import engine
 from .security import redis, roles
-from . import auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints
+from . import auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff
 from .speech import router as speech_router
 from .speech.storage import ensure_local_storage_dir, get_s3
 from .companion.router import router as companion_router
@@ -49,7 +49,7 @@ app.add_middleware(
     max_age=600,
 )
 
-modules = (auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints)
+modules = (auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff)
 for module in modules:
     app.include_router(module.router, prefix="/api/v1")
     app.include_router(module.router, prefix="/api")

@@ -33,6 +33,12 @@ test("a citizen creates, opens and revokes a limited status link", async ({ page
   await page.getByRole("button", { name: "Create status link" }).click();
   const link = page.getByLabel("Status link", { exact: true });
   await expect(link).toHaveValue(new RegExp("/track/shared#" + token + "$"));
+  await page.getByLabel("Family phone number").fill("+91 90000 00100");
+  const draft = await page.getByRole("link", { name: "Open SMS draft" }).getAttribute("href");
+  expect(decodeURIComponent(draft!)).toContain("sms:+919000000100");
+  expect(decodeURIComponent(draft!)).toContain("/track/shared#" + token);
+  expect(decodeURIComponent(draft!)).not.toContain(code);
+
   const recipient = await context.newPage();
   await recipient.goto(await link.inputValue());
   await expect(recipient.getByRole("heading", { name: "Case TERA-FIXTURE" })).toBeVisible();
