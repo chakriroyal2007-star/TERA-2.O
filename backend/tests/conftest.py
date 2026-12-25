@@ -29,8 +29,13 @@ os.environ["DATABASE_URL"] = _detect_db_url()
 os.environ["REDIS_URL"] = _detect_redis_url()
 os.environ.setdefault("PUBLIC_URL", "http://testserver")
 os.environ["TESTING"] = "true"
-# Test processes must never inherit local paid-provider or OAuth credentials.
-for key in ("OPENAI_API_KEY", "SARVAM_API_KEY", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SPEECH_PROVIDER_API_KEY"):
+# Tests for provider adapters explicitly replace the relevant configuration or transport.
+os.environ["ROUTING_PROVIDER"] = "straight_line"
+for key in (
+    "OPENAI_API_KEY", "OPENROUTER_API_KEY", "SARVAM_API_KEY", "SARVAM_VOICE_AGENT_API_KEY",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SPEECH_PROVIDER_API_KEY",
+    "GOOGLE_DIRECTIONS_API_KEY", "MAPBOX_ACCESS_TOKEN",
+):
     os.environ[key] = ""
 os.environ["SMTP_TLS"] = "false"
 import pytest

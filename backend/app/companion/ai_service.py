@@ -109,7 +109,7 @@ IMPORTANT RULES:
             f"- Location: {incident_context.get('address', 'Current Location')}\n"
             f"- Severity: {incident_context.get('severity', 'High')}\n"
             f"- Affected Count: {incident_context.get('people_affected', 'Unknown')}\n"
-            f"- Status: Responders alerted / in dispatch queue.\n"
+            f"- Recorded case status: {incident_context.get('status', 'unknown')}\n"
         )
 
         messages = [
@@ -129,7 +129,7 @@ IMPORTANT RULES:
         # deterministic safety engine below remains available during outages.
         if not api_key:
             parsed_result = cls._build_rule_based_response(incident_context, user_message, lang)
-            parsed_result["provider_status"] = "OpenRouter is not configured; verified safety fallback is active."
+            parsed_result["provider_status"] = "Limited guidance mode. The AI chat provider is unavailable."
             parsed_result["video"] = find_video_for_situation(
                 f"{incident_context.get('category', '')} {incident_context.get('description', '')} {user_message or ''}",
                 incident_context.get("category", ""),
@@ -188,6 +188,7 @@ IMPORTANT RULES:
         if not parsed_result:
             logger.warning(f"AI LLM generation fallback triggered: {last_error}")
             parsed_result = cls._build_rule_based_response(incident_context, user_message, lang)
+            parsed_result["provider_status"] = "Limited guidance mode. The AI chat provider is unavailable."
 
         # The most recent citizen message takes precedence over the initial
         # category: a road collision can become a CPR emergency.

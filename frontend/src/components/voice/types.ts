@@ -1,4 +1,4 @@
-import { ExtractedIncidentData } from "../../api";
+import type { ExtractedIncidentData, ReporterMeetingLocation, ReportingFor } from "../../api";
 
 export interface ProviderHealth {
   status: "ONLINE" | "DEGRADED" | "NOT_CONFIGURED" | "OFFLINE";
@@ -15,31 +15,21 @@ export interface VoiceReporterProps {
     case_id: string;
     tracking_code: string;
     pdf_url: string;
+    intake_coverage?: string | null;
     category: string;
     address: string;
+    language?: string;
   }) => void;
+  reportingFor?: ReportingFor;
+  reporterMeetingLocation?: ReporterMeetingLocation;
+  invalidMeetingLocation?: boolean;
   initialAddress?: string;
   initialLat?: string;
   initialLng?: string;
   onLocationChange?: (lat: string, lng: string, address: string) => void;
+  onCoverageCategoryChange?: (category: ExtractedIncidentData["category"] | undefined) => void;
+  onAssistanceCountChange?: (count: string) => void;
   onExtractionApplied?: (extraction: ExtractedIncidentData, transcript: string) => void;
-}
-
-export async function reverseGeocode(lat: number, lng: number): Promise<string> {
-  try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`,
-      { headers: { "Accept-Language": "en" } }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (data.display_name) {
-        const parts = data.display_name.split(", ");
-        return parts.slice(0, 4).join(", ");
-      }
-    }
-  } catch (_) {}
-  return `GPS: ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
 }
 
 export function detectSupportedAudioMime(): { mime: string; cleanMime: string; ext: string } {

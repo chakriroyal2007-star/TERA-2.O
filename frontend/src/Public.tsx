@@ -1,4 +1,9 @@
-import { useState, useEffect } from "react";
+import { GuestCases, SaveGuestCase } from "./GuestCases";
+import { TrackingSummaryVerification } from "./TrackingSummaryVerification";
+import { PublishedTrackingUpdates } from "./DispatchTrackingUpdates";
+import { PrivateTrackingAccess, TrackingRecoveryPanel, TrackingShareControls } from "./TrackingShare";
+import { ReportingForField } from "./components/ReportingForField";
+import { useState, useEffect, useRef } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
@@ -29,7 +34,7 @@ import {
   User,
   Phone,
 } from "lucide-react";
-import { api, apiUrl, queryClient, date, label } from "./api";
+import { api, apiUrl, date, label, requestId, type ReporterMeetingLocation, type ReportingFor } from "./api";
 import {
   PageHead,
   ErrorBox,
@@ -40,6 +45,7 @@ import {
 } from "./components";
 import { Map } from "./Map";
 import { VoiceReporter } from "./VoiceRecorder";
+import { loadGuidedDraft } from "./components/voice/guidedDraft";
 import { EmergencyCompanion } from "./EmergencyCompanion";
 import { LANGUAGES, SupportedLanguage, getPreferredLanguage, setPreferredLanguage, t } from "./i18n";
 
@@ -79,7 +85,7 @@ export function PublicNav() {
       <div style={{ display: "flex", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
         <Link to="/report">{t("reportEmergency")}</Link>
         <Link to="/track">{t("trackReport")}</Link>
-        <Link
+        {import.meta.env.VITE_DEMO_MODE === "true" && (<Link
           to="/dbms"
           style={{
             display: "inline-flex",
@@ -96,12 +102,14 @@ export function PublicNav() {
           }}
         >
           <Database size={15} /> {t("dbmsStudio")}
-        </Link>
+        </Link>)}
         <select
           value={lang}
           onChange={(e) => changeLang(e.target.value as SupportedLanguage)}
           aria-label="Language selector"
           style={{
+            width: "auto",
+            maxWidth: "100%",
             background: "var(--surface, #1e293b)",
             border: "1px solid var(--border, #334155)",
             color: "var(--foreground, #f8fafc)",
@@ -126,26 +134,20 @@ export function PublicNav() {
   );
 }
 
-export function Landing() {
-  const nav = useNavigate();
-  const [launchingRole, setLaunchingRole] = useState<string | null>(null);
+export function PublicInformationLinks() {
+  return (
+    <nav aria-label="TERA information" style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+      <Link to="/how-it-works">How it works</Link>
+      <Link to="/saathi">TERA Saathi</Link>
+      <Link to="/partners">Partners</Link>
+      <Link to="/support">Support</Link>
+      <Link to="/privacy">Privacy</Link>
+      <Link to="/terms">Pilot terms</Link>
+    </nav>
+  );
+}
 
-  const handleRoleLaunch = async (r: any) => {
-    setLaunchingRole(r.roleKey);
-    try {
-      const user = await api<any>("/auth/login", "POST", {
-        email: r.email,
-        password: "Emergency@2025!",
-        mfa_code: null,
-      });
-      queryClient.setQueryData(["me"], user);
-      nav(r.dest);
-    } catch {
-      nav(`/login?role=${r.roleKey.toLowerCase()}`);
-    } finally {
-      setLaunchingRole(null);
-    }
-  };
+export function Landing() {
   const categories = [
     {
       id: "medical",
@@ -196,40 +198,30 @@ export function Landing() {
       icon: Radio,
       name: "Control Operators",
       roleKey: "Operator",
-      email: "operator@tera.org",
-      dest: "/app",
       text: "Verify voice and text reports. Coordinate resources. Monitor dispatches.",
     },
     {
       icon: HeartPulse,
       name: "Hospital Coordinators",
       roleKey: "Hospital",
-      email: "hospital@tera.org",
-      dest: "/app/hospitals",
       text: "Keep department bed capacities current and prepare for incoming arrivals.",
     },
     {
       icon: Truck,
       name: "Field Responders",
       roleKey: "Responder",
-      email: "responder@tera.org",
-      dest: "/app/missions",
       text: "Receive mission assignments, update en-route status, and complete handovers.",
     },
     {
       icon: ChartNoAxesCombined,
       name: "Operational Analysts",
       roleKey: "Analyst",
-      email: "analyst@tera.org",
-      dest: "/app/analytics",
       text: "Audit response times, verify dispatch SLAs, and inspect performance trends.",
     },
     {
       icon: Users,
       name: "System Administrators",
       roleKey: "Admin",
-      email: "admin@tera.org",
-      dest: "/app",
       text: "Manage team credentials, hospital facilities, ambulances, and RBAC policies.",
     },
   ];
@@ -256,10 +248,12 @@ export function Landing() {
               <Link className="primary bright" to="/report">
                 Start Emergency Report <ArrowUpRight size={19} />
               </Link>
+              <a className="secondary" href="tel:112">Call 112</a>
+              <Link className="text-link" to="/report/sos">Quick SOS</Link>
               <Link className="text-link" to="/track">
                 Track a Report <ArrowRight size={17} />
               </Link>
-              <Link
+              {import.meta.env.VITE_DEMO_MODE === "true" && (<Link
                 to="/dbms"
                 style={{
                   display: "inline-flex",
@@ -278,10 +272,10 @@ export function Landing() {
                 }}
               >
                 <Database size={18} /> DBMS Studio ⚡
-              </Link>
+              </Link>)}
             </div>
             <div className="hero-note">
-              <ShieldCheck size={17} /> No account needed to report. Free public emergency coordination.
+              <ShieldCheck size={17} /> No account needed to report. TERA is in pilot mode. Emergency response is available only in participating service areas.
             </div>
           </div>
           <div
@@ -405,27 +399,27 @@ export function Landing() {
 
         <section className="role-grid">
           {roles.map((r) => (
-            <div
+            <Link
               className="role-card"
               key={r.name}
-              onClick={() => handleRoleLaunch(r)}
+              to={`/login?role=${r.roleKey.toLowerCase()}`}
               style={{ cursor: "pointer", position: "relative" }}
             >
               <r.icon />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <h3>{r.name}</h3>
                 <span style={{ fontSize: "0.72rem", background: "rgba(16, 185, 129, 0.15)", color: "#10b981", padding: "2px 6px", borderRadius: "4px", fontWeight: 700 }}>
-                  {launchingRole === r.roleKey ? "Launching…" : `Launch ${r.roleKey} Desk →`}
+                  Sign in as {r.roleKey}
                 </span>
               </div>
               <p>{r.text}</p>
               <ArrowUpRight className="role-arrow" size={18} />
-            </div>
+            </Link>
           ))}
         </section>
 
         <div className="deployment-note">
-          TERA Platform · Emergency reports are queued immediately in PostgreSQL and dispatched to active operators.
+          TERA records submitted reports for operator review. Dispatch depends on staffed coverage and operator confirmation.
         </div>
       </main>
       <footer>
@@ -433,12 +427,10 @@ export function Landing() {
         <div style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "0.78rem", color: "var(--muted)", maxWidth: "600px" }}>
           <span>Temporal Emergency Resource Allocation & Coordination (TERA 112/108)</span>
           <span style={{ fontSize: "0.74rem" }}>
-            ⚖️ <strong>Emergency Advisory Notice:</strong> TERA is an emergency dispatch and clinical triage coordination platform. For life-threatening emergencies, dial <strong>112</strong> or <strong>108</strong> directly. AI first-aid companion guidance is advisory and aligned with AHA/NDMA protocols.
+            For immediate emergency assistance in India, <a href="tel:112">call 112</a>.
           </span>
         </div>
-        <Link to="/report">
-          Start a Report <ArrowUpRight size={14} />
-        </Link>
+        <PublicInformationLinks />
       </footer>
     </>
   );
@@ -457,7 +449,9 @@ const reportSchema = z
       .string()
       .min(10, "Describe the situation in at least 10 characters")
       .max(5000),
-    address: z.string().min(3, "Enter a location or landmark").max(500),
+    address: z.string().min(3, "Enter a location or landmark").max(240),
+    building_access: z.string().max(100).optional(),
+    pickup_access: z.string().max(100).optional(),
     latitude: z.union([
       z.literal(""),
       z.coerce.number<string | number>().min(-90).max(90),
@@ -466,7 +460,7 @@ const reportSchema = z
       z.literal(""),
       z.coerce.number<string | number>().min(-180).max(180),
     ]),
-    casualties_count: z.union([z.literal(""), z.coerce.number().min(0)]).optional(),
+    casualties_count: z.union([z.literal(""), z.coerce.number().int().min(0).max(100000)]).optional(),
     severity: z.enum(["low", "medium", "high", "critical"]).optional(),
     reporter_name: z.string().max(100).optional(),
     reporter_phone: z.string().max(30).optional(),
@@ -497,21 +491,39 @@ async function reverseGeocode(lat: number, lng: number): Promise<string> {
   return `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
 }
 
-export function ReportPage() {
+export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } = {}) {
   const nav = useNavigate();
-  const [reportMode, setReportMode] = useState<"voice" | "text">("text");
+  const submissionKey = useRef<string | null>(null);
+  const [reportMode, setReportMode] = useState<"voice" | "text">(() => initialMode ?? (loadGuidedDraft() ? "voice" : "text"));
+  const [reportingFor, setReportingFor] = useState<ReportingFor | undefined>(() =>
+    initialMode === "text" ? undefined : loadGuidedDraft()?.reportingFor,
+  );
   const [geoWarning, setGeoWarning] = useState<string>("");
   const [geoBusy, setGeoBusy] = useState(false);
+  const [gpsCandidate, setGpsCandidate] = useState<GeolocationCoordinates | null>(null);
+  const [pinAccuracy, setPinAccuracy] = useState<number | null>(null);
+  const [meetingLandmark, setMeetingLandmark] = useState("");
+  const [meetingGps, setMeetingGps] = useState<GeolocationCoordinates | null>(null);
+  const trimmedLandmark = meetingLandmark.trim();
+  const invalidMeetingLocation = !meetingGps && trimmedLandmark.length > 0 && trimmedLandmark.length < 3;
+  const reporterMeetingLocation: ReporterMeetingLocation | undefined = meetingGps || trimmedLandmark.length >= 3
+    ? { landmark: trimmedLandmark, latitude: meetingGps?.latitude ?? null, longitude: meetingGps?.longitude ?? null }
+    : undefined;
   const [address, setAddress] = useState("");
   const [latitude, setLatitude] = useState("");
   const [longitude, setLongitude] = useState("");
   const [evidenceList, setEvidenceList] = useState<{ id: string; name: string; previewUrl: string }[]>([]);
   const [evidenceBusy, setEvidenceBusy] = useState(false);
-  const [selectedHospitalId, setSelectedHospitalId] = useState<string>("");
+  const [evidenceError, setEvidenceError] = useState("");
 
-  const hospitalList = useQuery({
-    queryKey: ["public-hospitals"],
-    queryFn: () => api<any[]>("/public/hospitals"),
+  const campusAccess = useQuery({
+    queryKey: ["campus-access"],
+    queryFn: () => api<{
+      name: string;
+      ambulance_entrance: string;
+      latitude: number;
+      longitude: number;
+    }[]>("/public/campus-access"),
   });
 
   // Post-submission state
@@ -522,6 +534,8 @@ export function ReportPage() {
     pdf_url: string;
     category: string;
     address: string;
+    language?: string;
+    intake_coverage?: string | null;
   } | null>(null);
 
   const [companionOpen, setCompanionOpen] = useState(false);
@@ -534,14 +548,34 @@ export function ReportPage() {
       address: "",
       latitude: "",
       longitude: "",
-      severity: "medium",
       reporter_name: "",
       reporter_phone: "",
     },
   });
 
+  const [voiceCoverageCategory, setVoiceCoverageCategory] = useState<ReportValues["category"]>();
+  const manualCategory = form.watch("category");
+  const coverageCategory = reportMode === "voice" ? voiceCoverageCategory : manualCategory;
+  const coverage = useQuery({
+    queryKey: ["public-coverage", latitude, longitude, coverageCategory],
+    queryFn: () => api<{ covered: boolean; organizations: string[] }>(
+      "/public/coverage?" + new URLSearchParams({
+        latitude, longitude, ...(coverageCategory ? { category: coverageCategory } : {}),
+      }),
+    ),
+    enabled: !!latitude && !!longitude && Math.abs(Number(latitude)) <= 90 && Math.abs(Number(longitude)) <= 180,
+    retry: false,
+    refetchInterval: 30000,
+  });
+
   const m = useMutation({
     mutationFn: async (v: ReportValues) => {
+      submissionKey.current ??= requestId();
+      const reportAddress = [
+        v.address,
+        v.building_access?.trim() && `Building or floor: ${v.building_access.trim()}`,
+        v.pickup_access?.trim() && `Gate or pickup point: ${v.pickup_access.trim()}`,
+      ].filter(Boolean).join(" · ");
       const citizenContact =
         v.reporter_name && v.reporter_phone
           ? `${v.reporter_name} (Phone: ${v.reporter_phone})`
@@ -555,22 +589,27 @@ export function ReportPage() {
           tracking_code: string;
           status: string;
           pdf_url: string;
+          intake_coverage?: string | null;
         }>("/incidents", "POST", {
           category: v.category,
+          reporting_for: reportingFor,
           description: v.description,
-          address: v.address,
+          address: reportAddress,
+          idempotency_key: submissionKey.current,
           latitude: v.latitude === "" ? null : Number(v.latitude),
           longitude: v.longitude === "" ? null : Number(v.longitude),
-          casualties_count: v.casualties_count ? Number(v.casualties_count) : null,
-          severity: v.severity || "medium",
-          hospital_id: selectedHospitalId || null,
+          casualties_count: typeof v.casualties_count === "number" ? v.casualties_count : null,
+          severity: v.severity,
           citizen_contact: citizenContact,
+          reporter_meeting_location: reporterMeetingLocation,
           evidence_ids: evidenceList.map((e) => e.id),
         });
 
     },
     onSuccess: (r, v) => {
+      submissionKey.current = null;
       setSubmittedIncident({
+        intake_coverage: r.intake_coverage,
         id: r.id,
         case_id: r.case_id,
         tracking_code: r.tracking_code,
@@ -591,41 +630,60 @@ export function ReportPage() {
     form.setValue("address", address);
   }, [address]);
 
-  // Handle map clicks
-  async function handleMapLocationSelect(lat: number, lng: number) {
-    setLatitude(lat.toFixed(6));
-    setLongitude(lng.toFixed(6));
+  const lastLocationRequest = useRef(0);
+  const lastMapAddress = useRef("");
+
+  function changeReportingFor(value: ReportingFor | undefined) {
+    setReportingFor(value);
+    if (value !== "elsewhere" || pinAccuracy === null) return;
+    lastLocationRequest.current += 1;
+    setPinAccuracy(null);
+    setLatitude("");
+    setLongitude("");
+    const automaticAddress = lastMapAddress.current;
+    setAddress((previous) => previous === automaticAddress ? "" : previous);
+    lastMapAddress.current = "";
+  }
+
+  async function handleMapLocationSelect(lat: number, lng: number, accuracy: number | null = null) {
+    setGpsCandidate(null);
+    setPinAccuracy(accuracy);
+    const requestId = ++lastLocationRequest.current;
+    const latText = lat.toFixed(6);
+    const lngText = lng.toFixed(6);
+    const coordinates = `${latText}, ${lngText}`;
+    setLatitude(latText);
+    setLongitude(lngText);
     setGeoWarning("");
-    const rev = await reverseGeocode(lat, lng);
-    if (rev) {
-      setAddress(rev);
+    const previousMapAddress = lastMapAddress.current;
+    setAddress((previous) => previous && previous !== previousMapAddress ? previous : coordinates);
+    lastMapAddress.current = coordinates;
+    const resolved = await reverseGeocode(lat, lng);
+    if (resolved && requestId === lastLocationRequest.current) {
+      setAddress((previous) => previous === coordinates ? resolved : previous);
+      lastMapAddress.current = resolved;
     }
   }
 
   function locate() {
     setGeoBusy(true);
     setGeoWarning("");
+    setGpsCandidate(null);
     if (!navigator.geolocation) {
       setGeoBusy(false);
       setGeoWarning("Geolocation is not supported by your browser. You can enter an address or click on the map to set a pin.");
       return;
     }
     navigator.geolocation.getCurrentPosition(
-      async (p) => {
-        const latStr = p.coords.latitude.toFixed(6);
-        const lngStr = p.coords.longitude.toFixed(6);
-        setLatitude(latStr);
-        setLongitude(lngStr);
+      (p) => {
         setGeoBusy(false);
-        const rev = await reverseGeocode(p.coords.latitude, p.coords.longitude);
-        if (rev) {
-          setAddress(rev);
-        }
+        setGpsCandidate(p.coords);
       },
-      (e) => {
+      (error) => {
         setGeoBusy(false);
-        // Friendly notice - NEVER block reporting
-        setGeoWarning("📍 Location permission was not granted by your browser. You can type your location manually or click anywhere on the map to place an emergency marker. Report submission is never blocked.");
+        setGeoWarning(error.code === 1
+          ? "Location permission was denied. Enter a landmark or place the incident pin on the map."
+          : "Your GPS position is unavailable. Enter a landmark or place the incident pin on the map.");
       },
       { enableHighAccuracy: true, timeout: 15000 },
     );
@@ -634,6 +692,7 @@ export function ReportPage() {
   async function handleEvidenceUpload(files: FileList | null) {
     if (!files || !files.length) return;
     setEvidenceBusy(true);
+    setEvidenceError("");
     try {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -644,7 +703,7 @@ export function ReportPage() {
         setEvidenceList((prev) => [...prev, { id: res.id, name: file.name, previewUrl }]);
       }
     } catch (e: any) {
-      setGeoWarning(e.message || "Failed to upload photo evidence.");
+      setEvidenceError(e.message || "Failed to upload photo evidence.");
     } finally {
       setEvidenceBusy(false);
     }
@@ -698,6 +757,9 @@ export function ReportPage() {
             <p style={{ color: "#94a3b8", fontSize: "1rem", maxWidth: "540px", margin: "0 auto 1.5rem auto" }}>
               Your report has been saved in the dispatch queue. Submission does not confirm a responder assignment. Call 112 for emergency help.
             </p>
+            {submittedIncident.intake_coverage === "outside" && (
+              <p role="status">No staffed pilot coverage was found when the report was received. <a href="tel:112">Call 112</a> for immediate help.</p>
+            )}
 
             <div
               style={{
@@ -794,6 +856,7 @@ export function ReportPage() {
                     incidentId={submittedIncident.id}
                     trackingCode={submittedIncident.tracking_code}
                     initialCategory={submittedIncident.category}
+                    initialLanguage={submittedIncident.language || getPreferredLanguage()}
                     onClose={() => setCompanionOpen(false)}
                   />
                 </div>
@@ -804,7 +867,7 @@ export function ReportPage() {
               <a
                 href={
                   submittedIncident.pdf_url && submittedIncident.pdf_url !== "#"
-                    ? apiUrl(submittedIncident.pdf_url)
+                    ? apiUrl(submittedIncident.pdf_url + "?detail=reported")
                     : "#"
                 }
                 onClick={(e) => {
@@ -827,7 +890,7 @@ export function ReportPage() {
                   fontSize: "1rem",
                 }}
               >
-                <Download size={18} /> Download Official PDF Report
+                <Download size={18} /> Download incident report PDF
               </a>
               <Link
                 to={`/track/${submittedIncident.tracking_code}`}
@@ -846,6 +909,8 @@ export function ReportPage() {
                 <Navigation size={18} /> Track My Incident Status
               </Link>
             </div>
+            <SaveGuestCase caseId={submittedIncident.case_id} trackingCode={submittedIncident.tracking_code} />
+
 
             <div>
               <button
@@ -976,32 +1041,41 @@ export function ReportPage() {
               </div>
             }
           >
+            <div className="data-form">
+              <ReportingForField value={reportingFor} onChange={changeReportingFor} />
+              {reportingFor === "elsewhere" && <p>Enter the emergency address or place its pin on the map.</p>}
+            </div>
             {reportMode === "voice" ? (
               <VoiceReporter
+                reportingFor={reportingFor}
+                onCoverageCategoryChange={setVoiceCoverageCategory}
+                reporterMeetingLocation={reporterMeetingLocation}
+                invalidMeetingLocation={invalidMeetingLocation}
                 initialAddress={address}
                 initialLat={latitude}
                 initialLng={longitude}
                 onLocationChange={(lat, lng, addr) => {
+                  ++lastLocationRequest.current;
+                  if (lat !== latitude || lng !== longitude) setPinAccuracy(null);
                   setLatitude(lat);
                   setLongitude(lng);
                   setAddress(addr);
                 }}
+                onAssistanceCountChange={(count) => form.setValue("casualties_count", count === "" ? "" : Number(count))}
                 onExtractionApplied={(ext, tr) => {
                   if (ext.category) form.setValue("category", ext.category as any);
                   if (tr || ext.description) form.setValue("description", tr || ext.description);
-                  if (ext.affected_people != null) form.setValue("casualties_count", Number(ext.affected_people) as any);
+                  form.setValue("casualties_count", ext.affected_people != null ? Number(ext.affected_people) : "");
                   if (ext.severity) form.setValue("severity", ext.severity as any);
-                  if (ext.location_text && ext.location_text !== "Location described in voice report") {
-                    setAddress(ext.location_text);
-                    form.setValue("address", ext.location_text);
-                  }
                 }}
                 onIncidentSubmitted={(res) => setSubmittedIncident(res)}
               />
             ) : (
               <form
                 className="data-form"
-                onSubmit={form.handleSubmit((v) => m.mutate(v))}
+                onSubmit={form.handleSubmit((v) => {
+                  if (!invalidMeetingLocation) m.mutate(v);
+                })}
               >
                 <div
                   style={{
@@ -1048,35 +1122,6 @@ export function ReportPage() {
                 </label>
 
                 <label>
-                  Severity / Priority
-                  <select {...form.register("severity")}>
-                    <option value="critical">Critical (Life-threatening)</option>
-                    <option value="high">High (Urgent care)</option>
-                    <option value="medium">Medium</option>
-                    <option value="low">Low (Stable)</option>
-                  </select>
-                </label>
-
-                <label>
-                  Preferred Receiving Emergency Hospital (Optional)
-                  <select
-                    value={selectedHospitalId}
-                    onChange={(e) => setSelectedHospitalId(e.target.value)}
-                    style={{
-                      background: selectedHospitalId ? "rgba(16, 185, 129, 0.08)" : undefined,
-                      borderColor: selectedHospitalId ? "#10b981" : undefined,
-                    }}
-                  >
-                    <option value="">Auto-Route to Nearest Available Facility (Recommended)</option>
-                    {(hospitalList.data || []).map((h: any) => (
-                      <option key={h.id} value={h.id}>
-                        🏥 {h.name} ({h.city} · {h.available_beds ?? 0} open beds · 📞 {h.phone})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
                   What is happening?
                   <textarea
                     {...form.register("description")}
@@ -1094,39 +1139,49 @@ export function ReportPage() {
                       setAddress(e.target.value);
                       form.setValue("address", e.target.value, { shouldValidate: true });
                     }}
+                    maxLength={240}
                     placeholder="Street, building, area or landmark (e.g. Near Bus Stand, Tirupati)"
                   />
                 </label>
 
-                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", margin: "0.5rem 0" }}>
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={geoBusy}
-                    onClick={locate}
-                    style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}
-                  >
-                    <LocateFixed size={16} />
-                    {geoBusy ? "Detecting GPS…" : "Use my current GPS"}
-                  </button>
-                  <small style={{ color: "#94a3b8" }}>Or click on the map to place a pin</small>
-                </div>
-
-                {geoWarning && (
-                  <div
-                    style={{
-                      background: "rgba(234, 179, 8, 0.1)",
-                      border: "1px solid #eab308",
-                      borderRadius: "6px",
-                      padding: "0.75rem",
-                      fontSize: "0.85rem",
-                      color: "#fef08a",
-                      margin: "0.5rem 0",
-                    }}
-                  >
-                    {geoWarning}
-                  </div>
-                )}
+                <details>
+                  <summary>Add directions for the ambulance</summary>
+                  {!!campusAccess.data?.length && (
+                    <label>
+                      Campus pickup point
+                      <select
+                        defaultValue=""
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          if (!value) return;
+                          const point = campusAccess.data?.[Number(value)];
+                          if (!point) return;
+                          lastLocationRequest.current += 1;
+                          setGpsCandidate(null);
+                          setPinAccuracy(null);
+                          setAddress(point.name);
+                          form.setValue("address", point.name, { shouldValidate: true });
+                          form.setValue("pickup_access", point.ambulance_entrance);
+                          setLatitude(String(point.latitude));
+                          setLongitude(String(point.longitude));
+                        }}
+                      >
+                        <option value="">Choose a pickup point</option>
+                        {campusAccess.data.map((point, index) => (
+                          <option key={index} value={index}>{point.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <label>
+                    Building, floor or room
+                    <input {...form.register("building_access")} maxLength={100} />
+                  </label>
+                  <label>
+                    Gate, entrance or pickup point
+                    <input {...form.register("pickup_access")} maxLength={100} />
+                  </label>
+                </details>
 
                 <div className="two-fields">
                   <label>
@@ -1136,6 +1191,7 @@ export function ReportPage() {
                       step="any"
                       value={latitude}
                       onChange={(e) => {
+                        setPinAccuracy(null);
                         setLatitude(e.target.value);
                         form.setValue("latitude", e.target.value as any);
                       }}
@@ -1149,6 +1205,7 @@ export function ReportPage() {
                       step="any"
                       value={longitude}
                       onChange={(e) => {
+                        setPinAccuracy(null);
                         setLongitude(e.target.value);
                         form.setValue("longitude", e.target.value as any);
                       }}
@@ -1158,11 +1215,13 @@ export function ReportPage() {
                 </div>
 
                 <label>
-                  Approximate Casualties
+                  People requiring assistance
                   <input
                     type="number"
                     min="0"
-                    placeholder="Number of affected or injured people"
+                    max="100000"
+                    step="1"
+                    placeholder="Leave blank if unknown"
                     {...form.register("casualties_count")}
                   />
                 </label>
@@ -1198,6 +1257,7 @@ export function ReportPage() {
                 <div style={{ margin: "1rem 0" }}>
                   <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "0.875rem", fontWeight: 600 }}>
                     <span>📸 Attach Photo / Audio Evidence (Optional)</span>
+                    {evidenceError && <p role="alert">{evidenceError}</p>}
                     {evidenceBusy && <small style={{ color: "#38bdf8" }}>Uploading…</small>}
                   </label>
                   <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.5rem" }}>
@@ -1273,9 +1333,14 @@ export function ReportPage() {
                 {Object.values(form.formState.errors).map((e, i) => (
                   <ErrorBox key={i} error={e.message} />
                 ))}
+                {m.error && (
+                  <div role="status">Delivery is unconfirmed. Retry this report when connected. If you need immediate help in India, <a href="tel:112">call 112</a>.</div>
+                )}
                 <ErrorBox error={m.error} />
 
-                <button className="primary" disabled={m.isPending} style={{ marginTop: "1rem" }}>
+                <p><a href="#reporter-meeting-point">Add a separate crew meeting point (optional)</a></p>
+                {invalidMeetingLocation && <p role="alert">Enter at least three characters for the meeting landmark, or clear it.</p>}
+                <button className="primary" disabled={m.isPending || invalidMeetingLocation} style={{ marginTop: "1rem" }}>
                   {m.isPending ? "Submitting to Dispatch…" : "Submit emergency report"}
                   <ArrowUpRight size={18} />
                 </button>
@@ -1286,6 +1351,57 @@ export function ReportPage() {
           {/* Right Column: Interactive Location Map & Status */}
           <div>
             <Panel title="Emergency Location Map">
+              <div id="incident-location-controls">
+                <button type="button" className="secondary" onClick={locate} disabled={geoBusy}>
+                  <LocateFixed size={16} />
+                  {geoBusy ? "Detecting GPS…" : "Find my GPS position"}
+                </button>
+                {gpsCandidate && (
+                  <div>
+                    <p role="status">
+                      GPS accuracy radius is about {Math.ceil(gpsCandidate.accuracy)} m.
+                      {reportingFor !== "elsewhere" && " Use this position only if the emergency is here."}
+                    </p>
+                    {reportingFor !== "elsewhere" && (
+                      <button type="button" className="secondary" onClick={() => {
+                        void handleMapLocationSelect(gpsCandidate.latitude, gpsCandidate.longitude, gpsCandidate.accuracy);
+                      }}>Use GPS as emergency location</button>
+                    )}{" "}
+                    <button type="button" className="secondary" onClick={() => {
+                      setMeetingGps(gpsCandidate);
+                      setGpsCandidate(null);
+                    }}>Share GPS as a separate meeting point</button>{" "}
+                    <button type="button" className="secondary" onClick={() => setGpsCandidate(null)}>Dismiss GPS position</button>
+                  </div>
+                )}
+                {pinAccuracy !== null && <p role="status">Incident GPS accuracy radius is about {Math.ceil(pinAccuracy)} m. Refine the pin on the map if needed.</p>}
+                {geoWarning && <p role="status">{geoWarning}</p>}
+              </div>
+              <div id="reporter-meeting-point" className="data-form">
+                <label>
+                  Crew meeting landmark (optional)
+                  <input value={meetingLandmark} maxLength={240}
+                    aria-invalid={invalidMeetingLocation}
+                    onChange={(event) => setMeetingLandmark(event.target.value)} />
+                </label>
+                <p>The meeting point goes to dispatch when you submit. Your incident pin identifies where help is needed.</p>
+                {meetingGps && (
+                  <p role="status">
+                    GPS added as a separate meeting point. Estimated accuracy is {Math.ceil(meetingGps.accuracy)} m.{" "}
+                    <button type="button" className="secondary" onClick={() => setMeetingGps(null)}>Remove meeting GPS</button>
+                  </p>
+                )}
+              </div>
+              <p role="status">
+                {coverage.data?.covered
+                  ? `Scheduled pilot coverage: ${coverage.data.organizations.join(", ")}. Dispatch requires operator confirmation.`
+                  : coverage.data
+                    ? "No staffed pilot coverage was found for this pin and emergency type."
+                    : coverage.isError
+                      ? "Pilot coverage could not be checked."
+                      : "Select the incident location on the map to check pilot coverage."}
+                {" "}<a href="tel:112">Call 112</a> for immediate help.
+              </p>
               <Map
                 points={
                   latitude !== "" && longitude !== ""
@@ -1299,7 +1415,9 @@ export function ReportPage() {
                       ]
                     : []
                 }
+                pinAccuracy={pinAccuracy}
                 onLocationSelect={handleMapLocationSelect}
+                showControls={false}
                 interactive={true}
               />
               <div
@@ -1316,7 +1434,7 @@ export function ReportPage() {
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.25rem" }}>
                   <strong>Selected Coordinates:</strong>
                   <span>
-                    {latitude && longitude ? `${Number(latitude).toFixed(4)}, ${Number(longitude).toFixed(4)}` : "None"}
+                    {latitude && longitude ? `${Number(latitude).toFixed(6)}, ${Number(longitude).toFixed(6)}` : "None"}
                   </span>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -1343,6 +1461,57 @@ export function ReportPage() {
   );
 }
 
+const publicMilestones: Record<string, string> = {
+  "incident.reported": "Report received",
+  "incident.voice_reported": "Voice report received",
+  "incident.acknowledged": "Operator acknowledged",
+  "incident.verified": "Operator verified the report",
+  "mission.assigned": "Crew assigned",
+  "mission.acknowledged": "Crew accepted",
+  "mission.en_route": "Crew travelling to the scene",
+  "mission.on_scene": "Crew arrived at the scene",
+  "mission.transporting": "Patient transport started",
+  "mission.handover": "Crew began hospital handover",
+  "mission.completed": "Crew completed the mission",
+  "mission.cancelled": "Crew assignment cancelled",
+  "mission.reassigned": "A replacement crew was assigned",
+  "referral.accepted": "Hospital accepted the referral",
+  "referral.arrived": "Hospital recorded arrival",
+  "referral.handed_over": "Hospital confirmed handover",
+  "incident.closed": "Incident closed",
+  "incident.cancellation_requested": "Cancellation requested",
+  "incident.cancellation_accepted": "Dispatch accepted cancellation",
+  "incident.cancellation_declined": "Dispatch kept the report open",
+};
+
+type PublicHospitalCoordination = {
+  destinations: { name: string; city?: string | null; status: "accepted" | "arrived" | "handed_over" }[];
+  awaiting_response: boolean;
+  needs_confirmation: boolean;
+};
+
+function HospitalCoordination({ coordination }: { coordination?: PublicHospitalCoordination }) {
+  if (!coordination || !(coordination.destinations.length || coordination.awaiting_response || coordination.needs_confirmation)) {
+    return null;
+  }
+  const statusLabels = { accepted: "Referral accepted", arrived: "Arrival recorded", handed_over: "Handover confirmed" };
+  return (
+    <Panel title="Hospital coordination">
+      {!!coordination.destinations.length && (
+        <ul>
+          {coordination.destinations.map(({ name, city, status }, index) => (
+            <li key={`${name}-${city}-${status}-${index}`}>
+              <strong>{name}</strong>{city && ` · ${city}`} · {statusLabels[status]}
+            </li>
+          ))}
+        </ul>
+      )}
+      {coordination.awaiting_response && <p role="status">Awaiting a hospital response.</p>}
+      {coordination.needs_confirmation && <p role="status">A hospital destination needs confirmation from dispatch.</p>}
+    </Panel>
+  );
+}
+
 export function TrackPage() {
   const { code } = useParams();
   const nav = useNavigate();
@@ -1352,42 +1521,38 @@ export function TrackPage() {
   const [uploaded, setUploaded] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [companionOpen, setCompanionOpen] = useState(false);
-  const [autoDrive, setAutoDrive] = useState(false);
-  const [moving, setMoving] = useState(false);
-
+  const [locationNote, setLocationNote] = useState("");
+  const [locationFix, setLocationFix] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [locationError, setLocationError] = useState("");
+  const locationAttempt = useRef<{ key: string; payload: string } | undefined>(undefined);
+  const locationUpdate = useMutation({
+    mutationFn: () => {
+      const location = {
+        landmark: locationNote.trim(),
+        latitude: locationFix?.latitude ?? null,
+        longitude: locationFix?.longitude ?? null,
+      };
+      const payload = JSON.stringify([code, location]);
+      if (locationAttempt.current?.payload !== payload) {
+        locationAttempt.current = { key: requestId(), payload };
+      }
+      return api("/public/track/" + encodeURIComponent(code!) + "/meeting-location", "POST", {
+        ...location,
+        request_key: locationAttempt.current.key,
+      });
+    },
+    onSuccess: () => {
+      locationAttempt.current = undefined;
+      setLocationNote("");
+      setLocationFix(null);
+    },
+  });
   const q = useQuery({
     queryKey: ["tracking", code],
     queryFn: () => api("/public/track/" + encodeURIComponent(code!)),
     enabled: !!code,
-    refetchInterval: autoDrive ? 2500 : 5000,
+    refetchInterval: 5000,
   });
-
-  // Auto-drive continuous movement loop
-  useEffect(() => {
-    if (!autoDrive || !code) return;
-    const interval = setInterval(async () => {
-      try {
-        await api("/public/track/" + encodeURIComponent(code) + "/advance", "POST");
-        q.refetch();
-      } catch (err) {
-        console.warn("Auto-drive step paused:", err);
-      }
-    }, 2500);
-    return () => clearInterval(interval);
-  }, [autoDrive, code, q]);
-
-  const advanceStep = async () => {
-    if (!code || moving) return;
-    setMoving(true);
-    try {
-      await api("/public/track/" + encodeURIComponent(code) + "/advance", "POST");
-      await q.refetch();
-    } catch (err) {
-      console.warn("Advance step error:", err);
-    } finally {
-      setMoving(false);
-    }
-  };
 
   return (
     <>
@@ -1419,7 +1584,7 @@ export function TrackPage() {
           </form>
           {code && (
             <div className="tracking-code">
-              <small>Tracking Reference:</small>
+              <small>{q.data?.case_id ? `Case ${q.data.case_id} · Tracking reference` : "Tracking reference"}</small>
               <code>{code}</code>
             </div>
           )}
@@ -1427,9 +1592,19 @@ export function TrackPage() {
 
         <ErrorBox error={q.error} />
         {q.isLoading && code && <Loading />}
+        {!code && <GuestCases />}
+        {(!code || q.isError) && <TrackingRecoveryPanel />}
+        {code && q.data && <PrivateTrackingAccess key={code} code={code} expiresAt={q.data.tracking_expires_at} />}
 
-        {q.data && (
+        {q.data && !q.isError && (
           <>
+            {code && <TrackingShareControls key={code} code={code} />}
+            <HospitalCoordination coordination={q.data.hospital_coordination} />
+            {!!q.data.tracking_updates?.length && (
+              <Panel title="Updates from dispatch">
+                <PublishedTrackingUpdates updates={q.data.tracking_updates} />
+              </Panel>
+            )}
             {q.data.eta_label && (
               <div
                 style={{
@@ -1463,16 +1638,16 @@ export function TrackPage() {
                   </div>
                   <div>
                     <div style={{ fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--muted)" }}>
-                      Response Unit Estimated Arrival
+                      Estimated response time
                     </div>
                     <div style={{ fontSize: "1.25rem", fontWeight: 700, color: "var(--foreground)" }}>
                       {q.data.eta_label}
                     </div>
                   </div>
                 </div>
-                {q.data.distance_meters && (
+                {q.data.distance_meters != null && (
                   <div style={{ fontSize: "0.85rem", color: "var(--muted)" }}>
-                    Estimated distance: {(q.data.distance_meters / 1000).toFixed(1)} km
+                    {q.data.eta_source === "live_road" ? "Road distance to incident:" : "Straight-line distance to incident:"} {(q.data.distance_meters / 1000).toFixed(1)} km
                   </div>
                 )}
               </div>
@@ -1516,7 +1691,7 @@ export function TrackPage() {
                       <div style={{ fontSize: "1.15rem", fontWeight: 700, color: "var(--foreground)" }}>
                         {q.data.responder.ambulance_registration}
                         <span style={{ fontSize: "0.8rem", fontWeight: 500, color: "var(--muted)", marginLeft: "0.5rem" }}>
-                          ({q.data.responder.vehicle_type || "ALS Unit"})
+                          {q.data.responder.vehicle_type}
                         </span>
                       </div>
                       <div style={{ fontSize: "0.88rem", color: "var(--foreground)", marginTop: "2px" }}>
@@ -1552,48 +1727,9 @@ export function TrackPage() {
             {/* Live Interactive Map with Moving Ambulance and Incident Beacon */}
             {(q.data.route_polyline?.length > 0 || q.data.ambulance_location || q.data.incident_location) && (
               <Panel
-                title="Live Ambulance GPS Tracking"
-                aside={
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                    <button
-                      type="button"
-                      onClick={() => setAutoDrive((v) => !v)}
-                      style={{
-                        background: autoDrive ? "#10b981" : "var(--surface-muted, #f1f5f9)",
-                        color: autoDrive ? "#ffffff" : "var(--foreground)",
-                        border: "1px solid var(--border)",
-                        padding: "4px 10px",
-                        borderRadius: "6px",
-                        fontSize: "12px",
-                        fontWeight: 700,
-                        cursor: "pointer",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "4px",
-                      }}
-                    >
-                      {autoDrive ? "⏸ Pause Live Drive" : "▶ Simulate Live Movement"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={advanceStep}
-                      disabled={moving || autoDrive}
-                      style={{
-                        background: "var(--surface-muted, #f1f5f9)",
-                        color: "var(--foreground)",
-                        border: "1px solid var(--border)",
-                        padding: "4px 8px",
-                        borderRadius: "6px",
-                        fontSize: "12px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      Step +500m
-                    </button>
-                  </div>
-                }
+                title="Ambulance location"
               >
-                <div style={{ height: "380px", borderRadius: "8px", overflow: "hidden", marginBottom: "0.5rem" }}>
+                <div style={{ height: "420px", borderRadius: "8px", overflow: "hidden", marginBottom: "0.5rem" }}>
                   <Map
                     routes={
                       q.data.route_polyline && q.data.route_polyline.length > 1
@@ -1602,7 +1738,7 @@ export function TrackPage() {
                               coordinates: q.data.route_polyline,
                               color: "#0284c7",
                               weight: 5,
-                              label: `Ambulance Route (ETA: ${q.data.eta_label || "Calculated"})`,
+                              label: q.data.eta_source === "live_road" ? "Road route from recent GPS" : "Route planned at dispatch",
                             },
                           ]
                         : []
@@ -1630,19 +1766,22 @@ export function TrackPage() {
                           }
                         : null
                     }
+                    showControls={false}
                     interactive={false}
                   />
                 </div>
                 {q.data.ambulance_location?.stale && (
                   <div style={{ background: "#fef3c7", border: "1px solid #fde68a", color: "#92400e", padding: "6px 12px", borderRadius: "6px", fontSize: "0.82rem", marginBottom: "0.5rem", display: "flex", alignItems: "center", gap: "6px" }}>
                     <span>⚠️</span>
-                    <span>Live vehicle telemetry is delayed ({q.data.ambulance_location.age_seconds ? `${q.data.ambulance_location.age_seconds}s` : ">30s"} since last signal). The emergency crew is active and en route.</span>
+                    <span role="status">Ambulance GPS is delayed. Showing the last known location.</span>
                   </div>
                 )}
                 {q.data.ambulance_location && (
                   <div style={{ fontSize: "0.78rem", color: "var(--muted)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span>📍 Vehicle Coordinates: {q.data.ambulance_location.latitude.toFixed(5)}, {q.data.ambulance_location.longitude.toFixed(5)}</span>
-                    <span>Last Telemetry: {q.data.ambulance_location.location_at ? date(q.data.ambulance_location.location_at) : "Active"}</span>
+                    <span>Last GPS update {date(q.data.ambulance_location.location_at)}</span>
+                    {q.data.ambulance_location.accuracy_meters != null && (
+                      <span>Estimated accuracy {Math.ceil(q.data.ambulance_location.accuracy_meters)} m</span>
+                    )}
                   </div>
                 )}
               </Panel>
@@ -1671,9 +1810,9 @@ export function TrackPage() {
                   >
                     <HeartPulse size={14} /> AI First-Aid Companion
                   </button>
-                  <Badge value={q.data.status} />
+                  <Badge value={q.data.status === "rejected" && q.data.timeline.some((event: { kind: string }) => event.kind === "incident.cancellation_accepted") ? "cancelled" : q.data.status} />
                   <a
-                    href={apiUrl("/public/track/" + encodeURIComponent(code!) + "/report")}
+                    href={apiUrl("/public/track/" + encodeURIComponent(code!) + "/report?detail=reported")}
                     className="secondary"
                     style={{
                       padding: "4px 8px",
@@ -1685,7 +1824,10 @@ export function TrackPage() {
                       borderRadius: "6px",
                     }}
                   >
-                    <Download size={14} /> PDF
+                    <Download size={14} /> Download incident report
+                  </a>
+                  <a href={apiUrl("/public/track/" + encodeURIComponent(code!) + "/report")} className="secondary">
+                    Download incident summary
                   </a>
                 </div>
               }
@@ -1716,6 +1858,19 @@ export function TrackPage() {
                   </div>
                 </div>
               )}
+              {code && <TrackingSummaryVerification key={code} code={code} />}
+              {!["closed", "resolved", "rejected", "duplicate"].includes(q.data.status) &&
+                ([...q.data.timeline].reverse().find((event: { kind: string }) => event.kind.startsWith("incident.cancellation_"))?.kind === "incident.cancellation_requested"
+                  ? <p role="status">Cancellation requested. Dispatch will review the request.</p>
+                  : <details>
+                      <summary>Request cancellation</summary>
+                      <DataForm
+                        path={`/public/track/${encodeURIComponent(code ?? "")}/cancellation-request`}
+                        submit="Send cancellation request"
+                        fields={[{ name: "text", label: "Why is help no longer needed?", type: "textarea" }]}
+                        onSuccess={() => { void q.refetch(); }}
+                      />
+                    </details>)}
               <ol className="timeline">
                 {q.data.timeline.map((e: any, i: number) => (
                   <li key={i}>
@@ -1723,7 +1878,7 @@ export function TrackPage() {
                       <CheckCircle2 size={15} />
                     </span>
                     <div>
-                      <strong>{label(e.kind)}</strong>
+                      <strong>{publicMilestones[e.kind] ?? label(e.kind)}</strong>
                       <small>{date(e.at)}</small>
                     </div>
                   </li>
@@ -1761,7 +1916,7 @@ export function TrackPage() {
               </div>
             </Panel>
 
-            {!["closed", "duplicate", "rejected"].includes(q.data.status) && (
+            {!["closed", "resolved", "duplicate", "rejected"].includes(q.data.status) && (
               <>
                 <Panel title="Add Information or Updates">
                   <DataForm
@@ -1775,6 +1930,49 @@ export function TrackPage() {
                     ]}
                     submit="Send update"
                   />
+                </Panel>
+                <Panel title="Confirm where the crew should meet you">
+                  <p>Share a separate meeting point with the dispatch team. The incident pin stays in place.</p>
+                  <form
+                    className="data-form"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!locationUpdate.isPending && (locationFix || locationNote.trim().length >= 3)) locationUpdate.mutate();
+                    }}
+                  >
+                    <label>
+                      Landmark or entrance
+                      <input disabled={locationUpdate.isPending} maxLength={240} value={locationNote} onChange={(event) => setLocationNote(event.target.value)} />
+                    </label>
+                    {navigator.geolocation && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={locationUpdate.isPending}
+                        onClick={() => {
+                          setLocationError("");
+                          navigator.geolocation.getCurrentPosition(
+                            ({ coords }) => setLocationFix({ latitude: coords.latitude, longitude: coords.longitude }),
+                            () => setLocationError("Could not find your location. Enter a landmark or entrance."),
+                            { enableHighAccuracy: true, timeout: 10000 },
+                          );
+                        }}
+                      >
+                        Use my GPS
+                      </button>
+                    )}
+                    {locationFix && (
+                      <p role="status">
+                        GPS to share: {locationFix.latitude.toFixed(5)}, {locationFix.longitude.toFixed(5)}{" "}
+                        <button type="button" className="secondary" disabled={locationUpdate.isPending} onClick={() => setLocationFix(null)}>Remove</button>
+                      </p>
+                    )}
+                    <ErrorBox error={locationError || locationUpdate.error} />
+                    {locationUpdate.isSuccess && <p role="status">Location update sent for dispatch review.</p>}
+                    <button className="primary" disabled={locationUpdate.isPending || (!locationFix && locationNote.trim().length < 3)}>
+                      Send location update
+                    </button>
+                  </form>
                 </Panel>
                 <Panel title="Attach Photo or Audio Evidence">
                   <p className="muted">

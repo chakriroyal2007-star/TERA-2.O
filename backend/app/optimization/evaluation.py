@@ -7,11 +7,10 @@ Provides empirical quantitative comparison between:
 
 Evaluates on identical incident workloads and calculates exact improvement percentages.
 """
-from typing import List, Dict, Any, Optional
-from datetime import datetime, timezone, timedelta
+from typing import List, Dict, Any
+from datetime import datetime, timezone
 from app.models import Incident, Ambulance, Hospital
-from .priority import calculate_incident_priority
-from .allocation import allocate_ambulances_to_incidents, calculate_travel_estimate
+from .allocation import allocate_ambulances_to_incidents
 from .dijkstra import haversine_distance_meters
 
 

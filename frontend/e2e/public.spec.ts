@@ -38,8 +38,21 @@ test("public reporting persists across a page reload", async ({ page }) => {
   await page.locator('a[href^="/track/TRK-"]').click();
   await expect(page).toHaveURL(/\/track\/TRK-/);
   const url = page.url();
-  await expect(page.getByText("incident · reported")).toBeVisible();
+  await expect(page.getByText("Report received", { exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByText("incident · reported")).toBeVisible();
+  await expect(page.getByText("Report received", { exact: true })).toBeVisible();
   expect(page.url()).toBe(url);
+});
+
+test("landing role links open sign-in without submitting credentials", async ({ page }) => {
+  let attempts = 0;
+  await page.route("**/api/v1/auth/login", (route) => {
+    attempts++;
+    return route.fulfill({ status: 400, json: { detail: "Unexpected sign-in attempt" } });
+  });
+  await page.goto("/");
+  await page.getByRole("link", { name: /Sign in as Operator/ }).click();
+  await expect(page).toHaveURL(/\/login\?role=operator$/);
+  await expect(page.getByLabel("Email address")).toBeVisible();
+  expect(attempts).toBe(0);
 });

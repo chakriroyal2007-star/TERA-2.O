@@ -3,7 +3,9 @@ from datetime import timedelta
 from unittest.mock import patch
 import pyotp
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
+from app.main import app
 from app.db import SessionLocal
 from app.models import User, Session, Challenge, now
 from app.security import digest, cipher
@@ -318,3 +320,32 @@ def test_verify_otp_issues_session_immediately(client):
     assert me.json()["email"] == email
     assert me.json()["role"] == "citizen"
 
+
+
+def test_registration_reports_when_verification_email_is_unavailable(client):
+    with patch("app.auth.send_email", side_effect=OSError("Simulated mail outage")):
+        response = client.post("/api/v1/auth/register", json={
+            "email": "unverified@example.com", "name": "Synthetic user", "password": "fixture-passphrase-123",
+        })
+    assert response.status_code == 201
+    assert response.json()["verification_email_sent"] is False
+    assert "Request a verification code" in response.json()["message"]
+
+
+def test_account_profile_is_private_and_cannot_change_role_or_email(client, authenticated):
+    citizen = authenticated("citizen")
+    operator = authenticated("operator")
+    path = "/api/v1/auth/profile"
+    assert client.get(path).status_code == 401
+    assert citizen.post(path, json={"name": "Wrong scope", "role": "admin"}).status_code == 422
+    assert citizen.post(path, json={"name": "Wrong scope", "email": "other@example.com"}).status_code == 422
+    assert citizen.post(path, json={"name": "Invalid number", "phone": "not a phone"}).status_code == 422
+    with TestClient(app, cookies=citizen.cookies) as no_csrf:
+        assert no_csrf.post(path, json={"name": "No CSRF"}).status_code == 403
+    saved = citizen.post(path, json={"name": "Updated reporter", "phone": "+91 12345 67890"})
+    assert saved.status_code == 200, saved.text
+    assert saved.headers["cache-control"] == "no-store"
+    profile = citizen.get(path).json()
+    assert profile == {"name": "Updated reporter", "email": "citizen@example.com", "phone": "+91 12345 67890", "verified": True}
+    assert citizen.get("/api/v1/auth/me").json()["role"] == "citizen"
+    assert operator.get(path).json()["name"] != profile["name"]

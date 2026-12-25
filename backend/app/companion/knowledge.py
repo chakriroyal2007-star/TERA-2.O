@@ -1,6 +1,6 @@
 """TERA Medically Reviewed Emergency First-Aid Knowledge Base.
 
-Contains approved, versioned, and multilingual first-aid protocols across all 13 categories:
+Contains draft, versioned, multilingual first-aid protocol material across all 13 categories:
 1. Cardiac emergencies (cardiac arrest, CPR, AED)
 2. Breathing emergencies (asthma, choking, respiratory distress)
 3. Unconsciousness (responsiveness, recovery position, safe airway)
@@ -16,7 +16,6 @@ Contains approved, versioned, and multilingual first-aid protocols across all 13
 13. Environmental emergencies (heatstroke, hypothermia, structural collapse)
 """
 
-from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.models import (
@@ -621,11 +620,7 @@ SEED_PROTOCOLS = [
 
 
 def seed_emergency_knowledge(db: Session) -> dict:
-    """
-    Seeds and verifies the complete, medically reviewed First-Aid Knowledge Base
-    including all 13 categories and translations in all six languages:
-    English, Telugu, Hindi, Tamil, Kannada, and Malayalam.
-    """
+    """Import draft material for clinical review in the six supported languages."""
     # 1. Seed Knowledge Sources
     for src in SEED_SOURCES:
         existing_src = db.get(EmergencyKnowledgeSource, src["id"])
@@ -653,7 +648,7 @@ def seed_emergency_knowledge(db: Session) -> dict:
                 immediate_danger_indicators=p_data["immediate_danger_indicators"],
                 assessment_questions=p_data["assessment_questions"],
                 contraindications=p_data["contraindications"],
-                status="approved",  # Medically reviewed seed protocols are pre-approved
+                status="draft",
                 trusted_source_id=p_data.get("source_id"),
             )
             db.add(protocol)
@@ -671,12 +666,14 @@ def seed_emergency_knowledge(db: Session) -> dict:
             ver = EmergencyProtocolVersion(
                 protocol_id=p_id,
                 version_number=1,
-                change_summary="Medically reviewed seed version based on official resuscitation guidelines",
-                medical_approval_status="approved",
-                approved_at=datetime.now(timezone.utc),
+                change_summary="Initial import for medical review",
+                medical_approval_status="draft",
             )
             db.add(ver)
             db.flush()
+
+        if ver.medical_approval_status != "draft":
+            continue
 
         # Seed steps
         for step_data in p_data["steps"]:
@@ -718,8 +715,7 @@ def seed_emergency_knowledge(db: Session) -> dict:
                         language="en",
                         translated_title=step_data["title"],
                         translated_instruction=step_data["text"],
-                        reviewed_by="Medical Advisory Board",
-                        medical_review_verified=True,
+                        medical_review_verified=False,
                     )
                 )
                 translations_seeded += 1
@@ -741,8 +737,7 @@ def seed_emergency_knowledge(db: Session) -> dict:
                             language=lang_code,
                             translated_title=step_data["title"],
                             translated_instruction=text_translation,
-                            reviewed_by="Regional Emergency Medical Translation Board",
-                            medical_review_verified=True,
+                            medical_review_verified=False,
                         )
                     )
                     translations_seeded += 1

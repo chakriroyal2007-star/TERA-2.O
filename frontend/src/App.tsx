@@ -1,4 +1,13 @@
-import { useEffect, useState } from "react";
+import { OperatorDeskDuty } from "./OperatorDeskDuty";
+import { CaseEmergencyContacts } from "./CaseEmergencyContacts";
+import { CitizenEmergencyProfile } from "./CitizenEmergencyProfile";
+import { CitizenComplaints, AdminComplaints } from "./ServiceComplaints";
+import { CitizenHome, CitizenIncidents, CitizenProfile } from "./CitizenWorkspace";
+import { PublicInformation, type InformationPage } from "./PublicInformation";
+import { SharedTrackingPage } from "./TrackingShare";
+import { ClinicalVideoReviews } from "./ClinicalVideoReviews";
+import { SosReport } from "./SosReport";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   Link,
   NavLink,
@@ -27,22 +36,31 @@ import {
 import { api, ApiError, User, queryClient, label } from "./api";
 import { Landing, ReportPage, TrackPage, Brand, PublicNav } from "./Public";
 import { Login, GoogleOnboarding } from "./Auth";
-import { DbmsStudio } from "./dbms/DbmsStudio";
-import {
-  IncidentList,
-  IncidentDetail,
-  Missions,
-  Hospitals,
-} from "./Operations";
-import {
-  Analytics,
-  Resources,
-  Users,
-  Audit,
-  Account,
-  System,
-} from "./Management";
 import { Empty, ErrorBox, Loading } from "./components";
+
+const IncidentList = lazy(() => import("./Operations").then((module) => ({ default: module.IncidentList })));
+const IncidentDetail = lazy(() => import("./Operations").then((module) => ({ default: module.IncidentDetail })));
+const Missions = lazy(() => import("./Operations").then((module) => ({ default: module.Missions })));
+const Hospitals = lazy(() => import("./Operations").then((module) => ({ default: module.Hospitals })));
+
+const Analytics = lazy(() => import("./Management").then((module) => ({ default: module.Analytics })));
+const Resources = lazy(() => import("./Management").then((module) => ({ default: module.Resources })));
+const Users = lazy(() => import("./Management").then((module) => ({ default: module.Users })));
+const Audit = lazy(() => import("./Management").then((module) => ({ default: module.Audit })));
+const Account = lazy(() => import("./Management").then((module) => ({ default: module.Account })));
+const System = lazy(() => import("./Management").then((module) => ({ default: module.System })));
+
+const DbmsStudio = import.meta.env.VITE_DEMO_MODE === "true"
+  ? lazy(() => import("./dbms/DbmsStudio").then((module) => ({ default: module.DbmsStudio })))
+  : null;
+
+const roleHome: Record<string, string> = {
+  citizen: "/app/citizen",
+  responder: "/app/missions",
+  hospital: "/app/hospitals",
+  analyst: "/app/analytics",
+};
+
 function Shell() {
   const q = useQuery({
     queryKey: ["me"],
@@ -55,60 +73,86 @@ function Shell() {
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
     if (!q.data || q.data.role === "citizen") return;
-    let socket: WebSocket | undefined,
-      timer: ReturnType<typeof setTimeout>,
-      stopped = false,
-      cursor = 0,
-      delay = 1000,
-      consecutiveErrors = 0;
+    let socket: WebSocket | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let socketTimer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    let cursor = 0;
+    let delay = 1000;
+
+    const refreshWorkspace = () => queryClient.invalidateQueries({
+      predicate: (query) => query.queryKey[0] !== "me",
+    }, { cancelRefetch: false });
+
+    const startPolling = () => {
+      if (pollTimer !== undefined) return;
+      setConnection("Polling for updates");
+      void refreshWorkspace();
+      pollTimer = setInterval(() => { void refreshWorkspace(); }, 5000);
+    };
+
     const connect = () => {
-      const defaultWsHost = location.host;
+      if (stopped) return;
       const defaultWsProto = location.protocol === "https:" ? "wss:" : "ws:";
-      const wsBase =
-        import.meta.env.VITE_WS_URL ||
-        `${defaultWsProto}//${defaultWsHost}/api/v1/ws`;
-      socket = new WebSocket(
-        `${wsBase}${wsBase.includes("?") ? "&" : "?"}after=${cursor}`,
-      );
-      socket.onopen = () => {
+      const wsBase = import.meta.env.VITE_WS_URL || `${defaultWsProto}//${location.host}/api/v1/ws`;
+      const current = new WebSocket(`${wsBase}${wsBase.includes("?") ? "&" : "?"}after=${cursor}`);
+      socket = current;
+      const watchSocket = (timeout: number) => {
+        clearTimeout(socketTimer);
+        socketTimer = setTimeout(() => {
+          startPolling();
+          current.close();
+        }, timeout);
+      };
+      watchSocket(8000);
+      current.onopen = () => {
+        if (stopped) return;
         delay = 1000;
-        consecutiveErrors = 0;
+        watchSocket(45_000);
+        if (pollTimer !== undefined) {
+          clearInterval(pollTimer);
+          pollTimer = undefined;
+          void refreshWorkspace();
+        }
         setConnection("Updates connected");
       };
-      socket.onmessage = (e) => {
-        const event = JSON.parse(e.data);
-        if (event.id) {
-          cursor = event.id;
-          queryClient.invalidateQueries({
-            predicate: (q) => q.queryKey[0] !== "me",
-          });
+      current.onmessage = (event) => {
+        if (stopped) return;
+        try {
+          const update = JSON.parse(event.data);
+          if (update?.kind === "heartbeat" || Number.isSafeInteger(update?.id)) watchSocket(45_000);
+          if (Number.isSafeInteger(update.id) && update.id > cursor) {
+            cursor = update.id;
+            void refreshWorkspace();
+          }
+        } catch {
+          // Ignore malformed frames and keep the last valid replay cursor.
         }
       };
-      socket.onclose = async (e) => {
+      current.onclose = async (event) => {
         if (stopped) return;
-        consecutiveErrors++;
-        if (consecutiveErrors > 5) {
-          setConnection("Connected");
-          return;
-        }
-        setConnection("Reconnecting");
-        if (e.code === 4401) {
+        clearTimeout(socketTimer);
+        startPolling();
+        if (event.code === 4401) {
           try {
             await api("/auth/refresh", "POST");
           } catch {
-            queryClient.invalidateQueries({ queryKey: ["me"] });
-            return;
+            if (!stopped) void queryClient.invalidateQueries({ queryKey: ["me"] });
           }
         }
-        timer = setTimeout(connect, delay);
+        if (stopped) return;
+        reconnectTimer = setTimeout(connect, delay);
         delay = Math.min(delay * 2, 30000);
       };
-      socket.onerror = () => socket?.close();
+      current.onerror = () => current.close();
     };
     connect();
     return () => {
       stopped = true;
-      clearTimeout(timer);
+      clearTimeout(reconnectTimer);
+      clearTimeout(socketTimer);
+      clearInterval(pollTimer);
       socket?.close();
     };
   }, [q.data?.id]);
@@ -119,7 +163,7 @@ function Shell() {
   const user = q.data;
   const links = [
     {
-      to: "/app",
+      to: roleHome[user.role] ? "/app/incidents" : "/app",
       name: "Incident desk",
       icon: LayoutDashboard,
       roles: ["operator", "admin", "analyst", "hospital", "responder"],
@@ -128,7 +172,7 @@ function Shell() {
       to: "/app/dbms",
       name: "DBMS Studio",
       icon: Database,
-      roles: ["operator", "admin", "analyst"],
+      roles: import.meta.env.VITE_DEMO_MODE === "true" ? ["operator", "admin", "analyst"] : [],
     },
     {
       to: "/app/missions",
@@ -149,6 +193,12 @@ function Shell() {
       roles: ["operator", "admin", "analyst"],
     },
     { to: "/app/resources", name: "Resources", icon: Radio, roles: ["admin"] },
+    { to: "/app/citizen", name: "Citizen workspace", icon: LayoutDashboard, roles: ["citizen"] },
+    { to: "/app/citizen/incidents", name: "Saved cases", icon: ClipboardList, roles: ["citizen"] },
+    { to: "/app/citizen/complaints", name: "Service complaints", icon: ClipboardList, roles: ["citizen"] },
+    { to: "/app/complaints", name: "Service complaints", icon: ClipboardList, roles: ["admin"] },
+    { to: "/app/citizen/profile", name: "Profile", icon: UsersIcon, roles: ["citizen"] },
+    { to: "/app/saathi-reviews", name: "Saathi video reviews", icon: ClipboardList, roles: ["admin"] },
     {
       to: "/app/users",
       name: "People & access",
@@ -267,21 +317,33 @@ function Shell() {
           </div>
         </header>
         <main className="workspace-content">
+          {user.role === "operator" && <OperatorDeskDuty key={user.id} userId={user.id} />}
           <ErrorBox error={error} />
+          <Suspense fallback={<Loading />}>
           <Routes>
             <Route
               index
               element={
-                user.role === "citizen" ? (
-                  <Empty title="Ready when you need to report">
-                    <Link to="/report">Report an emergency</Link> or{" "}
-                    <Link to="/track">track an existing report</Link>.
-                  </Empty>
+                roleHome[user.role] ? (
+                  <Navigate to={roleHome[user.role]} replace />
                 ) : (
                   <IncidentList user={user} />
                 )
               }
             />
+            <Route path="incidents" element={authorized(
+              ["operator", "admin", "analyst", "hospital", "responder"], <IncidentList user={user} />,
+            )} />
+            <Route path="citizen" element={authorized(["citizen"], <CitizenHome />)} />
+            <Route path="citizen/incidents" element={authorized(["citizen"], <CitizenIncidents />)} />
+            <Route path="citizen/incidents/:caseId/contacts" element={authorized(["citizen"], <CaseEmergencyContacts userId={user.id} />)} />
+            <Route path="citizen/complaints" element={authorized(["citizen"], <CitizenComplaints userId={user.id} />)} />
+            <Route path="complaints" element={authorized(["admin"], <AdminComplaints userId={user.id} />)} />
+            <Route path="citizen/profile" element={authorized(["citizen"], <CitizenProfile user={user} />)} />
+            <Route path="citizen/emergency-contacts" element={authorized(["citizen"],
+              <CitizenEmergencyProfile key="contacts" section="contacts" userId={user.id} />)} />
+            <Route path="citizen/health-profile" element={authorized(["citizen"],
+              <CitizenEmergencyProfile key="health" section="health" userId={user.id} />)} />
             <Route
               path="incidents/:id"
               element={authorized(
@@ -310,17 +372,18 @@ function Shell() {
                 <Analytics />,
               )}
             />
-            <Route
+            {DbmsStudio && (<Route
               path="dbms/*"
               element={authorized(
                 ["operator", "admin", "analyst"],
                 <DbmsStudio user={user} />,
               )}
-            />
+            />)}
             <Route
               path="resources"
               element={authorized(["admin"], <Resources />)}
             />
+            <Route path="saathi-reviews" element={authorized(["admin"], <ClinicalVideoReviews userId={user.id} />)} />
             <Route path="users" element={authorized(["admin"], <Users />)} />
             <Route path="audit" element={authorized(["admin"], <Audit />)} />
             <Route path="system" element={authorized(["admin"], <System />)} />
@@ -334,6 +397,7 @@ function Shell() {
               }
             />
           </Routes>
+          </Suspense>
         </main>
         <div className="workspace-footer">
           TERA 2.0 <span>One network. A coordinated response.</span>
@@ -343,11 +407,12 @@ function Shell() {
   );
 }
 export function PublicDbmsPage() {
+  if (!DbmsStudio) return <Navigate to="/" replace />;
   return (
     <div style={{ minHeight: "100vh", display: "flex", flexDirection: "column", background: "#0b1916" }}>
       <PublicNav />
       <div style={{ flex: 1, padding: "1.25rem", maxWidth: "1600px", width: "100%", margin: "0 auto" }}>
-        <DbmsStudio />
+        <Suspense fallback={<Loading />}><DbmsStudio /></Suspense>
       </div>
     </div>
   );
@@ -358,12 +423,23 @@ export function App() {
     <Routes>
       <Route path="/" element={<Landing />} />
       <Route path="/report" element={<ReportPage />} />
+      {(["how-it-works", "partners", "support", "saathi", "privacy", "terms"] as InformationPage[]).map((page) => (
+        <Route key={page} path={`/${page}`} element={<PublicInformation page={page} />} />
+      ))}
+      <Route path="/report/sos" element={<SosReport />} />
+      <Route path="/report/manual" element={<ReportPage key="manual" initialMode="text" />} />
+      <Route path="/report/voice" element={<ReportPage key="voice" initialMode="voice" />} />
       <Route path="/track" element={<TrackPage />} />
+      <Route path="/track/shared" element={<SharedTrackingPage />} />
       <Route path="/track/:code" element={<TrackPage />} />
-      <Route path="/login" element={<Login />} />
+      <Route path="/login" element={<Login key="login" />} />
+      <Route path="/register" element={<Login key="register" initialMode="register" />} />
+      <Route path="/verify" element={<Login key="verify" initialMode="verify" />} />
+      <Route path="/forgot-password" element={<Login key="forgot" initialMode="forgot" />} />
+      <Route path="/reset-password" element={<Login key="reset" initialMode="reset" />} />
       <Route path="/onboarding" element={<GoogleOnboarding />} />
-      <Route path="/dbms" element={<PublicDbmsPage />} />
-      <Route path="/dbms/*" element={<PublicDbmsPage />} />
+      {import.meta.env.VITE_DEMO_MODE === "true" && <Route path="/dbms" element={<PublicDbmsPage />} />}
+      {import.meta.env.VITE_DEMO_MODE === "true" && <Route path="/dbms/*" element={<PublicDbmsPage />} />}
       <Route path="/app/*" element={<Shell />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

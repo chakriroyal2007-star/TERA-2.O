@@ -1,5 +1,7 @@
 # Implementation and verification report
 
+This report records the November baseline. See the [current production readiness record](PRODUCTION_READINESS.md) for the later patient, referral, responder, and deployment work.
+
 Verification date: 6 November 2026. Source repository: a fresh local Git repository named `tera2`; no original application source was copied into the replacement. The reference repository was inspected for its six roles, workflow, API structure and deployment assumptions. The supplied Vercel URL could not be fetched reliably from this environment. Its live deployment has not been changed.
 
 ## Executed checks

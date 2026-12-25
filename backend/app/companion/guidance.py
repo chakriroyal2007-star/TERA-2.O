@@ -1,6 +1,8 @@
 """Fixed source-based guidance. Models may select topics, never write procedures/URLs.
 Not a claim of local clinical approval; professional dispatcher instructions take precedence.
 """
+from .publication import requires_clinical_publication
+
 RCUK = 'https://www.resus.org.uk/professional-library/2025-resuscitation-guidelines/first-aid-guidelines'
 BRC = 'https://www.redcross.org.uk/first-aid/learn-first-aid/'
 CALL = 'Call 112 for emergency help in India now. Follow the dispatcher’s instructions; do not wait for a video or this report.'
@@ -21,6 +23,12 @@ GUIDANCE = {
 
 
 def guidance_for(topic='general', patient_group='unknown'):
+    if requires_clinical_publication():
+        return {
+            "topic": "general", "title": "Emergency assistance", "steps": [CALL],
+            "source_url": None, "video_url": None, "source_checked": None,
+            "language": "en", "clinical_approval": "No approved material is available here",
+        }
     title, steps, source, video = GUIDANCE.get(topic, GUIDANCE['general'])
     if topic == 'choking' and patient_group == 'infant':
         title = 'Infant choking — tell the dispatcher the baby’s age'

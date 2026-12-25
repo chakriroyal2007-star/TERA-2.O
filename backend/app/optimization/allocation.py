@@ -9,12 +9,11 @@ Subject to:
 3. Type suitability: ALS/ICU ambulances prioritized for critical/trauma/cardiac; BLS for minor.
 4. X_ij ∈ {0, 1}
 """
-import math
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
-from app.models import Incident, Ambulance, Mission
+from app.models import Incident, Ambulance
 from .priority import calculate_incident_priority, PriorityWeights
-from .dijkstra import calculate_shortest_road_route, haversine_distance_meters
+from .dijkstra import haversine_distance_meters
 
 
 def calculate_travel_estimate(

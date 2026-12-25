@@ -28,6 +28,7 @@ class ExtractedIncident(BaseModel):
     extraction_status: str = "extracted"
     total_people: int | None = Field(default=None, ge=0, le=100000)
     safe_people: int | None = Field(default=None, ge=0, le=100000)
+    safe_count_to_confirm: int | None = Field(default=None, ge=0, le=100000)
     injured_people: int | None = Field(default=None, ge=0, le=100000)
     assistance_needed: int | None = Field(default=None, ge=0, le=100000)
     missing_people: int | None = Field(default=None, ge=0, le=100000)
@@ -244,13 +245,18 @@ def extract_incident_from_transcript(
     location = ""
     # Check English prepositions
     loc_matches = re.findall(
-        r"(?:at|near|on|in|around|opposite|behind|beside)\s+([A-Za-z0-9\s,\.-]+?)(?:\.|\band\b|\bwith\b|\bplease\b|\bneed\b|\bthere\b|$)",
+        r"\b(?:at|near|on|in|around|opposite|behind|beside)\s+([A-Za-z0-9\s,\.-]+?)(?:\.|,(?=\s*(?:\d|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|twenty\b|thirty\b))|\band\b|\bwith\b|\bplease\b|\bneed\b|\bthere\b|$)",
         text,
         re.IGNORECASE,
     )
     if loc_matches:
-        cand = loc_matches[0].strip()
-        if len(cand) > 3 and not cand.lower().startswith(("a ", "the ", "this ")):
+        cand = loc_matches[0].strip(" ,.-")
+        place_suffix = re.search(
+            r"\b(?:road|street|avenue|highway|junction|lane|hospital|station|metro|park|bridge|colony|nagar|library|gate|entrance)\b",
+            cand,
+            re.IGNORECASE,
+        )
+        if len(cand) > 3 and (place_suffix or not cand.lower().startswith(("a ", "the ", "this "))):
             location = cand[:200]
 
     # Check for road/street/nagar/colony keywords
@@ -278,9 +284,6 @@ def extract_incident_from_transcript(
         sub_loc = re.search(r"([\u0C00-\u0DFF\w\s]+)(?:దగ్గర|కేంద్రం|వద్ద|के पास|அருகில்|അടുത്ത്|ಹತ್ತಿರ)", text)
         if sub_loc:
             location = sub_loc.group(1).strip()
-
-    if not location:
-        location = "Location described in voice report"
 
     # 4. Casualties / Affected People Count
     affected: int | str | None = None

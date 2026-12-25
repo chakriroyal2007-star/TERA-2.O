@@ -6,7 +6,6 @@ import {
   Pause,
   RotateCcw,
   Sparkles,
-  LocateFixed,
   Languages,
   Volume2,
 } from "lucide-react";
@@ -22,12 +21,9 @@ interface RecordingControlsProps {
   latitude: string;
   longitude: string;
   address: string;
-  geoBusy: boolean;
-  geoWarning: string;
-  locateGps: () => void;
   error: string | null;
   duration: number;
-  audioLevel: number;
+  openingMicrophone: boolean;
   audioBlob: Blob | null;
   audioUrl: string | null;
   processingStatus: string;
@@ -47,12 +43,9 @@ export function RecordingControls({
   latitude,
   longitude,
   address,
-  geoBusy,
-  geoWarning,
-  locateGps,
   error,
   duration,
-  audioLevel,
+  openingMicrophone,
   audioBlob,
   audioUrl,
   processingStatus,
@@ -74,7 +67,7 @@ export function RecordingControls({
           <select
             value={language}
             onChange={(e) => setLanguage(e.target.value)}
-            disabled={stage === "recording" || stage === "processing"}
+            disabled={openingMicrophone || stage === "recording" || stage === "paused" || stage === "processing"}
             aria-label="Spoken language selector"
           >
             <option value="auto">🌐 Auto-detect (11 Indian Languages)</option>
@@ -127,7 +120,7 @@ export function RecordingControls({
           />
           <span style={{ fontWeight: 600, color: "#f8fafc" }}>
             {healthData?.status === "ONLINE"
-              ? "Sarvam Multilingual Speech Engine Active"
+              ? healthData.provider === "local-whisper" ? "On-device voice recognition ready" : "Voice recognition ready"
               : healthData?.status === "DEGRADED"
                 ? "Speech Engine Degraded"
                 : healthData?.status === "OFFLINE"
@@ -137,7 +130,7 @@ export function RecordingControls({
         </div>
         <span style={{ color: "#94a3b8", fontSize: "0.75rem" }}>
           {healthData?.status === "ONLINE"
-            ? "Telugu, Hindi, English, Tamil & 6 more"
+            ? healthData.message
             : "Manual submission always supported"}
         </span>
       </div>
@@ -154,81 +147,14 @@ export function RecordingControls({
             marginBottom: "0.75rem",
           }}
         >
-          Automatic speech transcription is currently in standby. You can still record audio for operator review or enter details in the manual form.
+          Automatic transcription is unavailable. Use the manual form if the browser cannot recognize your recording.
         </div>
       )}
 
-      {/* Interactive Location / GPS Status Bar for Voice Reporting */}
-      <div
-        className="voice-location-bar"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "0.6rem 0.85rem",
-          background: latitude && longitude ? "rgba(16, 185, 129, 0.08)" : "rgba(30, 41, 59, 0.5)",
-          borderRadius: "8px",
-          border: latitude && longitude ? "1px solid rgba(16, 185, 129, 0.3)" : "1px dashed rgba(71, 85, 105, 0.6)",
-          marginBottom: "0.85rem",
-          fontSize: "0.825rem",
-          flexWrap: "wrap",
-          gap: "0.5rem",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flex: 1, minWidth: "220px" }}>
-          <LocateFixed size={16} color={latitude && longitude ? "#10b981" : "#38bdf8"} />
-          <div style={{ display: "flex", flexDirection: "column" }}>
-            <span style={{ fontWeight: 600, color: latitude && longitude ? "#34d399" : "#e2e8f0" }}>
-              {address ? address : (geoBusy ? "Detecting GPS location…" : "No location detected yet")}
-            </span>
-            {latitude && longitude ? (
-              <small style={{ color: "#94a3b8", fontSize: "0.72rem" }}>
-                GPS: {latitude}, {longitude} (Ready for Dispatch)
-              </small>
-            ) : (
-              <small style={{ color: "#94a3b8", fontSize: "0.72rem" }}>
-                Click 'Use My Current GPS' to automatically acquire your coordinates
-              </small>
-            )}
-          </div>
-        </div>
-        <button
-          type="button"
-          className="secondary"
-          disabled={geoBusy}
-          onClick={locateGps}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "0.35rem",
-            fontSize: "0.78rem",
-            padding: "0.35rem 0.75rem",
-            borderRadius: "6px",
-            whiteSpace: "nowrap",
-            background: latitude && longitude ? "rgba(16, 185, 129, 0.15)" : undefined,
-            color: latitude && longitude ? "#34d399" : undefined,
-          }}
-        >
-          <LocateFixed size={13} />
-          {geoBusy ? "Locating…" : (latitude && longitude ? "Update GPS" : "Use My Current GPS")}
-        </button>
-      </div>
-
-      {geoWarning && (
-        <div
-          style={{
-            background: "rgba(245, 158, 11, 0.1)",
-            border: "1px solid rgba(245, 158, 11, 0.3)",
-            borderRadius: "6px",
-            padding: "0.5rem 0.75rem",
-            fontSize: "0.8rem",
-            color: "#fef08a",
-            marginBottom: "0.75rem",
-          }}
-        >
-          {geoWarning}
-        </div>
-      )}
+      <p>
+        {address || (latitude && longitude ? "Emergency pin selected." : "Choose the emergency location.")}
+        {" "}<a href="#incident-location-controls">Emergency location map</a>
+      </p>
 
       {error && <ErrorBox error={error} />}
 
@@ -241,12 +167,13 @@ export function RecordingControls({
               className="record-btn-large"
               aria-label="Start Recording"
               onClick={startRecording}
+              disabled={openingMicrophone}
             >
               <Mic size={28} />
-              <span>Start Recording (Tap to Speak)</span>
+              <span>{openingMicrophone ? "Opening microphone…" : "Start Recording"}</span>
             </button>
             <p className="hint">
-              Speak in your language. Clearly mention what happened, how many are injured, and your location.
+              Describe what happened, who needs help, and where. Done starts transcription automatically.
             </p>
           </div>
         )}
@@ -261,22 +188,6 @@ export function RecordingControls({
               <span className="live-label">
                 {stage === "recording" ? "Listening & Recording…" : "Paused"}
               </span>
-            </div>
-
-            <div className="waveform-container">
-              {[0, 1, 2, 3, 4, 5, 6, 7].map((barIndex) => (
-                <div
-                  key={barIndex}
-                  className={`waveform-bar ${stage === "recording" ? "active" : ""}`}
-                  style={{
-                    height:
-                      stage === "recording"
-                        ? `${Math.max(8, Math.min(38, 10 + (audioLevel * ((barIndex % 3) + 1)) * 0.35))}px`
-                        : "10px",
-                    transition: "height 0.08s ease",
-                  }}
-                />
-              ))}
             </div>
 
             <div className="active-controls">
@@ -355,7 +266,7 @@ export function RecordingControls({
                   cursor: (!audioBlob || audioBlob.size < 300) ? "not-allowed" : "pointer",
                 }}
               >
-                <Sparkles size={16} /> Transcribe & Extract Info
+                <Sparkles size={16} /> Retry transcription
               </button>
             </div>
           </div>

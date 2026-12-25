@@ -3,17 +3,17 @@ import redis.asyncio as aioredis
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
 from sqlalchemy import select, or_, and_
 from .db import SessionLocal, get_db
-from .models import Event, Incident, Mission, Referral, Capacity, Department, Hospital
+from .models import Event, Incident, Mission, Referral
 from .security import identity, roles
 from .config import settings
-from .workflow import serial
+from .workflow import serial, scope_staff_events, scoped_referrals
 from fastapi import Depends, Query
 
 router = APIRouter(tags=["Realtime"])
 
 
 def visible_events(user):
-    q = select(Event)
+    q = scope_staff_events(select(Event), user)
     if user.role == "admin":
         return q
     if user.role == "operator":
@@ -36,13 +36,7 @@ def visible_events(user):
     if user.role == "responder":
         return q.where(Event.incident_id.in_(select(Mission.incident_id).where(Mission.responder_id == user.id)))
     if user.role == "hospital":
-        incident_ids = (
-            select(Referral.incident_id)
-            .join(Capacity)
-            .join(Department)
-            .join(Hospital)
-            .where(Hospital.organization_id == user.organization_id)
-        )
+        incident_ids = scoped_referrals(select(Referral.incident_id), user)
         return q.where(
             or_(
                 Event.incident_id.in_(incident_ids),

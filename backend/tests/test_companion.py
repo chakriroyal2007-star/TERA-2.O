@@ -1,6 +1,9 @@
 import pytest
+from sqlalchemy import update
 from app.models import (
     EmergencyProtocol,
+    EmergencyProtocolTranslation,
+    EmergencyProtocolVersion,
     Incident,
 )
 from app.db import SessionLocal
@@ -16,12 +19,22 @@ def db_session(isolated_database):
         db.close()
 
 
-def test_seed_knowledge_base(db_session):
+def seed_reviewed_test_protocols(db_session):
+    seed_emergency_knowledge(db_session)
+    db_session.execute(update(EmergencyProtocol).values(status="approved"))
+    db_session.execute(update(EmergencyProtocolVersion).values(medical_approval_status="approved"))
+    db_session.execute(update(EmergencyProtocolTranslation).values(medical_review_verified=True))
+    db_session.commit()
+
+
+def test_seed_knowledge_base(client, db_session):
     result = seed_emergency_knowledge(db_session)
     assert result["status"] == "success"
     assert result["protocols_seeded"] >= 13
     assert result["steps_seeded"] >= 23
     assert result["translations_seeded"] >= 138
+
+    assert client.get("/api/v1/companion/protocols").json() == []
 
     # Verify protocols in database
     protocols = db_session.query(EmergencyProtocol).all()
@@ -34,7 +47,7 @@ def test_seed_knowledge_base(db_session):
 
 
 def test_companion_session_creation(client, db_session, authenticated):
-    seed_emergency_knowledge(db_session)
+    seed_reviewed_test_protocols(db_session)
 
     # 1. Create a public incident
     incident = Incident(
@@ -58,6 +71,7 @@ def test_companion_session_creation(client, db_session, authenticated):
     assert resp.status_code == 200
     data = resp.json()
     assert "session_id" in data
+    assert data["web_voice_session"] is None
     assert data["language"] == "te"
     assert len(data["messages"]) >= 2
 
@@ -125,8 +139,12 @@ def test_companion_session_creation(client, db_session, authenticated):
     assert "summary" in handover_data
 
 
-def test_companion_outbound_call_consent(client, db_session):
-    seed_emergency_knowledge(db_session)
+def test_companion_outbound_call_consent(client, db_session, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings(), "sarvam_api_key", "isolated-speech-api-key")
+    monkeypatch.setattr(settings(), "sarvam_live_callbacks_enabled", False)
+    seed_reviewed_test_protocols(db_session)
 
     incident = Incident(
         category="medical",
@@ -150,8 +168,8 @@ def test_companion_outbound_call_consent(client, db_session):
     assert fail_resp.status_code == 400
     assert "Explicit citizen consent is mandatory" in fail_resp.json()["detail"]
 
-    # 2. Accept when consented
-    ok_resp = client.post(
+    # A speech key alone must never enable telephony.
+    response = client.post(
         "/api/v1/companion/callbacks",
         json={
             "incident_id": str(incident.id),
@@ -162,14 +180,14 @@ def test_companion_outbound_call_consent(client, db_session):
             "recording_consented": True,
         },
     )
-    assert ok_resp.status_code == 200
-    data = ok_resp.json()
-    assert "attempt_id" in data
-    assert data["status"] in ("queued", "initiated", "failed", "dialing")
+    assert response.status_code == 503
+    assert "disabled" in response.json()["detail"]
+    from app.models import AICallbackAttempt
+    assert db_session.query(AICallbackAttempt).count() == 0
 
 
 def test_operator_takeover_control(client, db_session, authenticated):
-    seed_emergency_knowledge(db_session)
+    seed_reviewed_test_protocols(db_session)
 
     incident = Incident(
         category="cardiac",
@@ -205,7 +223,7 @@ def test_operator_takeover_control(client, db_session, authenticated):
 
 
 def test_companion_multilingual_step_retrieval(client, db_session):
-    seed_emergency_knowledge(db_session)
+    seed_reviewed_test_protocols(db_session)
 
     incident = Incident(
         category="burns",
@@ -248,7 +266,7 @@ def test_sarvam_webhook_processing(client, monkeypatch):
 
 
 def test_sarvam_https_tool_get_protocol(client, db_session):
-    seed_emergency_knowledge(db_session)
+    seed_reviewed_test_protocols(db_session)
 
     # Mid-call HTTPS tool invocation from Sarvam AI agent
     tool_resp = client.post(
@@ -263,3 +281,85 @@ def test_sarvam_https_tool_get_protocol(client, db_session):
     assert data["found"] is True
     assert "protocol_id" in data
     assert "protocol_title" in data or "step1_instruction" in data
+
+
+def test_public_protocol_catalog_uses_only_current_approved_versions(client, db_session):
+    from datetime import datetime, timedelta, timezone
+    from app.models import EmergencyProtocolStep
+
+    protocol = EmergencyProtocol(id="reviewed-example", category="test", subtype="test",
+                                 title="Synthetic protocol", summary="Clinical publishing fixture", status="approved")
+    db_session.add(protocol)
+    db_session.flush()
+    approved = EmergencyProtocolVersion(protocol_id=protocol.id, version_number=1, medical_approval_status="approved")
+    draft = EmergencyProtocolVersion(protocol_id=protocol.id, version_number=2, medical_approval_status="draft")
+    db_session.add_all([approved, draft])
+    db_session.flush()
+    step = EmergencyProtocolStep(version_id=approved.id, step_number=1, instruction_title="Test step",
+                                 instruction_text="Reviewed fixture", expected_action="Test action")
+    db_session.add(step)
+    db_session.flush()
+    db_session.add(EmergencyProtocolTranslation(
+        version_id=approved.id, step_id=step.id, language="hi", translated_title="Draft",
+        translated_instruction="Unreviewed fixture", medical_review_verified=False,
+    ))
+    db_session.commit()
+
+    path = "/api/v1/companion/protocols"
+    detail = client.get(f"{path}/{protocol.id}").json()
+    assert detail["version"] == 1
+    assert detail["steps"][0]["translations"] == {}
+    assert any(item["id"] == protocol.id for item in client.get(path).json())
+    tool_path = "/api/v1/companion/tools/get_approved_protocol"
+    query = {"category": "test", "language": "hi"}
+    result = client.post(tool_path, json=query).json()
+    assert result["found"] is True
+    assert result["step_1_instruction"] == "Reviewed fixture"
+
+    approved.review_due_date = datetime.now(timezone.utc) - timedelta(days=1)
+    db_session.commit()
+    assert client.get(f"{path}/{protocol.id}").status_code == 404
+    assert client.get(path).json() == []
+    assert client.post(tool_path, json=query).json()["found"] is False
+
+
+def test_session_history_withholds_withdrawn_guidance(client, db_session):
+    from datetime import timedelta
+
+    from app.models import EmergencyAssistanceSession, EmergencyConversationMessage, now
+
+    seed_reviewed_test_protocols(db_session)
+    incident = Incident(
+        category="burns", description="Fixture hot oil burn", address="Test location",
+        tracking_hash="fixture-guidance-withdrawal",
+    )
+    db_session.add(incident)
+    db_session.commit()
+    root = "/api/v1/companion/sessions"
+    created = client.post(root, json={"incident_id": str(incident.id), "language": "en"}).json()
+    session_id = created["session_id"]
+    path = f"{root}/{session_id}"
+    instruction = created["active_action"]["instruction"]
+
+    uncertain = client.post(f"{path}/messages", json={"message": "I have not completed it"}).json()
+    assert uncertain["current_step_number"] == 1
+    assert uncertain["action_confirmed"] is False
+    visible = client.get(path).json()
+    assert visible["clinical_guidance_available"] is True
+    assert visible["actions"][0]["instruction"] == instruction
+
+    session = db_session.get(EmergencyAssistanceSession, session_id)
+    version = db_session.get(EmergencyProtocolVersion, session.current_version_id)
+    version.review_due_date = now() - timedelta(seconds=1)
+    db_session.commit()
+
+    expired = client.get(path).json()
+    assert expired["clinical_guidance_available"] is False
+    assert expired["actions"] == []
+    assert [message["content"] for message in expired["messages"]] == ["I have not completed it"]
+    assert any(message.content.endswith(instruction) for message in db_session.query(
+        EmergencyConversationMessage,
+    ).filter_by(session_id=session_id, speaker="ai"))
+    reply = client.post(f"{path}/messages", json={"message": "done"}).json()
+    assert reply["current_step_number"] == 1
+    assert "No current approved protocol" in reply["ai_reply"]

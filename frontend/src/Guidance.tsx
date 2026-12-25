@@ -11,8 +11,8 @@ export function Guidance({topic='general', patientGroup='unknown'}:{topic?:strin
     <ErrorBox error={q.error}/>
     {q.data && <><ol style={{listStyle:"decimal",paddingLeft:"1.5rem",margin:"1rem 0"}}>{q.data.steps.slice(1).map((s:string,i:number)=><li key={i} style={{marginBottom:"0.5rem"}}>{s}</li>)}</ol>
       <button type="button" className="secondary" onClick={()=>{speechSynthesis.cancel(); const speech=new SpeechSynthesisUtterance(q.data.steps.join('. '));speech.lang='en-IN';speechSynthesis.speak(speech);}}>Read guidance aloud (English)</button>
-      <p><a href={q.data.source_url} target="_blank" rel="noreferrer">Read the medical or emergency-service source</a></p>
-      <p>Source-based guidance; local clinical review pending. English guidance is shown to avoid unreviewed medical translations.</p>
+      {q.data.source_url && <p><a href={q.data.source_url} target="_blank" rel="noreferrer">Read the medical or emergency-service source</a></p>}
+      <p>{q.data.clinical_approval}</p>
       {q.data.video_url && <><p>Optional demonstration — do not wait for playback.</p><iframe referrerPolicy="strict-origin-when-cross-origin" title={q.data.title+' demonstration'} src={q.data.video_url} style={{width:'100%',aspectRatio:'16 / 9',border:0}} allow="encrypted-media; picture-in-picture" allowFullScreen/><a href={q.data.video_url.replace('www.youtube-nocookie.com/embed/','www.youtube.com/watch?v=')} target="_blank" rel="noreferrer">Open video if embedded playback is unavailable</a></>}
     </>}
   </section>;

@@ -1,4 +1,12 @@
+import { DispatchTrackingUpdates } from "./DispatchTrackingUpdates";
+import { reportingForLabels } from "./components/ReportingForField";
+import { TranscriptHistory } from "./components/voice/TranscriptHistory";
 import { apiList, apiCollection } from "./api";
+import { DispatchSupportQueue, ResponderMissionSupport } from "./MissionSupport";
+import { ReservationControls } from "./ReservationControls";
+import { HospitalEmergencyAccess } from "./HospitalEmergencyAccess";
+import { ResponderInbox } from "./ResponderInbox";
+import { MissionProgressForm } from "./MissionProgressForm";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -76,6 +84,8 @@ import {
   RoutePolyline,
 } from "./Map";
 
+const demoMode = import.meta.env.VITE_DEMO_MODE === "true";
+
 /* ==========================================================================
    RESEARCH EVALUATION DASHBOARD (PHASE 10: BASELINE VS OPTIMIZED)
    ========================================================================== */
@@ -124,7 +134,7 @@ export function ResearchEvaluationDashboard() {
             against TERA 2.0’s dynamic priority queue, capacity-constrained allocation, Dijkstra shortest road path, and multi-factor hospital cost model.
           </p>
         </div>
-        <button
+        {demoMode && (<button
           type="button"
           onClick={() => loadDemo.mutate()}
           disabled={loadDemo.isPending}
@@ -144,10 +154,10 @@ export function ResearchEvaluationDashboard() {
         >
           <Zap size={16} />
           {loadDemo.isPending ? "Generating..." : "Run Benchmark Scenario"}
-        </button>
+        </button>)}
       </div>
 
-      <ErrorBox error={evalQuery.error} />
+      <ErrorBox error={evalQuery.error || loadDemo.error} />
 
       {evalQuery.isLoading ? (
         <Loading />
@@ -404,6 +414,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
   const priorityRankingQuery = useQuery({
     queryKey: ["priority-ranking"],
     queryFn: () => api<any>("/optimization/priority-ranking"),
+    enabled: demoMode,
     refetchInterval: 4000,
   });
 
@@ -418,13 +429,14 @@ export function OperatorControlRoom({ user }: { user: User }) {
   const hospitalRecQuery = useQuery({
     queryKey: ["hospital-ranking", selectedIncident?.id],
     queryFn: () => api<any>(`/optimization/hospital-ranking/${selectedIncident?.id}?limit=3`),
-    enabled: !!selectedIncident?.id,
+    enabled: demoMode && !!selectedIncident?.id,
   });
 
   // Query Recommended Allocation for the selected incident
   const allocationQuery = useQuery({
     queryKey: ["incident-allocation-recs"],
     queryFn: () => api<any>("/optimization/allocate-ambulances", "POST"),
+    enabled: demoMode,
     refetchInterval: 5000,
   });
 
@@ -603,16 +615,16 @@ export function OperatorControlRoom({ user }: { user: User }) {
   }, [fleetQuery.data, simAmbulanceCoords]);
 
   const mapHospitals: HospitalMarkerProps[] = useMemo(() => {
-    return (hospitalsQuery.data || []).map((h: any) => ({
+    return (hospitalsQuery.data || []).filter((h: any) => h.latitude != null && h.longitude != null).map((h: any) => ({
       id: h.id,
       name: h.name,
-      latitude: Number(h.latitude || 13.6420),
-      longitude: Number(h.longitude || 79.4130),
+      latitude: Number(h.latitude),
+      longitude: Number(h.longitude),
       hospital_type: h.hospital_type,
       address: h.address,
       emergency_phone: h.emergency_phone || h.phone,
       diversion_status: h.diversion_status,
-      total_available_beds: (h.capacities || []).reduce((acc: number, c: any) => acc + Math.max(0, (c.total || 0) - (c.occupied || 0) - (c.reserved || 0)), 0),
+      total_available_beds: (h.capacities || []).reduce((acc: number, c: any) => acc + Math.max(0, (c.total || 0) - (c.occupied || 0) - (c.reserved || 0) - (c.out_of_service || 0)), 0),
     }));
   }, [hospitalsQuery.data]);
 
@@ -627,10 +639,11 @@ export function OperatorControlRoom({ user }: { user: User }) {
 
   return (
     <div className="control-room-shell">
-      {/* Top Action Toolbar */}
+      <ErrorBox error={loadDemoMutation.error || resetDemoMutation.error} />
+      {demoMode && (
       <div className="control-room-toolbar">
         <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-          <button
+          {demoMode && (<button
             type="button"
             onClick={() => loadDemoMutation.mutate()}
             disabled={loadDemoMutation.isPending}
@@ -651,7 +664,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
           >
             <Zap size={15} />
             {loadDemoMutation.isPending ? "Loading Scenario..." : "⚡ Load Emergency Simulation"}
-          </button>
+          </button>)}
 
           <button
             type="button"
@@ -673,7 +686,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
             <Sliders size={14} /> Run Multi-Incident Allocation
           </button>
 
-          {isSimulating ? (
+          {demoMode && (isSimulating ? (
             <button
               type="button"
               onClick={pauseSimulation}
@@ -713,9 +726,9 @@ export function OperatorControlRoom({ user }: { user: User }) {
             >
               <Play size={14} /> ▶ Start Live Movement
             </button>
-          )}
+          ))}
 
-          <button
+          {demoMode && (<button
             type="button"
             onClick={() => resetDemoMutation.mutate()}
             disabled={resetDemoMutation.isPending}
@@ -734,7 +747,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
             }}
           >
             <RotateCcw size={14} /> Reset Simulation
-          </button>
+          </button>)}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -754,6 +767,8 @@ export function OperatorControlRoom({ user }: { user: User }) {
           </span>
         </div>
       </div>
+
+      )}
 
       {/* Main 3-Panel Control Room Layout */}
       <div className="control-room-layout">
@@ -872,6 +887,11 @@ export function OperatorControlRoom({ user }: { user: User }) {
                 </div>
               </div>
 
+              <Link className="table-link" to={"/app/incidents/" + selectedIncident.id}>
+                Open case
+              </Link>
+              {demoMode && (
+                <>
               {/* Research Priority Score Breakdown */}
               {selectedIncident.priority_breakdown && (
                 <div style={{ background: "#1e293b", padding: "10px", borderRadius: "8px", border: "1px solid #334155", fontSize: "11px" }}>
@@ -1002,6 +1022,8 @@ export function OperatorControlRoom({ user }: { user: User }) {
                   </div>
                 )}
               </div>
+                </>
+              )}
             </>
           ) : (
             <div style={{ color: "#94a3b8", textAlign: "center", padding: "2rem 0" }}>
@@ -1048,11 +1070,11 @@ export function OperatorControlRoom({ user }: { user: User }) {
         </div>
 
         <div className="cr-metric-card">
-          <span>Hospital Beds Ready</span>
+          <span>Recorded available beds</span>
           <strong style={{ color: "#10b981" }}>
-            {mapHospitals.reduce((acc, h) => acc + (h.total_available_beds || 0), 0) || 58}
+            {mapHospitals.reduce((acc, h) => acc + (h.total_available_beds ?? 0), 0)}
           </strong>
-          <small>ICU & Emergency ready</small>
+
         </div>
 
         <div className="cr-metric-card">
@@ -1070,8 +1092,82 @@ export function OperatorControlRoom({ user }: { user: User }) {
 /* ==========================================================================
    INCIDENT DESK WRAPPER WITH TACTICAL TABS (INCIDENT LIST)
    ========================================================================== */
+interface AcknowledgementAlert {
+  incident_id: string;
+  case_id: string;
+  kind: "crew" | "hospital" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
+  mission_id?: string;
+  referral_id?: string;
+  patient_name?: string | null;
+  replacement_pending?: boolean;
+  transport_in_progress?: boolean;
+  recipient: string;
+  waiting_since: string;
+}
+
+function AcknowledgementAlerts() {
+  const alerts = useQuery({
+    queryKey: ["acknowledgement-alerts"],
+    queryFn: () => api<AcknowledgementAlert[]>("/operations/acknowledgements"),
+    refetchInterval: 10000,
+  });
+  if (alerts.error) return <ErrorBox error={alerts.error} />;
+  if (!alerts.data?.length) return null;
+  return (
+    <Panel title="Dispatch follow-up">
+      <ul>
+        {alerts.data.map((alert, index) => (
+          <li key={alert.referral_id ?? alert.mission_id ?? `${alert.incident_id}-${alert.kind}-${index}`}>
+            <Link to={"/app/incidents/" + alert.incident_id}>{alert.case_id}</Link>
+            {" · "}{alert.recipient}{alert.patient_name && ` · ${alert.patient_name}`}
+            {" · "}{{
+              crew: "Crew confirmation overdue",
+              hospital: "Hospital decision overdue",
+              reservation_expired: "Bed reservation deadline passed",
+              reservation_cancelled: "Bed reservation released",
+              gps_delayed: "Ambulance GPS delayed",
+            }[alert.kind]}
+            {alert.transport_in_progress && <strong> · Patient in transport</strong>}
+            {alert.replacement_pending && " · Replacement awaiting hospital decision"}
+            {alert.kind === "gps_delayed" ? " · Last GPS update " : " · Since "}{date(alert.waiting_since)}
+          </li>
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+function PendingCancellationQueue() {
+  const [offset, setOffset] = useState(0);
+  const pageSize = 25;
+  const queue = useQuery({
+    queryKey: ["incidents", "pending-cancellations", offset],
+    queryFn: () => api<{ items: Incident[]; total: number }>(`/incidents?pending_cancellation=true&limit=${pageSize}&offset=${offset}`),
+    refetchInterval: 10000,
+  });
+  if (queue.error) return <ErrorBox error={queue.error} />;
+  if (!queue.data || (!queue.data.total && offset === 0)) return null;
+  return (
+    <Panel title={`Cancellation requests (${queue.data.total})`}>
+      <ul>
+        {queue.data.items.map((incident) => (
+          <li key={incident.id}>
+            <Link to={`/app/incidents/${incident.id}`}>{incident.case_id ?? incident.id}</Link>
+            {" · "}{label(incident.status)}
+          </li>
+        ))}
+      </ul>
+      {offset > 0 && <button type="button" onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button>}
+      {offset + pageSize < queue.data.total && <button type="button" onClick={() => setOffset(offset + pageSize)}>Next</button>}
+    </Panel>
+  );
+}
+
 export function IncidentList({ user }: { user: User }) {
-  const [activeTab, setActiveTab] = useState<"control_room" | "incident_table" | "research_eval">("control_room");
+  const canOpenControlRoom = ["operator", "admin", "analyst"].includes(user.role);
+  const [activeTab, setActiveTab] = useState<"control_room" | "incident_table" | "research_eval">(
+    canOpenControlRoom ? "control_room" : "incident_table",
+  );
   const [offset, setOffset] = useState(0);
   const [status, setStatus] = useState("");
   const [selectedHospitalId, setSelectedHospitalId] = useState<string>(user.hospital_id || "");
@@ -1122,14 +1218,14 @@ export function IncidentList({ user }: { user: User }) {
         title="Emergency Operations & Live Command Desk"
         action={
           <div style={{ display: "flex", gap: "6px" }}>
-            <button
+            {canOpenControlRoom && <button
               type="button"
               className={activeTab === "control_room" ? "primary" : "secondary"}
               onClick={() => setActiveTab("control_room")}
               style={{ fontSize: "12px", padding: "6px 12px" }}
             >
               🎛️ Operator Control Room
-            </button>
+            </button>}
             <button
               type="button"
               className={activeTab === "incident_table" ? "primary" : "secondary"}
@@ -1138,24 +1234,25 @@ export function IncidentList({ user }: { user: User }) {
             >
               📋 Incident Register
             </button>
-            <button
+            {demoMode && canOpenControlRoom && (<button
               type="button"
               className={activeTab === "research_eval" ? "primary" : "secondary"}
               onClick={() => setActiveTab("research_eval")}
               style={{ fontSize: "12px", padding: "6px 12px" }}
             >
               📊 Research Evaluation
-            </button>
+            </button>)}
           </div>
         }
       >
         Real-time multi-incident coordination, capacity-constrained allocation, Dijkstra routing, and live tactical tracking.
       </PageHead>
+      {["operator", "admin"].includes(user.role) && <><PendingCancellationQueue /><AcknowledgementAlerts /></>}
 
       {/* Render Active View */}
-      {activeTab === "control_room" && <OperatorControlRoom user={user} />}
+      {canOpenControlRoom && activeTab === "control_room" && <OperatorControlRoom user={user} />}
 
-      {activeTab === "research_eval" && <ResearchEvaluationDashboard />}
+      {demoMode && canOpenControlRoom && activeTab === "research_eval" && <ResearchEvaluationDashboard />}
 
       {activeTab === "incident_table" && (
         <>
@@ -1322,7 +1419,17 @@ export function IncidentDetail({ user }: { user: User }) {
   const q = useQuery({
     queryKey: ["incident", id],
     queryFn: () => api<Incident>("/incidents/" + id),
+    refetchInterval: ops ? 10000 : false,
   });
+  const [dispatchPatientIds, setDispatchPatientIds] = useState<string[]>([]);
+  const dispatchPatients = useQuery({
+    queryKey: ["dispatch-patients", id],
+    queryFn: () => api<{ id: string; name: string; arrival_status: string; mission_id: string | null; mission_status: string | null }[]>(`/incidents/${id}/patients`),
+    enabled: ops && !!id,
+  });
+  const waitingPatients = dispatchPatients.data?.filter((patient) =>
+    !["handed_over", "no_transport_required"].includes(patient.arrival_status) && (!patient.mission_id || patient.mission_status === "cancelled"),
+  ) ?? [];
   const fleet = useQuery({
     queryKey: ["ambulances"],
     queryFn: () => apiList<any>("/ambulances"),
@@ -1380,7 +1487,7 @@ export function IncidentDetail({ user }: { user: User }) {
     enabled: ops,
     refetchInterval: 5000,
   });
-  const [showReassign, setShowReassign] = useState(false);
+  const [reassignMissionId, setReassignMissionId] = useState<string | null>(null);
   const [reassignAmbId, setReassignAmbId] = useState("");
   const [reassignRespId, setReassignRespId] = useState("");
   const [reassignReason, setReassignReason] = useState("");
@@ -1398,10 +1505,11 @@ export function IncidentDetail({ user }: { user: User }) {
   if (q.isLoading) return <Loading />;
   if (!q.data) return <ErrorBox error={q.error} />;
   const i = q.data;
+  const activeMissions = i.active_missions ?? (i.mission && !["completed", "cancelled"].includes(i.mission.status) ? [i.mission] : []);
   const base = "/incidents/" + id;
   return (
     <>
-      <Link to="/app" className="back-link">
+      <Link to="/app/incidents" className="back-link">
         ← Incident queue
       </Link>
       <PageHead
@@ -1438,6 +1546,13 @@ export function IncidentDetail({ user }: { user: User }) {
       >
         {i.address}
       </PageHead>
+      {ops && i.intake_coverage && (
+        <p role="status">
+          {i.intake_coverage === "covered" ? "Within scheduled pilot coverage at intake."
+            : i.intake_coverage === "outside" ? "No staffed pilot coverage at the reported location when received."
+            : "Coverage could not be checked at intake because no incident pin was supplied."}
+        </p>
+      )}
       {(i as any).is_hoax && (
         <div style={{ background: "#fee2e2", border: "1px solid #ef4444", borderRadius: "8px", padding: "0.85rem 1rem", marginBottom: "1rem", color: "#991b1b" }}>
           <strong>🚩 Flagged as Prank / Hoax</strong>
@@ -1540,6 +1655,14 @@ export function IncidentDetail({ user }: { user: User }) {
               </span>
             </div>
           </Panel>
+          {voice.data?.guided_intake && (
+            <Panel title={voice.data.guided_intake.source === "typed" ? "Reviewed typed report" : "Reviewed browser speech text"}>
+              <p>{voice.data.guided_intake.text}</p>
+              <p>People requiring assistance: {voice.data.guided_intake.assistance_needed ?? "Unknown"}</p>
+              {voice.data.guided_intake.total_people != null && <p>Total people involved: {voice.data.guided_intake.total_people}</p>}
+              {voice.data.guided_intake.safe_people != null && <p>Confirmed safe: {voice.data.guided_intake.safe_people}</p>}
+            </Panel>
+          )}
           {voice.data?.has_voice && (
             <Panel
               title="Emergency voice recording & speech pipeline"
@@ -1675,6 +1798,8 @@ export function IncidentDetail({ user }: { user: User }) {
                         </p>
                       </div>
                     )}
+
+                  <TranscriptHistory entries={voice.data.transcript?.correction_history ?? []} />
 
                   {voice.data.extraction && (
                     <div
@@ -1854,38 +1979,56 @@ export function IncidentDetail({ user }: { user: User }) {
           <Panel
             title="Location & Response Route"
             aside={
-              i.mission?.eta_label ? (
+              i.mission?.eta_label && i.mission.gps_status !== "stale" ? (
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", background: "rgba(2, 132, 199, 0.1)", border: "1px solid rgba(2, 132, 199, 0.25)", color: "#0284c7", padding: "4px 10px", borderRadius: "6px", fontSize: "0.85rem", fontWeight: 700 }}>
                   <Navigation size={14} /> Dispatch ETA: {i.mission.eta_label}
                 </div>
               ) : null
             }
           >
+            {i.mission?.gps_status === "stale" && (
+              <p role="status">Ambulance GPS is delayed. Last update {date(i.mission.location_at)}.</p>
+            )}
             {(() => {
               const incidentPoints: any[] = [{ ...i, name: label(i.category), detail: i.address }];
-              if (i.mission?.latitude && i.mission?.longitude) {
-                incidentPoints.push({
-                  latitude: i.mission.latitude,
-                  longitude: i.mission.longitude,
-                  name: `🚑 Ambulance (${i.mission.ambulance_registration || "Assigned"})`,
-                  detail: i.mission.location_at ? date(i.mission.location_at) : "Active Unit",
-                });
+              const mapMissions = i.active_missions?.length ? i.active_missions : i.mission ? [i.mission] : [];
+              const incidentRoutes: any[] = [];
+              const mappedHospitals = new Set<string>();
+              for (const mission of mapMissions) {
+                const unit = mission.ambulance_registration || "Assigned unit";
+                if (mission.latitude != null && mission.longitude != null) {
+                  incidentPoints.push({
+                    latitude: mission.latitude,
+                    longitude: mission.longitude,
+                    name: `🚑 ${unit}`,
+                    detail: mission.location_at ? date(mission.location_at) : "Active Unit",
+                  });
+                }
+                if (mission.gps_status !== "stale" && mission.decision_route_polyline && mission.decision_route_polyline.length > 1) {
+                  incidentRoutes.push({
+                    coordinates: mission.decision_route_polyline,
+                    color: "#0284c7",
+                    weight: 5,
+                    label: `${unit} route (ETA: ${mission.eta_label || "Calculated"})`,
+                  });
+                }
+                for (const { hospital } of mission.hospital_destinations ?? []) {
+                  if (hospital.latitude == null || hospital.longitude == null || mappedHospitals.has(hospital.id)) continue;
+                  mappedHospitals.add(hospital.id);
+                  incidentPoints.push({
+                    latitude: hospital.latitude,
+                    longitude: hospital.longitude,
+                    name: `🏥 ${hospital.name}`,
+                    detail: hospital.address || "Hospital destination",
+                  });
+                }
               }
-              if (i.referral?.hospital_latitude && i.referral?.hospital_longitude) {
+              if (!mappedHospitals.size && i.referral?.hospital_latitude != null && i.referral.hospital_longitude != null) {
                 incidentPoints.push({
                   latitude: i.referral.hospital_latitude,
                   longitude: i.referral.hospital_longitude,
                   name: `🏥 ${i.referral.hospital_name || "Receiving Hospital"}`,
-                  detail: i.referral.hospital_address || "Hospital Destination",
-                });
-              }
-              const incidentRoutes: any[] = [];
-              if (i.mission?.decision_route_polyline && i.mission.decision_route_polyline.length > 1) {
-                incidentRoutes.push({
-                  coordinates: i.mission.decision_route_polyline,
-                  color: "#0284c7",
-                  weight: 5,
-                  label: `Ambulance Route (ETA: ${i.mission.eta_label || "Calculated"})`,
+                  detail: i.referral.hospital_address || "Hospital destination",
                 });
               }
               return (
@@ -1896,6 +2039,10 @@ export function IncidentDetail({ user }: { user: User }) {
               );
             })()}
           </Panel>
+          {ops && (user.role === "admin" || (i.organization_id && i.organization_id === user.organization_id)) && (
+            <DispatchTrackingUpdates key={i.id} incidentId={i.id} updates={i.tracking_updates ?? []}
+              canPublish={!["duplicate", "rejected"].includes(i.status)} refresh={() => { void q.refetch(); }} />
+          )}
           <Panel title="Additional reports">
             {i.reports?.map((r: any) => (
               <div className="record" key={r.id}>
@@ -1923,21 +2070,55 @@ export function IncidentDetail({ user }: { user: User }) {
               )}
             </Panel>
           )}
+          {i.reporting_for && (
+            <Panel title="Who needs help">
+              <p>{reportingForLabels[i.reporting_for]}</p>
+            </Panel>
+          )}
+          {i.shared_emergency_contacts && (
+            <Panel title="Emergency contacts shared by the reporter">
+              <ul>
+                {i.shared_emergency_contacts.contacts.map((contact) => (
+                  <li key={JSON.stringify([contact.name, contact.phone])}>
+                    {contact.name} · {contact.phone}{contact.relationship && ` · ${contact.relationship}`}
+                  </li>
+                ))}
+              </ul>
+              <small>Shared {date(i.shared_emergency_contacts.shared_at)}</small>
+            </Panel>
+          )}
+          {i.reporter_meeting_location && (
+            <Panel title="Reporter meeting point">
+              <p>Suggested by the reporter for dispatch review.</p>
+              {i.reporter_meeting_location.landmark && <p>{i.reporter_meeting_location.landmark}</p>}
+              {i.reporter_meeting_location.latitude != null && i.reporter_meeting_location.longitude != null && (
+                <p>GPS {i.reporter_meeting_location.latitude.toFixed(6)}, {i.reporter_meeting_location.longitude.toFixed(6)}</p>
+              )}
+              <small>Received {date(i.reporter_meeting_location.created_at)}</small>
+            </Panel>
+          )}
           <Panel title="Recorded history">
             <ol className="timeline">
-              {i.events?.map((e) => (
-                <li key={e.id}>
-                  <span className="timeline-dot">
-                    <CheckCircle2 size={15} />
-                  </span>
-                  <div>
-                    <strong>{label(e.kind)}</strong>
-                    <small>{date(e.created_at)}</small>
-                    {e.payload.note && <p>{e.payload.note}</p>}
-                    {e.payload.reason && <p>{e.payload.reason}</p>}
-                  </div>
-                </li>
-              ))}
+              {i.events?.map((e, index, events) => {
+                const elapsed = index ? new Date(e.created_at).getTime() - new Date(events[index - 1].created_at).getTime() : 0;
+                const elapsedMinutes = Math.floor(elapsed / 60000);
+                return (
+                  <li key={e.id}>
+                    <span className="timeline-dot">
+                      <CheckCircle2 size={15} />
+                    </span>
+                    <div>
+                      <strong>{label(e.kind)}</strong>
+                      <small>
+                        {date(e.created_at)}
+                        {elapsedMinutes > 0 && ` · ${elapsedMinutes} min after previous event`}
+                      </small>
+                      {e.payload.note && <p>{e.payload.note}</p>}
+                      {e.payload.reason && <p>{e.payload.reason}</p>}
+                    </div>
+                  </li>
+                );
+              })}
             </ol>
           </Panel>
         </div>
@@ -1945,6 +2126,23 @@ export function IncidentDetail({ user }: { user: User }) {
           {ops && (
             <>
               <Panel title="Coordinate response">
+                {[...(i.events ?? [])].reverse().find((event) => event.kind.startsWith("incident.cancellation_"))?.kind === "incident.cancellation_requested" && (
+                  <section>
+                    <h3>Cancellation requested</h3>
+                    <p>Review the citizen’s reason in Recorded history before deciding.</p>
+                    <DataForm
+                      path={base + "/cancellation-review"}
+                      submit="Record cancellation decision"
+                      fields={[
+                        { name: "decision", label: "Cancellation decision", options: [
+                          { value: "accept", label: "Accept cancellation" },
+                          { value: "decline", label: "Keep incident open" },
+                        ] },
+                        { name: "reason", label: "Decision reason", type: "textarea" },
+                      ]}
+                    />
+                  </section>
+                )}
                 {["reported", "submitted", "pending_verification"].includes(i.status) && (
                   <div style={{ marginBottom: "1rem" }}>
                     <button
@@ -1994,7 +2192,7 @@ export function IncidentDetail({ user }: { user: User }) {
                   />
                   </div>
                 )}
-                {i.status === "verified" && (
+                {(i.status === "verified" || (["active", "dispatched"].includes(i.status) && waitingPatients.length > 0)) && (
                   <>
                     {recommendations.data?.top_ambulances?.length > 0 && (
                       <div style={{ background: "rgba(2, 132, 199, 0.05)", border: "1px solid rgba(2, 132, 199, 0.25)", borderRadius: "8px", padding: "1rem", marginBottom: "1rem" }}>
@@ -2007,7 +2205,7 @@ export function IncidentDetail({ user }: { user: User }) {
                           </span>
                         </div>
                         <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginBottom: "0.75rem" }}>
-                          Units scored by live road ETA, vehicle capability ({i.priority === "critical" ? "ALS required" : "ALS/BLS"}), and readiness:
+                          Recommendations use road ETA when available, documented capability, and fleet readiness. Confirm the crew and equipment before dispatch.
                         </div>
                         <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", marginBottom: "0.5rem" }}>
                           {recommendations.data.top_ambulances.map((amb: any) => (
@@ -2018,7 +2216,9 @@ export function IncidentDetail({ user }: { user: User }) {
                                 </span>
                                 <strong>{amb.registration}</strong>
                                 <span style={{ color: "var(--muted)", marginLeft: "6px", fontSize: "0.78rem" }}>
-                                  ({amb.vehicle_type}) · Pilot: {amb.driver_name || "Assigned"}
+                                  ({amb.vehicle_type}) · {amb.shift_responder_id
+                                    ? (responders.data || []).find((responder) => responder.id === amb.shift_responder_id)?.name || "Confirmed shift crew"
+                                    : "Crew selection required"}
                                 </span>
                                 <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "2px" }}>
                                   {amb.reasons?.join(" · ")}
@@ -2026,7 +2226,7 @@ export function IncidentDetail({ user }: { user: User }) {
                               </div>
                               <div style={{ textAlign: "right" }}>
                                 <span style={{ fontSize: "0.95rem", fontWeight: 700, color: "#0284c7" }}>
-                                  ~{amb.eta_minutes} min
+                                  {amb.eta_minutes == null ? "ETA unavailable" : `~${amb.eta_minutes} min`}
                                 </span>
                                 <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
                                   Score: {amb.score}/100
@@ -2037,9 +2237,34 @@ export function IncidentDetail({ user }: { user: User }) {
                         </div>
                       </div>
                     )}
+                    {waitingPatients.length > 0 && (
+                      <fieldset>
+                        <legend>Patients for this ambulance</legend>
+                        {waitingPatients.map((patient) => (
+                          <label key={patient.id}>
+                            <input
+                              type="checkbox"
+                              checked={dispatchPatientIds.includes(patient.id)}
+                              onChange={(event) => {
+                                const checked = event.target.checked;
+                                setDispatchPatientIds((selected) =>
+                                  checked ? [...selected, patient.id] : selected.filter((id) => id !== patient.id),
+                                );
+                              }}
+                            />
+                            {patient.name}
+                          </label>
+                        ))}
+                      </fieldset>
+                    )}
                     <DataForm
                       path={base + "/dispatch"}
                       submit="Dispatch team"
+                      transform={(data) => ({
+                        ...data,
+                        patient_ids: waitingPatients.filter((patient) => dispatchPatientIds.includes(patient.id)).map((patient) => patient.id),
+                      })}
+                      onSuccess={() => setDispatchPatientIds([])}
                       fields={[
                         {
                           name: "ambulance_id",
@@ -2056,7 +2281,7 @@ export function IncidentDetail({ user }: { user: User }) {
                           label: "Available responder",
                           options: (responders.data || [])
                             .filter((r) => r.available)
-                            .map((r) => ({ value: r.id, label: r.name })),
+                            .map((r) => ({ value: r.id, label: r.shift_vehicle_registration ? `${r.name} · ${r.shift_vehicle_registration}` : r.name })),
                         },
                         {
                           name: "override_reason",
@@ -2068,16 +2293,31 @@ export function IncidentDetail({ user }: { user: User }) {
                     />
                   </>
                 )}
-                {(i as any).mission && !["completed", "cancelled"].includes((i as any).mission.status) && (
-                  <div style={{ background: "rgba(2, 132, 199, 0.08)", border: "1px solid rgba(2, 132, 199, 0.25)", borderRadius: "8px", padding: "1rem", marginBottom: "1rem" }}>
+                {!!i.dispatch_history?.length && (
+                  <details>
+                    <summary>Ambulance assignment history ({i.dispatch_history.length})</summary>
+                    <ul>
+                      {i.dispatch_history.map((entry) => (
+                        <li key={entry.id}>
+                          <strong>{entry.registration}</strong> · <Badge value={entry.status} />
+                          <div>Assigned {date(entry.dispatched_at)}</div>
+                          {entry.cancelled_at && <div>Cancelled {date(entry.cancelled_at)}</div>}
+                          {entry.cancel_reason && <p>{entry.cancel_reason}</p>}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                {activeMissions.map((mission) => (
+                  <div key={mission.id} role="group" aria-label={`Active unit ${mission.ambulance_registration || mission.id}`} style={{ background: "rgba(2, 132, 199, 0.08)", border: "1px solid rgba(2, 132, 199, 0.25)", borderRadius: "8px", padding: "1rem", marginBottom: "1rem" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
                       <strong style={{ color: "#0284c7" }}>🚑 Active Dispatched Unit</strong>
-                      <Badge value={(i as any).mission.status} />
+                      <Badge value={mission.status} />
                     </div>
                     <div style={{ fontSize: "0.85rem", marginBottom: "0.5rem" }}>
-                      <div><strong>{(i as any).mission.ambulance_registration || "Emergency Unit"}</strong> ({(i as any).mission.vehicle_type || "ALS"})</div>
+                      <div><strong>{mission.ambulance_registration || "Emergency Unit"}</strong> ({mission.vehicle_type || "ALS"})</div>
                       <div style={{ color: "var(--muted)", marginTop: "2px" }}>
-                        Pilot: {(i as any).mission.driver_name || "Assigned"} {(i as any).mission.driver_phone ? `· ${(i as any).mission.driver_phone}` : ""}
+                        Pilot: {mission.driver_name || "Assigned"} {mission.driver_phone ? `· ${mission.driver_phone}` : ""}
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.75rem" }}>
@@ -2089,7 +2329,7 @@ export function IncidentDetail({ user }: { user: User }) {
                           const reason = window.prompt("Enter audited reason for cancelling this mission (e.g. vehicle breakdown, traffic gridlock, duplicate call):");
                           if (!reason) return;
                           try {
-                            await api(`/missions/${(i as any).mission.id}/cancel`, "POST", { reason });
+                            await api(`/missions/${mission.id}/cancel`, "POST", { reason });
                             queryClient.invalidateQueries({ queryKey: ["incident", id] });
                             queryClient.invalidateQueries({ queryKey: ["incidents"] });
                             queryClient.invalidateQueries({ queryKey: ["ambulances"] });
@@ -2105,13 +2345,18 @@ export function IncidentDetail({ user }: { user: User }) {
                         type="button"
                         className="secondary"
                         style={{ color: "#0284c7", borderColor: "rgba(2, 132, 199, 0.4)", fontSize: "0.82rem" }}
-                        onClick={() => setShowReassign(!showReassign)}
+                        onClick={() => {
+                          setReassignMissionId(reassignMissionId === mission.id ? null : mission.id);
+                          setReassignAmbId("");
+                          setReassignRespId("");
+                          setReassignReason("");
+                        }}
                       >
-                        {showReassign ? "Close Reassign" : "Reassign to New Unit"}
+                        {reassignMissionId === mission.id ? "Close Reassign" : "Reassign to New Unit"}
                       </button>
                     </div>
 
-                    {showReassign && (
+                    {reassignMissionId === mission.id && (
                       <div style={{ marginTop: "0.75rem", padding: "0.75rem", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "6px" }}>
                         <div style={{ fontWeight: 600, fontSize: "0.85rem", marginBottom: "0.5rem" }}>Reassign to Alternate Unit</div>
                         <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
@@ -2121,7 +2366,7 @@ export function IncidentDetail({ user }: { user: User }) {
                             style={{ padding: "6px 8px", fontSize: "0.85rem" }}
                           >
                             <option value="">Select replacement ambulance...</option>
-                            {(fleet.data || []).filter((a: any) => a.available && a.id !== (i as any).mission.ambulance_id).map((a: any) => (
+                            {(fleet.data || []).filter((a: any) => a.available && a.id !== mission.ambulance_id).map((a: any) => (
                               <option key={a.id} value={a.id}>
                                 {a.registration} ({a.vehicle_type || "ALS"}{a.driver_name ? ` · ${a.driver_name}` : ""})
                               </option>
@@ -2133,8 +2378,9 @@ export function IncidentDetail({ user }: { user: User }) {
                             style={{ padding: "6px 8px", fontSize: "0.85rem" }}
                           >
                             <option value="">Select replacement responder...</option>
-                            {(responders.data || []).filter((r: any) => r.available && r.id !== (i as any).mission.responder_id).map((r: any) => (
-                              <option key={r.id} value={r.id}>{r.name}</option>
+                            {(responders.data || []).filter((r: any) => r.available && r.id !== mission.responder_id &&
+                              (!reassignAmbId || !r.shift_vehicle_id || r.shift_vehicle_id === reassignAmbId)).map((r: any) => (
+                              <option key={r.id} value={r.id}>{r.shift_vehicle_registration ? `${r.name} · ${r.shift_vehicle_registration}` : r.name}</option>
                             ))}
                           </select>
                           <input
@@ -2150,12 +2396,12 @@ export function IncidentDetail({ user }: { user: User }) {
                             disabled={!reassignAmbId || !reassignRespId || !reassignReason.trim()}
                             onClick={async () => {
                               try {
-                                await api(`/missions/${(i as any).mission.id}/reassign`, "POST", {
+                                await api(`/missions/${mission.id}/reassign`, "POST", {
                                   new_ambulance_id: reassignAmbId,
                                   new_responder_id: reassignRespId,
                                   reason: reassignReason,
                                 });
-                                setShowReassign(false);
+                                setReassignMissionId(null);
                                 setReassignReason("");
                                 queryClient.invalidateQueries({ queryKey: ["incident", id] });
                                 queryClient.invalidateQueries({ queryKey: ["incidents"] });
@@ -2173,7 +2419,7 @@ export function IncidentDetail({ user }: { user: User }) {
                       </div>
                     )}
                   </div>
-                )}
+                ))}
                 {["reported", "submitted", "pending_verification", "verified"].includes(i.status) && (
                   <div style={{ marginTop: "0.75rem", marginBottom: "0.75rem", textAlign: "right" }}>
                     <button
@@ -2196,10 +2442,12 @@ export function IncidentDetail({ user }: { user: User }) {
                     </button>
                   </div>
                 )}
-                {["verified", "dispatched", "en_route", "on_scene", "transporting", "active", "hospital_handover"].includes(i.status) && (
+                {["verified", "dispatched", "en_route", "on_scene", "transporting", "active", "handover", "hospital_handover"].includes(i.status) && (
                   <IncidentPatientReferralManager incident={i} user={user} />
                 )}{" "}
-                {i.status === "handover" && (
+                {!activeMissions.length && (i.status === "handover" || (i.status === "active" && !!dispatchPatients.data?.length &&
+                  dispatchPatients.data.every((patient) => patient.arrival_status === "no_transport_required" &&
+                    patient.mission_status === "completed"))) && (
                   <DataForm
                     path={base + "/close"}
                     submit="Close incident"
@@ -2316,6 +2564,13 @@ export function Missions({ user }: { user: User }) {
     "completed",
   ];
 
+  useEffect(() => {
+    if (!activeStreamId || !q.data) return;
+    if (!q.data.some((mission) => mission.id === activeStreamId && !["completed", "cancelled"].includes(mission.status))) {
+      setActiveStreamId(null);
+    }
+  }, [activeStreamId, q.data]);
+
   // Continuous adaptive GPS telemetry streaming (Phase 2.1)
   useEffect(() => {
     if (!activeStreamId || !navigator.geolocation) return;
@@ -2330,9 +2585,10 @@ export function Missions({ user }: { user: User }) {
             accuracy: pos.coords.accuracy || 5,
             consent: true,
           });
-          q.refetch();
+          setGeoError(null);
+          void q.refetch();
         } catch (err) {
-          console.warn("Telemetry stream warning:", err);
+          setGeoError(err);
         }
       },
       (err) => {
@@ -2342,7 +2598,7 @@ export function Missions({ user }: { user: User }) {
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [activeStreamId, q]);
+  }, [activeStreamId, q.refetch]);
 
   async function advanceMission(id: string) {
     setGeoError(null);
@@ -2409,6 +2665,8 @@ export function Missions({ user }: { user: User }) {
           </span>
         </div>
       )}
+      {(user.role === "operator" || user.role === "admin") && <DispatchSupportQueue />}
+      {user.role === "responder" && <ResponderInbox userId={user.id} />}
       <ErrorBox error={q.error || geoError} />
       {q.isLoading ? (
         <Loading />
@@ -2435,13 +2693,13 @@ export function Missions({ user }: { user: User }) {
               detail: m.location_at ? date(m.location_at) : "Active Unit",
             });
           }
-          if (m.hospital?.latitude !== null && m.hospital?.latitude !== undefined && m.hospital?.longitude !== null && m.hospital?.longitude !== undefined) {
-            mapPoints.push({
-              latitude: m.hospital.latitude,
-              longitude: m.hospital.longitude,
-              name: `🏥 ${m.hospital.name}`,
-              detail: `${m.hospital.address || ""} · ${m.hospital.emergency_phone || ""}`,
-            });
+          const shownHospitals = new Set<string>();
+          for (const { hospital, hospital_nav_url } of m.hospital_destinations || []) {
+            const latitude = hospital.entrance_latitude ?? hospital.latitude;
+            const longitude = hospital.entrance_longitude ?? hospital.longitude;
+            if (!hospital_nav_url || latitude == null || longitude == null || shownHospitals.has(hospital.id)) continue;
+            shownHospitals.add(hospital.id);
+            mapPoints.push({ latitude, longitude, name: hospital.name, detail: hospital.address });
           }
 
           const rawContact = m.citizen_contact || m.caller_phone;
@@ -2622,62 +2880,27 @@ export function Missions({ user }: { user: User }) {
                       <Badge value={m.referral_status} />
                     )}
                   </div>
-                  {m.hospital ? (
-                    <>
-                      <div>
-                        <strong style={{ fontSize: "1rem", color: "var(--text-heading, #0f172a)", display: "block" }}>
-                          {m.hospital.name}
-                        </strong>
-                        <small style={{ color: "var(--muted)", display: "block", marginTop: "2px" }}>
-                          {m.hospital.hospital_type || "Trauma Care Center"} · {m.hospital.department_name || "Emergency Department"}
-                        </small>
-                      </div>
-                      <div style={{ fontSize: "0.85rem", color: "var(--text)", lineHeight: 1.4 }}>
-                        <MapPin size={14} style={{ display: "inline", verticalAlign: "middle", marginRight: "4px", color: "var(--muted)" }} />
-                        {m.hospital.address}{m.hospital.city ? `, ${m.hospital.city}` : ""}
-                      </div>
-                      {m.hospital.emergency_phone && (
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "rgba(16, 185, 129, 0.08)", padding: "6px 10px", borderRadius: "6px", fontSize: "0.82rem" }}>
-                          <span>Emergency Hotline: <strong>{m.hospital.emergency_phone}</strong></span>
-                          <a href={`tel:${m.hospital.emergency_phone}`} className="hospital-call-btn">
-                            <Phone size={13} /> Call Hospital
-                          </a>
-                        </div>
-                      )}
-                      {m.referral_notes && (
-                        <div style={{ fontSize: "0.82rem", background: "var(--surface-muted, #f8fafc)", padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border)" }}>
-                          <strong>Transfer Instructions:</strong> {m.referral_notes}
-                          {m.referral_eta_minutes ? ` (ETA: ${m.referral_eta_minutes} min)` : ""}
-                        </div>
-                      )}
-                      {m.hospital_nav_url ? (
-                        <a
-                          href={m.hospital_nav_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="nav-hospital-btn"
-                        >
-                          <Building2 size={16} /> Route to Hospital (GPS Route) <ArrowUpRight size={14} />
-                        </a>
-                      ) : (
-                        m.hospital.address && (
-                          <a
-                            href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(m.hospital.address)}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="nav-hospital-btn"
-                          >
-                            <Building2 size={16} /> Route to Hospital <ArrowUpRight size={14} />
-                          </a>
-                        )
-                      )}
-                    </>
+                  {m.hospital_destinations?.length ? (
+                    m.hospital_destinations.map((destination) => <div className="mission-card-section" key={destination.referral_id}>
+                      <strong>{destination.hospital.name}</strong>
+                      <p>{destination.patient_name && `${destination.patient_name} · `}{destination.hospital.department_name} · {label(destination.referral_status)}</p>
+                      {destination.reservation_deadline_passed && <p>Reservation deadline passed. Check with dispatch.</p>}
+                      {destination.referral_notes && <p>Transfer instructions: {destination.referral_notes}</p>}
+                      <p>{destination.hospital.address}</p>
+                      {destination.hospital.ambulance_access_instructions && <p>{destination.hospital.ambulance_access_instructions}</p>}
+                      {destination.hospital.emergency_phone &&
+                        <a href={`tel:${destination.hospital.emergency_phone}`}>Call hospital</a>}
+                      {destination.hospital_nav_url && <a href={destination.hospital_nav_url}
+                        target="_blank" rel="noreferrer" className="nav-hospital-btn">
+                        {destination.hospital.entrance_latitude != null ? "Route to emergency entrance" : "Route to hospital"}
+                      </a>}
+                    </div>)
                   ) : (
                     <div style={{ padding: "16px 8px", textAlign: "center", color: "var(--muted)", fontSize: "0.88rem" }}>
                       <Building2 size={32} style={{ display: "block", margin: "0 auto 8px", opacity: 0.4 }} />
                       <strong>Hospital referral pending</strong>
                       <p style={{ margin: "4px 0 0", fontSize: "0.78rem" }}>
-                        Control operator is assessing available emergency beds. Proceed with scene triage and stabilization.
+                        Check with dispatch for destination confirmation.
                       </p>
                     </div>
                   )}
@@ -2696,27 +2919,30 @@ export function Missions({ user }: { user: User }) {
                 ))}
               </div>
 
+              {user.role === "responder" &&
+                <ResponderMissionSupport missionId={m.id} active={!["completed", "cancelled"].includes(m.status)} />}
               {/* Action Buttons for Responder */}
-              {user.role === "responder" && m.status !== "completed" && (
+              {user.role === "responder" && order.includes(m.status) && m.status !== "completed" && (
                 <div className="two-col">
-                  <DataForm
-                    path={"/missions/" + m.id + "/progress"}
-                    submit={
-                      "Confirm " + label(order[order.indexOf(m.status) + 1])
-                    }
-                    fields={[
-                      {
-                        name: "note",
-                        label: "Progress telemetry / clinical notes (optional)",
-                        type: "textarea",
-                        required: false,
-                      },
-                    ]}
-                    transform={(data) => ({
-                      ...data,
-                      status: order[order.indexOf(m.status) + 1],
-                    })}
-                  />
+                  {m.can_complete_without_transport ? <Action path={`/missions/${m.id}/complete-without-transport`}
+                    onSuccess={() => { void q.refetch(); }}>Complete without transport</Action> : <MissionProgressForm
+                    key={m.id}
+                    mission={m}
+                    responderId={user.id}
+                    nextStatus={order[order.indexOf(m.status) + 1]}
+                    onSync={() => { void q.refetch(); }}
+                  />}
+                  {m.status === "assigned" && (
+                    <details>
+                      <summary>Unable to accept this mission?</summary>
+                      <DataForm
+                        path={`/missions/${m.id}/cancel`}
+                        submit="Decline assignment"
+                        fields={[{ name: "reason", label: "Reason for declining", required: true }]}
+                        onSuccess={() => { void q.refetch(); }}
+                      />
+                    </details>
+                  )}
                   <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
                     <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
                       <button
@@ -2754,7 +2980,7 @@ export function Missions({ user }: { user: User }) {
                         <MapPin size={16} />
                         {sharing === m.id ? "Broadcasting…" : "One-Time Fix"}
                       </button>
-                      <button
+                      {demoMode && (<button
                         type="button"
                         className="secondary"
                         disabled={!!advancing}
@@ -2763,10 +2989,10 @@ export function Missions({ user }: { user: User }) {
                       >
                         <Navigation size={16} />
                         {advancing === m.id ? "Advancing…" : "▶ Advance Route (+500m)"}
-                      </button>
+                      </button>)}
                     </div>
                     <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
-                      Sends live telemetry or simulates vehicle progression towards the emergency scene.
+                      Send your current GPS position to dispatch.
                     </p>
                   </div>
                 </div>
@@ -2868,14 +3094,8 @@ export function IncidentPatientReferralManager({
     },
   });
 
-  const refMap: Record<string, any> = {};
-  if (referrals.data) {
-    for (const r of referrals.data) {
-      if (r.incident_id === incident.id && r.patient_id) {
-        refMap[r.patient_id] = r;
-      }
-    }
-  }
+  const refMap = new globalThis.Map((referrals.data || []).map((referral) => [referral.id, referral]));
+  const operationsRole = user.role === "operator" || user.role === "admin";
 
   const triageCounts = {
     immediate: 0,
@@ -2995,10 +3215,14 @@ export function IncidentPatientReferralManager({
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
           {patients.data.map((p) => {
-            const activeRef = refMap[p.id];
+            const activeRef = refMap.get(p.referral_id);
+            const finalOutcome = ["handed_over", "no_transport_required"].includes(p.arrival_status);
+            const openReferral = activeRef && ["pending", "accepted", "arrived"].includes(activeRef.status);
             return (
               <div
                 key={p.id}
+                role="group"
+                aria-label={p.name}
                 style={{
                   border: "1px solid var(--border)",
                   borderRadius: "8px",
@@ -3036,7 +3260,7 @@ export function IncidentPatientReferralManager({
                       {p.triage_priority}
                     </span>
                   </div>
-                  {activeRef ? (
+                  {finalOutcome ? <Badge value={p.arrival_status} /> : activeRef ? (
                     <Badge value={activeRef.status} />
                   ) : (
                     <span style={{ fontSize: "0.78rem", color: "var(--muted)" }}>Unassigned</span>
@@ -3047,7 +3271,7 @@ export function IncidentPatientReferralManager({
                   {p.condition_summary || "Emergency casualty"}
                 </div>
 
-                {activeRef ? (
+                {activeRef && (
                   <div
                     style={{
                       background: "var(--surface-muted, #f8fafc)",
@@ -3070,7 +3294,8 @@ export function IncidentPatientReferralManager({
                       </div>
                     )}
                   </div>
-                ) : (
+                )}
+                {operationsRole && !finalOutcome && !openReferral && (
                   <div style={{ marginTop: "0.4rem" }}>
                     <button
                       type="button"
@@ -3087,6 +3312,30 @@ export function IncidentPatientReferralManager({
                       <Building2 size={14} /> Recommend & Assign Hospital
                     </button>
                   </div>
+                )}
+                {user.role === "admin" && p.arrival_status === "no_transport_required" &&
+                  p.non_transport_recorded_at && p.mission_status === "on_scene" && (
+                  <details>
+                    <summary>Correct non-transport outcome</summary>
+                    <p>This reopens the patient's outcome for review. The original decision is recorded in the audit trail.</p>
+                    <DataForm key={p.non_transport_recorded_at}
+                      path={`/incidents/${incident.id}/patients/${p.id}/no-transport/correct`}
+                      submit="Reopen patient outcome"
+                      fields={[{ name: "reason", label: "Correction reason", type: "textarea", required: true }]}
+                      transform={(values) => ({ ...values, expected_recorded_at: p.non_transport_recorded_at })}
+                    />
+                  </details>
+                )}
+                {operationsRole && !finalOutcome && !openReferral && p.mission_status === "on_scene" && (
+                  <details>
+                    <summary>Record no transport required</summary>
+                    <DataForm path={`/incidents/${incident.id}/patients/${p.id}/no-transport`}
+                      submit="Record outcome" fields={[{ name: "reason", label: "Document the field decision", type: "textarea", required: true }]}
+                      onSuccess={() => {
+                        void queryClient.invalidateQueries({ queryKey: ["patients", incident.id] });
+                        void queryClient.invalidateQueries({ queryKey: ["missions"] });
+                      }} />
+                  </details>
                 )}
               </div>
             );
@@ -3134,14 +3383,20 @@ function HospitalRecommendationModal({
     queryFn: () => api<any[]>(`/incidents/${incident.id}/hospital-recommendations`),
   });
 
-  // Auto-select #1 recommended hospital when data arrives
+  function selectHospital(hospital: { hospital_id: string; bed_options?: { capacity_id: string; available: number; freshness: string }[] }) {
+    const available = hospital.bed_options?.filter((bed) => bed.available > 0) ?? [];
+    const preferred = available.find((bed) => bed.freshness === "fresh") ?? available[0];
+    setSelectedHospitalId(hospital.hospital_id);
+    setSelectedCapacityId(preferred?.capacity_id ?? "");
+  }
+
+  // Use the highest-ranked hospital with an available bed when one exists.
   useEffect(() => {
     if (recs.data && recs.data.length > 0 && !selectedHospitalId) {
-      const top = recs.data[0];
-      setSelectedHospitalId(top.hospital_id);
-      if (top.bed_options && top.bed_options.length > 0) {
-        setSelectedCapacityId(top.bed_options[0].capacity_id);
-      }
+      const top = recs.data.find((hospital) => hospital.fresh_available_beds > 0)
+        ?? recs.data.find((hospital) => hospital.total_available_beds > 0)
+        ?? recs.data[0];
+      selectHospital(top);
     }
   }, [recs.data, selectedHospitalId]);
 
@@ -3159,7 +3414,7 @@ function HospitalRecommendationModal({
         capacity_id: selectedCapacityId,
         patient_id: patient.id,
         priority,
-        eta_minutes: selectedHospital?.estimated_eta_minutes || 15,
+        eta_minutes: selectedHospital?.estimated_eta_minutes ?? null,
         notes: referralNotes,
       });
       onSuccess();
@@ -3257,10 +3512,7 @@ function HospitalRecommendationModal({
                         transition: "all 0.15s ease",
                       }}
                       onClick={() => {
-                        setSelectedHospitalId(h.hospital_id);
-                        if (h.bed_options?.length > 0 && (!selectedCapacityId || !h.bed_options.some((b: any) => b.capacity_id === selectedCapacityId))) {
-                          setSelectedCapacityId(h.bed_options[0].capacity_id);
-                        }
+                        if (h.hospital_id !== selectedHospitalId) selectHospital(h);
                       }}
                     >
                       <div className="recommendation-score-pill">
@@ -3284,9 +3536,9 @@ function HospitalRecommendationModal({
                       </div>
 
                       <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem", fontSize: "0.82rem", color: "var(--muted)" }}>
-                        <span>📍 {h.address || h.city} · <strong>{h.distance_km} km away</strong></span>
-                        <span>⏱️ <strong>~{h.estimated_eta_minutes} min ETA</strong></span>
-                        <span>🛏️ <strong>{h.total_available_beds} verified open beds</strong></span>
+                        <span>📍 {h.address || h.city} · <strong>{h.distance_km == null ? "Distance unavailable" : `${h.distance_km} km straight line`}</strong></span>
+                        <span>⏱️ <strong>{h.estimated_eta_minutes == null ? "Road ETA unavailable" : `~${h.estimated_eta_minutes} min ETA`}</strong></span>
+                        <span><strong>{h.total_available_beds} beds recorded available</strong>{h.capacity_needs_confirmation && " · Confirm current capacity"}</span>
                         {h.phone && <span>📞 <strong>{h.phone}</strong></span>}
                       </div>
 
@@ -3335,7 +3587,7 @@ function HospitalRecommendationModal({
                               >
                                 {h.bed_options.map((b: any) => (
                                   <option key={b.capacity_id} value={b.capacity_id} disabled={b.available < 1}>
-                                    {b.department} → {b.kind.toUpperCase()} ({b.available} open / {b.total} total) {b.available < 1 ? "[FULL]" : ""}
+                                    {b.department} → {b.kind.toUpperCase()} ({b.available} recorded / {b.total} total) {b.freshness !== "fresh" ? "· Confirm capacity" : ""}
                                   </option>
                                 ))}
                               </select>
@@ -3368,7 +3620,7 @@ function HospitalRecommendationModal({
                               <input
                                 type="text"
                                 readOnly
-                                value={`${h.estimated_eta_minutes} minutes`}
+                                value={h.estimated_eta_minutes == null ? "Unavailable until routed" : `${h.estimated_eta_minutes} minutes`}
                                 style={{ width: "100%", padding: "7px 10px", fontSize: "0.85rem", background: "var(--surface-muted, #f8fafc)" }}
                               />
                             </div>
@@ -3574,8 +3826,8 @@ function HospitalOnboardingWizard({
   const [state, setState] = useState(existingHospital?.state || "Andhra Pradesh");
   const [postalCode, setPostalCode] = useState(existingHospital?.postal_code || "517501");
   const [country, setCountry] = useState(existingHospital?.country || "India");
-  const [lat, setLat] = useState<string>(existingHospital?.latitude !== undefined && existingHospital?.latitude !== null ? String(existingHospital.latitude) : "13.6288");
-  const [lng, setLng] = useState<string>(existingHospital?.longitude !== undefined && existingHospital?.longitude !== null ? String(existingHospital.longitude) : "79.4192");
+  const [lat, setLat] = useState<string>(existingHospital?.latitude !== undefined && existingHospital?.latitude !== null ? String(existingHospital.latitude) : "");
+  const [lng, setLng] = useState<string>(existingHospital?.longitude !== undefined && existingHospital?.longitude !== null ? String(existingHospital.longitude) : "");
   const [contactPerson, setContactPerson] = useState(existingHospital?.contact_person || "");
   const [contactDesignation, setContactDesignation] = useState(existingHospital?.contact_designation || "Medical Superintendent / Chief Medical Officer");
   const [emergencyPhone, setEmergencyPhone] = useState(existingHospital?.emergency_phone || "");
@@ -3637,8 +3889,8 @@ function HospitalOnboardingWizard({
     setGpsDetecting(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        setLat(String(pos.coords.latitude.toFixed(5)));
-        setLng(String(pos.coords.longitude.toFixed(5)));
+        setLat(String(pos.coords.latitude.toFixed(6)));
+        setLng(String(pos.coords.longitude.toFixed(6)));
         setGpsDetecting(false);
       },
       (err) => {
@@ -3875,6 +4127,16 @@ function HospitalOnboardingWizard({
                   <label style={{ display: "block", fontSize: "0.8rem", color: "var(--muted)", marginBottom: "0.2rem" }}>Longitude</label>
                   <input type="text" value={lng} onChange={(e) => setLng(e.target.value)} placeholder="79.4192" style={{ width: "100%", padding: "6px 10px" }} />
                 </div>
+              </div>
+              <div style={{ marginTop: "0.75rem" }}>
+                <Map
+                  points={lat.trim() && lng.trim() ? [{ latitude: Number(lat), longitude: Number(lng), name: "Hospital entrance" }] : []}
+                  onLocationSelect={(latitude, longitude) => {
+                    setLat(latitude.toFixed(6));
+                    setLng(longitude.toFixed(6));
+                  }}
+                  showControls={false}
+                />
               </div>
             </div>
 
@@ -4527,7 +4789,7 @@ function HospitalOperationsDashboard({
 
                     <div style={{ display: "flex", gap: "1.5rem", fontSize: "0.82rem" }}>
                       <span><strong>Requested Bed:</strong> {r.bed_kind} ({r.department_name})</span>
-                      <span><strong>Ambulance ETA:</strong> ~{r.eta_minutes || 15} mins</span>
+                      <span><strong>Ambulance ETA:</strong> {r.eta_minutes == null ? "Unavailable" : `~${r.eta_minutes} min`}</span>
                     </div>
 
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
@@ -4566,12 +4828,15 @@ function HospitalOperationsDashboard({
                   </strong>
                   <p>
                     {c.occupied} occupied · {c.reserved} reserved · {c.out_of_service || 0} oos · {c.total} total
+                  <br />{c.confirmed_at ? `Last confirmed ${date(c.confirmed_at)}` : "Capacity unconfirmed"}
+                  {c.freshness && c.freshness !== "fresh" && ` · ${label(c.freshness)}`}
                   </p>
                 </div>
               ))}
             </div>
           </Panel>
 
+          <HospitalEmergencyAccess key={hospital.id} hospital={hospital} />
           <Panel title="Hospital Geographic Location">
             <Map points={[{ ...hospital, name: hospital.name, detail: hospital.address }]} />
           </Panel>
@@ -4602,7 +4867,7 @@ function HospitalOperationsDashboard({
                     <div><strong>Requested Resource:</strong> {r.bed_kind} in {r.department_name} (Current available: {r.available_in_category})</div>
                     <div><strong>Incident Location:</strong> {r.incident_location}</div>
                     <div style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--accent, #0284c7)", fontWeight: 600, marginTop: "4px" }}>
-                      <Navigation size={13} /> Expected Arrival: {r.eta_label || `${r.eta_minutes || 15} mins`}
+                      <Navigation size={13} /> Expected Arrival: {r.eta_label || "Unavailable"}
                     </div>
                   </div>
 
@@ -4667,7 +4932,8 @@ function HospitalOperationsDashboard({
                     <div><strong>Allocated Bed:</strong> {r.bed_kind} ({r.department_name})</div>
                     <div><strong>Transporting Status:</strong> {r.mission_status || "en_route"}</div>
                     <div style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--accent, #0284c7)", fontWeight: 600, marginTop: "4px" }}>
-                      <Navigation size={14} /> Incoming Ambulance ETA: {r.eta_label || `${r.eta_minutes || 15} mins`}
+                      <Navigation size={14} /> Incoming Ambulance ETA: {r.eta_label || "Unavailable"}
+                      {r.crew_location_at && <small> · Last GPS update {date(r.crew_location_at)}</small>}
                     </div>
                   </div>
 
@@ -4687,13 +4953,15 @@ function HospitalOperationsDashboard({
                     </div>
                   )}
 
+                  {r.status === "accepted" && <ReservationControls id={r.id} expiresAt={r.reservation_expires_at} />}
+                  {r.reservation_deadline_passed && <p role="status">Reservation deadline passed. Renew the held bed before confirming arrival or handover.</p>}
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.6rem", marginTop: "0.5rem" }}>
                     {r.status === "accepted" && (
                       <button
                         type="button"
                         className="secondary"
                         onClick={() => arrivalMutation.mutate(r.id)}
-                        disabled={arrivalMutation.isPending}
+                        disabled={arrivalMutation.isPending || r.reservation_deadline_passed}
                         style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}
                       >
                         <Clock3 size={14} /> Confirm Patient Arrival at ER
@@ -4703,7 +4971,7 @@ function HospitalOperationsDashboard({
                       type="button"
                       className="primary"
                       onClick={() => handoverMutation.mutate(r.id)}
-                      disabled={handoverMutation.isPending}
+                      disabled={handoverMutation.isPending || r.reservation_deadline_passed}
                       style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontWeight: 700 }}
                     >
                       <CheckCircle2 size={14} /> Complete Bed Handover

@@ -7,8 +7,6 @@ from .base import BaseRoutingProvider, RoutingProviderError
 class OSRMRoutingProvider(BaseRoutingProvider):
     """Open Source Routing Machine (OSRM) provider for self-hosted road network routing."""
 
-    PUBLIC_OSRM_FALLBACK = "https://router.project-osrm.org"
-
     def __init__(self, base_url: str | None = None, timeout: float | None = None):
         self.base_url = (base_url or settings().osrm_url).rstrip("/")
         self.timeout = timeout or settings().routing_timeout_seconds
@@ -73,11 +71,5 @@ class OSRMRoutingProvider(BaseRoutingProvider):
         try:
             return await self._fetch_from_url(self.base_url, lat1, lon1, lat2, lon2)
         except (httpx.TimeoutException, httpx.RequestError, RoutingProviderError) as primary_err:
-            # If configured OSRM is unreachable, try public OSRM fallback
-            if self.base_url != self.PUBLIC_OSRM_FALLBACK:
-                try:
-                    return await self._fetch_from_url(self.PUBLIC_OSRM_FALLBACK, lat1, lon1, lat2, lon2)
-                except Exception as fb_err:
-                    raise RoutingProviderError(f"OSRM connection failed: primary and fallback both failed: {primary_err} / {fb_err}") from fb_err
             raise RoutingProviderError(f"OSRM connection failed: {primary_err}") from primary_err
 

@@ -6,11 +6,11 @@ import pyotp
 from authlib.integrations.starlette_client import OAuth
 from fastapi import Query, APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import select, update, or_
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import delete, select, update, or_
 from .db import get_db
 from .config import settings
-from .models import User, Organization, Session, Challenge, Invitation, Audit, RoleRequest, Hospital, now
+from .models import User, Organization, Session, Challenge, Invitation, Audit, RoleRequest, Hospital, CitizenEmergencyProfile, ResponderPushRegistration, now
 from .security import (
     audit,
     limited,
@@ -19,6 +19,8 @@ from .security import (
     verify_password,
     send_email,
     issue,
+    issue_responder_access,
+    identity,
     current,
     public_user,
     check_mfa,
@@ -111,7 +113,7 @@ def register(data: Registration, request: Request, db=Depends(get_db)):
     db.flush()
     audit(db, "account.registered", user.id, user)
 
-    # If SMTP is configured, dispatch the verification code automatically
+    verification_email_sent = False
     if settings().smtp_host:
         code = f"{secrets.randbelow(1000000):06}"
         db.add(
@@ -128,11 +130,17 @@ def register(data: Registration, request: Request, db=Depends(get_db)):
                 "Your TERA verification code",
                 f"Your code is {code}. It expires in 10 minutes. Never share it.",
             )
+            verification_email_sent = True
         except OSError:
             pass
 
     db.commit()
-    return {"message": "Account created. A 6-digit verification code has been dispatched to your email."}
+    message = (
+        "Account created. Check your email for the verification code."
+        if verification_email_sent else
+        "Account created. Request a verification code when email delivery is available."
+    )
+    return {"message": message, "verification_email_sent": verification_email_sent}
 
 
 @router.post("/otp/request")
@@ -213,8 +221,7 @@ def reset_password(data: ResetPasswordRequest, request: Request, response: Respo
     )
 
 
-@router.post("/login")
-def login(data: Login, request: Request, response: Response, db=Depends(get_db)):
+def authenticate_login(data: Login, request: Request, db, *, responder_only=False):
     limited("login-ip:" + request.client.host, 30, 300)
     limited("login:" + data.email.lower(), 10, 300)
     email = data.email.strip().lower()
@@ -226,10 +233,41 @@ def login(data: Login, request: Request, response: Response, db=Depends(get_db))
         raise HTTPException(401, "Invalid credentials")
     if not user.verified:
         raise HTTPException(403, "Verify your email before signing in")
+    if responder_only and user.role != "responder":
+        raise HTTPException(403, "Responder access is required")
+    if responder_only and settings().mfa_required_privileged and not user.mfa_enabled:
+        raise HTTPException(403, "Enroll an authenticator in the TERA web workspace first")
     check_mfa(user, data.mfa_code)
+    return user
+
+
+@router.post("/login")
+def login(data: Login, request: Request, response: Response, db=Depends(get_db)):
+    user = authenticate_login(data, request, db)
     issue(db, user, request, response)
     db.commit()
     return public_user(user)
+
+
+@router.post("/responder/login")
+def responder_login(data: Login, request: Request, response: Response, db=Depends(get_db)):
+    user = authenticate_login(data, request, db, responder_only=True)
+    token, expires_at = issue_responder_access(db, user, request)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"user": public_user(user), "access_token": token, "expires_at": expires_at}
+
+
+@router.post("/responder/logout", status_code=204)
+def responder_logout(request: Request, db=Depends(get_db)):
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        raise HTTPException(401, "Please sign in")
+    user, session = identity(token, db, audience="tera-responder")
+    session.revoked = True
+    db.execute(delete(ResponderPushRegistration).where(ResponderPushRegistration.session_id == session.id))
+    audit(db, "session.logout", user.id, user)
+    db.commit()
 
 
 @router.get("/me")
@@ -407,6 +445,124 @@ async def google_callback(request: Request, db=Depends(get_db)):
 class OnboardingRequest(BaseModel):
     name: str = Field(min_length=2, max_length=160)
     intended_role: Literal["citizen", "operator", "responder", "hospital", "admin", "analyst"] = "citizen"
+
+
+class AccountProfileUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str = Field(min_length=2, max_length=160)
+    phone: str | None = Field(default=None, max_length=40)
+
+
+def account_profile_data(user: User):
+    return {"name": user.name, "email": user.email, "phone": user.phone, "verified": user.verified}
+
+
+@router.get("/profile")
+def account_profile(response: Response, user=Depends(current)):
+    response.headers["Cache-Control"] = "no-store"
+    return account_profile_data(user)
+
+
+@router.post("/profile")
+def update_account_profile(data: AccountProfileUpdate, response: Response, user=Depends(current), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    phone = data.phone or None
+    if phone and (
+        any(character not in "+0123456789 .()-" for character in phone)
+        or phone.count("+") > int(phone.startswith("+"))
+        or not 7 <= sum(character.isdigit() for character in phone) <= 15
+    ):
+        raise HTTPException(422, "Enter a valid phone number or leave it blank")
+    user.name = data.name
+    user.phone = phone
+    audit(db, "account.profile_updated", user.id, user)
+    result = account_profile_data(user)
+    db.commit()
+    return result
+
+
+class EmergencyContact(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str = Field(min_length=2, max_length=160)
+    phone: str = Field(pattern=r"^\+?[0-9]{7,15}$")
+    relationship: str = Field(default="", max_length=80)
+
+
+class EmergencyContactsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contacts: list[EmergencyContact] = Field(max_length=5)
+
+
+class SelfReportedHealth(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    blood_group: Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"] | None = None
+    preferred_language: Literal["en", "hi", "te", "ta", "ml", "kn"] | None = None
+    allergies: str = Field(default="", max_length=500)
+    conditions: str = Field(default="", max_length=500)
+    medications: str = Field(default="", max_length=500)
+    accessibility_needs: str = Field(default="", max_length=500)
+    consent_to_store: Literal[True]
+
+
+def citizen_profile_account(user=Depends(current)):
+    if user.role != "citizen" or not user.verified:
+        raise HTTPException(403, "A verified citizen account is required")
+    return user
+
+
+def locked_emergency_profile(db, user_id):
+    db.execute(select(User.id).where(User.id == user_id).with_for_update())
+    profile = db.get(CitizenEmergencyProfile, user_id)
+    if profile is None:
+        profile = CitizenEmergencyProfile(user_id=user_id)
+        db.add(profile)
+    return profile
+
+
+@router.get("/emergency-profile")
+def read_emergency_profile(response: Response, user=Depends(citizen_profile_account), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    profile = db.get(CitizenEmergencyProfile, user.id)
+    return {"contacts": profile.contacts if profile else [], "health": profile.health if profile and profile.health else None}
+
+
+@router.post("/emergency-profile/contacts")
+def save_emergency_contacts(
+    data: EmergencyContactsUpdate, response: Response, user=Depends(citizen_profile_account), db=Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    profile = locked_emergency_profile(db, user.id)
+    contacts = [contact.model_dump() for contact in data.contacts]
+    profile.contacts = contacts
+    audit(db, "account.emergency_contacts_updated", user.id, user)
+    db.commit()
+    return {"contacts": contacts}
+
+
+@router.post("/emergency-profile/health")
+def save_emergency_health(
+    data: SelfReportedHealth, response: Response, user=Depends(citizen_profile_account), db=Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    profile = locked_emergency_profile(db, user.id)
+    details = data.model_dump(exclude={"consent_to_store"})
+    profile.health = {**details, "source": "self_reported", "consented_at": now().isoformat()}
+    result = profile.health
+    audit(db, "account.emergency_health_updated", user.id, user)
+    db.commit()
+    return {"health": result}
+
+
+@router.delete("/emergency-profile/health")
+def remove_emergency_health(response: Response, user=Depends(citizen_profile_account), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    profile = db.get(CitizenEmergencyProfile, user.id)
+    if profile and profile.health:
+        profile.health = {}
+        audit(db, "account.emergency_health_removed", user.id, user)
+        db.commit()
+    return {"health": None}
 
 
 @router.get("/onboarding")

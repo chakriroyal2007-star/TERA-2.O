@@ -1,6 +1,5 @@
-import pytest
 from app.db import SessionLocal
-from app.models import User, Incident, Ambulance, Mission, Hospital, Patient, uid
+from app.models import User, Incident, Ambulance, Mission, Hospital, uid
 
 
 def test_workflow_gaps_suite(staff, authenticated):

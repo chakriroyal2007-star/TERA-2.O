@@ -1,7 +1,7 @@
 import hmac
 from typing import Literal
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from app.config import settings
 
 
@@ -37,17 +37,20 @@ class ConditionUpdateRequest(BaseModel):
 
 class OutboundCallbackRequest(BaseModel):
     incident_id: str
+    tracking_code: str | None = Field(default=None, max_length=200)
     phone_number: str = Field(min_length=10, max_length=20)
     language: Literal["en", "te", "hi", "ta", "kn", "ml"] = "en"
-    callback_consented: bool = True
-    ai_disclosure_acknowledged: bool = True
-    recording_consented: bool = True
+    callback_consented: bool = False
+    ai_disclosure_acknowledged: bool = False
+    recording_consented: bool = False
 
 
 class ProtocolReviewRequest(BaseModel):
     reviewer_medical_qualification: str = Field(min_length=3, max_length=200)
     decision: Literal["approved", "rejected", "revisions_requested"]
     comments: str = Field(min_length=5, max_length=2000)
+    review_due_date: AwareDatetime | None = None
+    offline_rights_reference: str | None = Field(default=None, min_length=3, max_length=2000)
 
 
 class StartCompanionRequest(BaseModel):

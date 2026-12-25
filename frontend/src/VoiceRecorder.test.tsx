@@ -41,6 +41,7 @@ describe("Voice Reporting Integration", () => {
     const error = new Error("Permission denied");
     error.name = "NotAllowedError";
 
+    vi.stubGlobal("MediaRecorder", class {});
     vi.stubGlobal("navigator", {
       ...navigator,
       mediaDevices: {

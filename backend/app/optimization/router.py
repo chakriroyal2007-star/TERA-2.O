@@ -1,13 +1,14 @@
 """TERA 2.0 Optimization, Routing & Emergency Simulation API Router."""
 import time
 import uuid
-from typing import Optional, List, Dict, Any
+from typing import Optional
 from datetime import datetime, timezone, timedelta
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import select, func, and_, or_, delete
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select, delete
+from app.config import settings
 from app.db import get_db
-from app.security import current, roles
+from app.security import roles
 from app.models import (
     Incident,
     Ambulance,
@@ -16,18 +17,25 @@ from app.models import (
     Capacity,
     Mission,
     Referral,
-    User,
     Organization,
-    DispatchRankingWeights,
     OptimizationExecution,
 )
 from .priority import calculate_incident_priority, PriorityWeights
-from .dijkstra import calculate_shortest_road_route, haversine_distance_meters, _DEMO_GRAPH
+from .dijkstra import calculate_shortest_road_route
 from .allocation import allocate_ambulances_to_incidents
 from .hospital_ranking import rank_hospitals_for_transfer
 from .evaluation import run_baseline_vs_optimized_evaluation
 
-router = APIRouter(prefix="/optimization", tags=["Research Optimization & Simulation"])
+def require_demo():
+    if not settings().demo_mode:
+        raise HTTPException(404, "Research tools require a demonstration environment")
+
+
+router = APIRouter(
+    prefix="/optimization",
+    tags=["Research Optimization & Simulation"],
+    dependencies=[Depends(require_demo)],
+)
 
 
 class WeightsUpdateRequest(BaseModel):

@@ -115,7 +115,8 @@ def test_transcription_and_incident_extraction_pipeline(client):
     assert ext["category"] == "road_collision"
     assert ext["severity"] in ("critical", "high")
     assert "MG Road" in ext["location_text"] or "Metro" in ext["location_text"]
-    assert ext["affected_people"] in (3, "three", "3")
+    assert ext["injured_people"] == 3
+    assert ext["affected_people"] is None
     assert "Ambulance" in ext["required_resources"]
 
     # Verify database persistence
@@ -149,7 +150,7 @@ def test_transcript_correction_and_reextraction(client):
     res_json = corr_res.json()
     assert res_json["corrected_transcript"] == corrected
     assert res_json["extraction"]["category"] == "fire"
-    assert res_json["extraction"]["severity"] == "critical"
+    assert res_json["extraction"]["severity"] == "high"
     assert res_json["extraction"]["affected_people"] in (4, "four", "4")
 
 

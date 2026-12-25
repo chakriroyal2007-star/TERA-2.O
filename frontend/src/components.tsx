@@ -128,12 +128,14 @@ export interface FieldDef {
   type?: string;
   options?: { value: string; label: string }[];
   required?: boolean;
-  value?: string | number;
+  value?: string | number | string[];
+  multiple?: boolean;
   min?: number;
   max?: number;
 }
 export function DataForm({
   fields,
+  children,
   path,
   method = "POST",
   submit = "Save",
@@ -141,6 +143,7 @@ export function DataForm({
   onSuccess,
 }: {
   fields: FieldDef[];
+  children?: ReactNode;
   path: string;
   method?: string;
   submit?: string;
@@ -164,8 +167,9 @@ export function DataForm({
         const values: Record<string, unknown> = {};
         fields.forEach((f) => {
           const v = fd.get(f.name);
-          values[f.name] =
-            f.type === "number" ? (v === "" ? null : Number(v)) : v;
+          values[f.name] = f.multiple
+            ? fd.getAll(f.name)
+            : f.type === "number" ? (v === "" ? null : Number(v)) : v;
         });
         m.mutate(values);
       }}
@@ -176,10 +180,11 @@ export function DataForm({
           {f.options ? (
             <select
               name={f.name}
-              defaultValue={f.value ?? ""}
+              multiple={f.multiple}
+              defaultValue={f.value ?? (f.multiple ? [] : "")}
               required={f.required !== false}
             >
-              <option value="">Select…</option>
+              {!f.multiple && <option value="">Select…</option>}
               {f.options.map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
@@ -207,6 +212,7 @@ export function DataForm({
           )}
         </label>
       ))}
+      {children}
       <ErrorBox error={m.error} />
       {m.isSuccess && (
         <div className="notice success">

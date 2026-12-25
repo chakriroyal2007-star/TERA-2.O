@@ -3,19 +3,17 @@ import { detectSupportedAudioMime } from "./types";
 
 export type RecordingStage = "idle" | "recording" | "paused" | "recorded" | "processing" | "review";
 
-export function useVoiceRecording(language: string = "auto") {
+export function useVoiceRecording(language: string = "auto", browserRecognition = true) {
   const [stage, setStage] = useState<RecordingStage>("idle");
-  const [stream, setStream] = useState<MediaStream | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
 
-  // Live audio level visualizer
-  const [audioLevel, setAudioLevel] = useState<number>(0);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const animFrameRef = useRef<number | null>(null);
+  const openingRef = useRef(false);
+  const mountedRef = useRef(false);
+  const [openingMicrophone, setOpeningMicrophone] = useState(false);
 
   const [duration, setDuration] = useState(0);
   const timerRef = useRef<number | null>(null);
@@ -25,30 +23,40 @@ export function useVoiceRecording(language: string = "auto") {
 
   const [error, setError] = useState<string | null>(null);
 
-  // Cleanup on unmount or URL/stream change
+  // Keep the current recording alive across renders.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) clearInterval(timerRef.current);
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        if (recorder.state !== "inactive") recorder.stop();
+      }
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      recognitionRef.current?.abort();
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-      if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-        audioContextRef.current.close().catch(() => {});
-      }
       if (audioUrl) URL.revokeObjectURL(audioUrl);
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-      }
     };
-  }, [audioUrl, stream]);
+  }, [audioUrl]);
 
   const startRecording = useCallback(async () => {
+    if (openingRef.current || (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")) return;
     setError(null);
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setError(
         "Microphone access is not supported by this browser. Use the standard form below.",
       );
       return;
     }
 
+    openingRef.current = true;
+    setOpeningMicrophone(true);
     try {
       const audioStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -57,36 +65,13 @@ export function useVoiceRecording(language: string = "auto") {
           autoGainControl: true,
         },
       });
-      setStream(audioStream);
-
-      // Initialize live audio level meter
-      try {
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (AudioContextClass) {
-          const audioCtx = new AudioContextClass();
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 64;
-          const source = audioCtx.createMediaStreamSource(audioStream);
-          source.connect(analyser);
-          audioContextRef.current = audioCtx;
-          analyserRef.current = analyser;
-
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
-          const updateLevel = () => {
-            if (!analyserRef.current) return;
-            analyserRef.current.getByteFrequencyData(dataArray);
-            let sum = 0;
-            for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-            const avg = sum / dataArray.length;
-            setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
-            animFrameRef.current = requestAnimationFrame(updateLevel);
-          };
-          updateLevel();
-        }
-      } catch (_) {}
-
-      const { mime, cleanMime } = detectSupportedAudioMime();
-      const recorder = new MediaRecorder(audioStream, { mimeType: mime });
+      if (!mountedRef.current) {
+        audioStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = audioStream;
+      const { mime } = detectSupportedAudioMime();
+      const recorder = new MediaRecorder(audioStream, MediaRecorder.isTypeSupported(mime) ? { mimeType: mime } : undefined);
       chunksRef.current = [];
 
       recorder.ondataavailable = (e) => {
@@ -98,17 +83,13 @@ export function useVoiceRecording(language: string = "auto") {
       recorder.onstop = () => {
         const elapsedSecs = Math.max(1, Math.round((Date.now() - (startTimeRef.current || Date.now())) / 1000));
         setDuration(elapsedSecs);
-        const finalBlob = new Blob(chunksRef.current, { type: cleanMime });
+        const finalBlob = new Blob(chunksRef.current, { type: recorder.mimeType || chunksRef.current[0]?.type || mime });
         setAudioBlob(finalBlob);
         const url = URL.createObjectURL(finalBlob);
         setAudioUrl(url);
         audioStream.getTracks().forEach((track) => track.stop());
-        setStream(null);
-        if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-        if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-          audioContextRef.current.close().catch(() => {});
-        }
-        setAudioLevel(0);
+        streamRef.current = null;
+        if (timerRef.current) clearInterval(timerRef.current);
         setStage("recorded");
       };
 
@@ -120,7 +101,7 @@ export function useVoiceRecording(language: string = "auto") {
       setStage("recording");
 
       const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      if (SpeechRecognition) {
+      if (browserRecognition && SpeechRecognition) {
         try {
           const recognition = new SpeechRecognition();
           recognition.continuous = true;
@@ -151,6 +132,8 @@ export function useVoiceRecording(language: string = "auto") {
         setDuration((prev) => prev + 1);
       }, 1000);
     } catch (err: any) {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
       if (
         err.name === "NotAllowedError" ||
         err.name === "PermissionDeniedError"
@@ -168,8 +151,11 @@ export function useVoiceRecording(language: string = "auto") {
       } else {
         setError(`Unable to record audio: ${err.message || err.toString()}`);
       }
+    } finally {
+      openingRef.current = false;
+      if (mountedRef.current) setOpeningMicrophone(false);
     }
-  }, [language]);
+  }, [language, browserRecognition]);
 
   const pauseRecording = useCallback(() => {
     if (
@@ -226,27 +212,21 @@ export function useVoiceRecording(language: string = "auto") {
     }
     liveTranscriptRef.current = "";
     if (timerRef.current) clearInterval(timerRef.current);
-    if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-    if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-      audioContextRef.current.close().catch(() => {});
-    }
-    if (stream) stream.getTracks().forEach((track) => track.stop());
-    if (audioUrl) URL.revokeObjectURL(audioUrl);
-    setStream(null);
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
     setAudioBlob(null);
     setAudioUrl(null);
     setDuration(0);
-    setAudioLevel(0);
     setStage("idle");
     setError(null);
-  }, [audioUrl, stream]);
+  }, []);
 
   return {
     stage,
     setStage,
     audioBlob,
     audioUrl,
-    audioLevel,
+    openingMicrophone,
     duration,
     error,
     setError,

@@ -6,9 +6,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-tera}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-tera}
-    volumes: [postgres_data:/var/lib/postgresql/data]
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U tera -d tera]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -16,7 +16,7 @@ services:
   redis:
     image: redis:7-alpine
     command: [redis-server, --appendonly, 'yes']
-    volumes: [redis_data:/data]
+    volumes: ["redis_data:/data"]
     healthcheck:
       test: [CMD, redis-cli, ping]
       interval: 5s
@@ -30,7 +30,7 @@ services:
     environment:
       MINIO_ROOT_USER: ${S3_ACCESS_KEY}
       MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
-    volumes: [evidence_data:/data]
+    volumes: ["evidence_data:/data"]
     restart: unless-stopped
   storage-init:
     profiles: [object-storage]
@@ -42,11 +42,18 @@ services:
       S3_BUCKET: ${S3_BUCKET:-tera-evidence}
     entrypoint: [/bin/sh, -c]
     command:
-      - 'until mc alias set local http://minio:9000 "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY"; do sleep 2; done; mc mb --ignore-existing "local/$$S3_BUCKET" && mc anonymous set none "local/$$S3_BUCKET"'
+      - |
+        attempts=0
+        until mc alias set local http://minio:9000 "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY"; do
+          attempts=$$((attempts + 1))
+          if [ "$$attempts" -ge 30 ]; then exit 1; fi
+          sleep 2
+        done
+        mc mb --ignore-existing "local/$$S3_BUCKET" && mc anonymous set none "local/$$S3_BUCKET"
   mailpit:
     image: axllent/mailpit:v1.27
     ports: ["127.0.0.1:${MAILPIT_PORT:-8025}:8025"]
-    volumes: [mail_data:/data]
+    volumes: ["mail_data:/data"]
     environment:
       MP_DATABASE: /data/mailpit.db
     restart: unless-stopped
@@ -63,12 +70,20 @@ services:
     build: ./backend
     environment:
       DATABASE_URL: ${DATABASE_URL}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
       SECRET_KEY: ${SECRET_KEY}
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
       ENVIRONMENT: ${ENVIRONMENT:-production}
       DEV_MODE: ${DEV_MODE:-false}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      CAMPUS_ACCESS_POINTS: ${CAMPUS_ACCESS_POINTS:-[]}
+      CREW_ACKNOWLEDGEMENT_MINUTES: ${CREW_ACKNOWLEDGEMENT_MINUTES:-3}
+      HOSPITAL_CAPACITY_FRESH_MINUTES: ${HOSPITAL_CAPACITY_FRESH_MINUTES:-30}
+      HOSPITAL_RESERVATION_MINUTES: ${HOSPITAL_RESERVATION_MINUTES:-60}
+      REFERRAL_ACKNOWLEDGEMENT_MINUTES: ${REFERRAL_ACKNOWLEDGEMENT_MINUTES:-5}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      RESPONDER_EMAIL_NOTIFICATIONS: ${RESPONDER_EMAIL_NOTIFICATIONS:-false}
+      RESPONDER_PUSH_NOTIFICATIONS: ${RESPONDER_PUSH_NOTIFICATIONS:-false}
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PORT: ${SMTP_PORT:-1025}
       SMTP_USER: ${SMTP_USER:-}
@@ -88,36 +103,90 @@ services:
       SPEECH_PROVIDER_LANGUAGE: ${SPEECH_PROVIDER_LANGUAGE:-en}
       SPEECH_PROVIDER_ENDPOINT: ${SPEECH_PROVIDER_ENDPOINT:-}
       RECORDINGS_DIR: /data/recordings
+      BACKUP_STATUS_DIR: /run/tera-backup-status
+      BACKUP_MAX_AGE_HOURS: ${BACKUP_MAX_AGE_HOURS:-24}
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openai/gpt-4.1-mini}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
       OPENAI_MODEL: ${OPENAI_MODEL:-openai/gpt-4.1-mini}
+      SARVAM_LIVE_CALLBACKS_ENABLED: ${SARVAM_LIVE_CALLBACKS_ENABLED:-false}
+      SARVAM_VOICE_AGENT_API_KEY: ${SARVAM_VOICE_AGENT_API_KEY:-}
+      SARVAM_ORG_ID: ${SARVAM_ORG_ID:-}
+      SARVAM_WORKSPACE_ID: ${SARVAM_WORKSPACE_ID:-}
+      SARVAM_AGENT_ID: ${SARVAM_AGENT_ID:-}
+      SARVAM_AGENT_VERSION: ${SARVAM_AGENT_VERSION:-0}
+      SARVAM_CONNECTION_ID: ${SARVAM_CONNECTION_ID:-}
+      SARVAM_AGENT_PHONE_NUMBER: ${SARVAM_AGENT_PHONE_NUMBER:-}
       SARVAM_WEBHOOK_SECRET: ${SARVAM_WEBHOOK_SECRET:-}
+      PILOT_DISPATCH_ENFORCED: ${PILOT_DISPATCH_ENFORCED:-false}
       ROUTING_PROVIDER: ${ROUTING_PROVIDER:-osrm}
       OSRM_URL: ${OSRM_URL:-http://osrm:5000}
       GOOGLE_DIRECTIONS_API_KEY: ${GOOGLE_DIRECTIONS_API_KEY:-}
       MAPBOX_ACCESS_TOKEN: ${MAPBOX_ACCESS_TOKEN:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173,http://localhost:5174,http://127.0.0.1:8080,http://127.0.0.1:5173,http://127.0.0.1:5174}
-    volumes: [recordings_data:/data/recordings]
+    volumes:
+      - "recordings_data:/data/recordings"
+      - "${TERA_BACKUP_STATUS_DIR:-./backup-status}:/run/tera-backup-status:ro"
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       mailpit: {condition: service_started}
     healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/ready')"]
       interval: 10s
-      timeout: 5s
+      timeout: 12s
       retries: 20
     restart: unless-stopped
+  reservation-worker:
+    build: ./backend
+    command: ["python", "-m", "app.reservation_worker"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      SECRET_KEY: ${SECRET_KEY}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    depends_on:
+      backend: {condition: service_healthy}
+    restart: unless-stopped
+  notification-worker:
+    build: ./backend
+    profiles: ["notifications"]
+    command: ["python", "-m", "app.notification_worker"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      SECRET_KEY: ${SECRET_KEY}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      RESPONDER_EMAIL_NOTIFICATIONS: ${RESPONDER_EMAIL_NOTIFICATIONS:-false}
+      RESPONDER_PUSH_NOTIFICATIONS: ${RESPONDER_PUSH_NOTIFICATIONS:-false}
+      EXPO_PUSH_ACCESS_TOKEN: ${EXPO_PUSH_ACCESS_TOKEN:-}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_TLS: ${SMTP_TLS:-false}
+      MAIL_FROM: ${MAIL_FROM:-TERA <no-reply@tera.local>}
+    depends_on:
+      backend: {condition: service_healthy}
+    restart: on-failure
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_DEMO_MODE: ${DEMO_MODE:-false}
+        VITE_GOOGLE_MAPS_BROWSER_KEY: ${VITE_GOOGLE_MAPS_BROWSER_KEY:-}
     ports: ["127.0.0.1:${APP_PORT:-8080}:8080"]
     depends_on:
       backend: {condition: service_healthy}
     healthcheck:
-      test: [CMD, wget, --spider, -q, http://127.0.0.1:8080/]
+      test: [CMD, wget, --spider, -q, "http://127.0.0.1:8080/"]
       interval: 10s
       timeout: 5s
       retries: 10

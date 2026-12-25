@@ -1,8 +1,7 @@
 import io
 import uuid
 from pathlib import Path
-import boto3
-from botocore.config import Config
+from botocore.exceptions import ClientError
 from PIL import Image, UnidentifiedImageError
 from fastapi import Query, APIRouter, Depends, UploadFile, File, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -12,44 +11,56 @@ from .db import get_db
 from .models import Evidence
 from .security import roles, limited, audit
 from .workflow import tracked, get_incident, record
+from .speech.storage import get_s3 as storage
 
 router = APIRouter(tags=["Private evidence"])
 
 
-def storage():
-    s = settings()
-    return boto3.client(
-        "s3",
-        endpoint_url=s.s3_endpoint,
-        aws_access_key_id=s.s3_access_key,
-        aws_secret_access_key=s.s3_secret_key,
-        region_name="us-east-1",
-        config=Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 0}),
-    )
-
-
 def save_evidence_data(key: str, data: bytes, mime: str):
-    try:
-        storage().put_object(Bucket=settings().s3_bucket, Key=key, Body=data, ContentType=mime)
-    except Exception:
-        local_path = Path(settings().recordings_dir) / "evidence" / key
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(data)
+    config = settings()
+    if config.s3_endpoint:
+        client = storage()
+        if client is None:
+            raise HTTPException(503, "Evidence storage is temporarily unavailable. Please retry.")
+        try:
+            client.put_object(Bucket=config.s3_bucket, Key=key, Body=data, ContentType=mime)
+        except Exception as exc:
+            raise HTTPException(503, "Evidence storage is temporarily unavailable. Please retry.") from exc
+        return
+    local_path = Path(config.recordings_dir) / "evidence" / key
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    local_path.write_bytes(data)
 
 
 def get_evidence_stream(key: str):
-    try:
-        obj = storage().get_object(Bucket=settings().s3_bucket, Key=key)
-        return obj["Body"].iter_chunks()
-    except Exception:
-        local_path = Path(settings().recordings_dir) / "evidence" / key
-        if local_path.exists():
-            def iter_file():
-                with open(local_path, "rb") as f:
-                    while chunk := f.read(65536):
-                        yield chunk
-            return iter_file()
-        raise HTTPException(404, "Evidence file not found")
+    config = settings()
+    # Keep evidence uploaded in local-storage mode or during earlier S3 outages readable.
+    local_path = Path(config.recordings_dir) / "evidence" / key
+    if local_path.exists():
+        def iter_file():
+            with open(local_path, "rb") as f:
+                while chunk := f.read(65536):
+                    yield chunk
+        return iter_file()
+    if config.s3_endpoint:
+        client = storage()
+        if client is None:
+            raise HTTPException(503, "Evidence storage is temporarily unavailable. Please retry.")
+        try:
+            body = client.get_object(Bucket=config.s3_bucket, Key=key)["Body"]
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                raise HTTPException(404, "Evidence file not found") from exc
+            raise HTTPException(503, "Evidence storage is temporarily unavailable. Please retry.") from exc
+        except Exception as exc:
+            raise HTTPException(503, "Evidence storage is temporarily unavailable. Please retry.") from exc
+
+        def iter_object():
+            with body:
+                yield from body.iter_chunks()
+
+        return iter_object()
+    raise HTTPException(404, "Evidence file not found")
 
 
 def validate_evidence_payload(file_name: str, content_type: str, data: bytes) -> tuple[bytes, str]:
@@ -82,10 +93,10 @@ def validate_evidence_payload(file_name: str, content_type: str, data: bytes) ->
 async def upload(code: str, request: Request, file: UploadFile = File(...), db=Depends(get_db)):
     client_ip = request.client.host if request.client else "unknown"
     limited("evidence:" + client_ip, 15, 3600)
-    i = tracked(db, code)
+    raw = await file.read(10 * 1024 * 1024 + 1)
+    i = tracked(db, code, lock=True)
     if i.status in ("closed", "duplicate"):
         raise HTTPException(409, "Incident no longer accepts evidence")
-    raw = await file.read(10 * 1024 * 1024 + 1)
     data, mime = validate_evidence_payload(file.filename or "evidence", file.content_type or "", raw)
     key = f"{i.id}/{uuid.uuid4()}"
     save_evidence_data(key, data, mime)

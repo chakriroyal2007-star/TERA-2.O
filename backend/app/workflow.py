@@ -2,18 +2,37 @@ import secrets, math, json, asyncio
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select, func, or_, text, case
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select, func, or_, and_, text, case
+from sqlalchemy.orm import aliased
+from .responder_inbox import enqueue_mission_notification
+from .responder_shifts import check_shift_assignment, dispatch_candidate_crews
 from .config import settings
+from .capacity_freshness import capacity_snapshot
 from .db import get_db
 from .models import (
     Incident,
+    PilotServiceArea,
+    PilotOperatingApproval,
+    PilotReceivingHospital,
+    Organization,
+    Membership,
+    Session,
+    OperatorDeskDuty,
     Report,
+    ReporterMeetingLocation,
+    TrackingShare,
+    DispatchTrackingUpdate,
+    CitizenEmergencyProfile,
+    IncidentContactShare,
     Event,
     User,
     Ambulance,
     Mission,
+    MissionUpdateReceipt,
     Hospital,
     Department,
     Capacity,
@@ -21,39 +40,29 @@ from .models import (
     Patient,
     Referral,
     Reservation,
-    VoiceRecording,
     Transcript,
     IncidentExtraction,
     Evidence,
     IncidentStatusHistory,
     ETAPredictionRecord,
     now,
+    tracking_expiry,
 )
-from .security import roles, scope, digest, limited, audit
+from .security import current, roles, scope, digest, limited, audit
 from .captcha import verify_captcha_token
 from .routing.service import RoutingService
 
 router = APIRouter(tags=["Emergency workflow"])
 OPS = ("operator", "admin")
 STAFF = ("operator", "admin", "hospital", "responder", "analyst")
+IncidentCategory = Literal["medical", "road_collision", "fire", "disaster", "other"]
 
 
-def generate_case_id(db) -> str:
-    year = now().year
-    prefix = f"TERA-{year}-"
-    import random
-    import time
-
-    # Fetch existing case_ids to guarantee absolute uniqueness across all distributed serverless instances
-    existing = set(db.scalars(select(Incident.case_id).where(Incident.case_id.like(f"{prefix}%"))).all())
-
-    for _ in range(100):
-        val = random.randint(100000, 999999)
-        candidate = f"{prefix}{val}"
-        if candidate not in existing:
-            return candidate
-
-    return f"{prefix}{int(time.time() * 1000) % 1000000:06d}"
+def generate_case_id(db):
+    prefix = f"TERA-{now().year}-"
+    if db.get_bind().dialect.name == "postgresql":
+        return prefix + str(db.scalar(text("SELECT nextval('incident_case_number')")))
+    return prefix + secrets.token_hex(8)
 
 
 class Location(BaseModel):
@@ -67,9 +76,26 @@ class Location(BaseModel):
         return self
 
 
+class MeetingLocation(Location):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    landmark: str = Field(default="", max_length=240)
+
+    @model_validator(mode="after")
+    def validate_location(self):
+        if self.latitude is None and len(self.landmark) < 3:
+            raise ValueError("Enter a landmark or provide a GPS position")
+        return self
+
+
+class MeetingLocationUpdate(MeetingLocation):
+    request_key: UUID
+
+
 class IncidentCreate(Location):
     model_config = ConfigDict(str_strip_whitespace=True)
-    category: Literal["medical", "road_collision", "fire", "disaster", "other"]
+    category: IncidentCategory
+    reporting_for: Literal["self", "nearby", "elsewhere"] | None = None
     description: str = Field(min_length=10, max_length=5000)
     address: str = Field(min_length=3, max_length=500)
     casualties_count: int | None = Field(default=None, ge=0, le=100000)
@@ -81,13 +107,26 @@ class IncidentCreate(Location):
     immediate_hazards: str | None = None
     requested_assistance: str | None = None
     citizen_contact: str | None = None
+    reporter_meeting_location: MeetingLocation | None = None
     recording_id: str | None = None
     corrected_transcript: str | None = Field(default=None, max_length=10000)
+    expected_transcript_revision: int | None = Field(default=None, ge=0)
+    guided_text_source: Literal["typed", "browser_speech"] | None = None
+    guided_source_text: str | None = Field(default=None, min_length=1, max_length=10000)
     confirmed_extraction: dict = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64)
     hospital_id: str | None = None
     captcha_token: str | None = None
+
+    @model_validator(mode="after")
+    def guided_text_pair(self):
+        if bool(self.guided_text_source) != bool(self.guided_source_text):
+            raise ValueError("Provide both the guided text source and its text")
+        if self.recording_id and self.guided_text_source:
+            raise ValueError("A guided text source cannot be attached as a recording")
+        return self
+
 
 
 class Note(BaseModel):
@@ -106,11 +145,23 @@ class Dispatch(BaseModel):
     origin_lat: float | None = None
     origin_lng: float | None = None
     override_reason: str | None = None
+    patient_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
 class Progress(BaseModel):
     status: Literal["acknowledged", "en_route", "on_scene", "transporting", "handover", "completed"]
     note: str = Field(default="", max_length=1000)
+    expected_status: Literal["assigned", "acknowledged", "en_route", "on_scene", "transporting", "handover"] | None = None
+    client_update_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def allowed_offline_update(self):
+        if self.client_update_id and (
+            self.status not in ("acknowledged", "en_route", "on_scene")
+            or self.expected_status is None or self.note
+        ):
+            raise ValueError("Queued updates require an expected status and permit only acceptance, travel or arrival without notes")
+        return self
 
 
 class ReferralCreate(BaseModel):
@@ -134,6 +185,15 @@ class CapacityUpdate(BaseModel):
     reason: str = Field(default="Capacity adjustment", min_length=3, max_length=255)
 
 
+class OnboardingCapacity(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    kind: str = Field(default="Emergency Bed", min_length=1, max_length=24)
+    department: str | None = None
+    total: int = Field(default=0, ge=0, le=100000)
+    occupied: int = Field(default=0, ge=0, le=100000)
+    out_of_service: int = Field(default=0, ge=0, le=100000)
+
+
 class HospitalOnboard(BaseModel):
     name: str = Field(min_length=3, max_length=160)
     hospital_type: str = Field(default="General Hospital")
@@ -152,7 +212,7 @@ class HospitalOnboard(BaseModel):
     emergency_phone: str | None = None
     operating_status: str = Field(default="Operational")
     departments: list[dict] = Field(default_factory=list)
-    capacities: list[dict] = Field(default_factory=list)
+    capacities: list[OnboardingCapacity] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
     auto_approve: bool = Field(default=True)
 
@@ -176,7 +236,7 @@ class Duplicate(BaseModel):
 def serial(obj):
     result = {}
     for c in obj.__table__.columns:
-        if c.name in ("tracking_hash", "password_hash", "google_subject", "mfa_secret", "mfa_last_step"):
+        if c.name in ("tracking_hash", "tracking_expires_at", "tracking_owner_id", "password_hash", "google_subject", "mfa_secret", "mfa_last_step"):
             continue
         val = getattr(obj, c.name)
         if isinstance(val, datetime):
@@ -216,6 +276,84 @@ def record(db, event_kind, incident=None, user=None, event_scope=None, **payload
         pass
 
 
+def hospital_scope(user, hospital_id=None):
+    query = select(Hospital.id).where(Hospital.organization_id == user.organization_id)
+    if user.hospital_id:
+        query = query.where(Hospital.id == user.hospital_id)
+    if hospital_id:
+        query = query.where(Hospital.id == hospital_id)
+    return query
+
+
+def scoped_referrals(query, user, hospital_id=None):
+    if user.role == "hospital":
+        return query.join(Capacity).join(Department).where(
+            Department.hospital_id.in_(hospital_scope(user, hospital_id)),
+        )
+    if user.role == "responder":
+        assigned = select(Patient.id).join(Mission, Patient.mission_id == Mission.id).where(
+            Mission.responder_id == user.id,
+        )
+        # An incident-level referral has no patient link. Only assign it to a
+        # crew while it has the sole active mission for that incident.
+        other = aliased(Mission)
+        legacy_incidents = select(Mission.incident_id).where(
+            Mission.responder_id == user.id,
+            Mission.status.not_in(("completed", "cancelled")),
+            ~select(other.id).where(
+                other.incident_id == Mission.incident_id,
+                other.id != Mission.id,
+                other.status.not_in(("completed", "cancelled")),
+            ).exists(),
+        )
+        return query.where(or_(
+            Referral.patient_id.in_(assigned),
+            and_(Referral.patient_id.is_(None), Referral.incident_id.in_(legacy_incidents)),
+        ))
+    return query
+
+
+def scoped_patients(incident_id, user):
+    query = select(Patient)
+    if incident_id is not None:
+        query = query.where(Patient.incident_id == incident_id)
+    if user.role == "responder":
+        query = query.join(Mission, Patient.mission_id == Mission.id).where(Mission.responder_id == user.id)
+    elif user.role == "hospital":
+        referred = scoped_referrals(select(Referral.patient_id), user)
+        query = query.where(Patient.id.in_(referred))
+    return query.order_by(Patient.created_at, Patient.id)
+
+
+def scope_staff_events(query, user):
+    if user.role not in ("hospital", "responder"):
+        return query
+    patient_ids = scoped_patients(None, user).with_only_columns(Patient.id).order_by(None)
+    referral_ids = scoped_referrals(select(Referral.id), user)
+    if user.role == "responder":
+        mission_ids = select(Mission.id).where(Mission.responder_id == user.id)
+    else:
+        current_referrals = scoped_referrals(select(Referral.patient_id).where(
+            Referral.status.in_(("pending", "accepted", "arrived")),
+        ), user)
+        mission_ids = select(Patient.mission_id).where(
+            Patient.id.in_(current_referrals), Patient.mission_id.is_not(None),
+        )
+    assigned_mission = Event.payload["mission_id"].as_string()
+    patient = Event.payload["patient_id"].as_string()
+    referral = Event.payload["referral_id"].as_string()
+    return query.where(
+        or_(patient.is_(None), patient.in_(patient_ids)),
+        or_(referral.is_(None), referral.in_(referral_ids)),
+        or_(assigned_mission.is_(None), assigned_mission.in_(mission_ids)),
+    )
+
+
+def incident_events(db, incident_id, user):
+    query = select(Event).where(Event.incident_id == incident_id)
+    return db.scalars(scope_staff_events(query, user).order_by(Event.id)).all()
+
+
 def get_incident(db, id, user=None, lock=False):
     norm = id.strip()
     q = select(Incident).where(
@@ -224,7 +362,7 @@ def get_incident(db, id, user=None, lock=False):
             Incident.case_id == norm.upper(),
         )
     )
-    i = db.scalar(q.with_for_update() if lock else q)
+    i = db.scalar(q.with_for_update().execution_options(populate_existing=True) if lock else q)
     if not i:
         raise HTTPException(404, "Incident not found")
     if user and i.organization_id is None and user.role in OPS:
@@ -233,13 +371,9 @@ def get_incident(db, id, user=None, lock=False):
         if not db.scalar(select(Mission.id).where(Mission.incident_id == i.id, Mission.responder_id == user.id)):
             raise HTTPException(404, "Incident not found")
     elif user and user.role == "hospital":
-        found = db.scalar(
-            select(Referral.id)
-            .join(Capacity)
-            .join(Department)
-            .join(Hospital)
-            .where(Referral.incident_id == i.id, Hospital.organization_id == user.organization_id)
-        )
+        found = db.scalar(scoped_referrals(
+            select(Referral.id).where(Referral.incident_id == i.id), user,
+        ).limit(1))
         if not found:
             raise HTTPException(404, "Incident not found")
     elif user:
@@ -247,12 +381,180 @@ def get_incident(db, id, user=None, lock=False):
     return i
 
 
-def tracked(db, code: str):
-    norm = code.strip()
-    i = db.scalar(select(Incident).where(Incident.tracking_hash == digest(norm)))
-    if not i:
+def active_tracking_incident(db, code: str, lock: bool = False):
+    query = select(Incident).where(
+        Incident.tracking_hash == digest(code.strip()),
+        Incident.tracking_expires_at > now(),
+    )
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return db.scalar(query)
+
+
+def tracked(db, code: str, lock: bool = False):
+    incident = active_tracking_incident(db, code, lock)
+    if not incident:
         raise HTTPException(404, "Tracking code not found")
-    return i
+    return incident
+
+
+def submission_tracking_code(incident: Incident, idempotency_key: str):
+    code = "TRK-" + digest("tracking:" + idempotency_key)
+    if digest(code) != incident.tracking_hash or incident.tracking_expires_at <= now():
+        raise HTTPException(409, "This report was already received and its original tracking code is no longer active")
+    return code
+
+
+class TrackingRotation(BaseModel):
+    request_key: UUID
+
+
+@router.post("/public/track/{code}/rotate")
+def rotate_tracking(code: str, data: TrackingRotation, request: Request, response: Response, db=Depends(get_db)):
+    limited("tracking-rotate:" + (request.client.host if request.client else "unknown"), 20, 3600)
+    response.headers["Cache-Control"] = "no-store"
+    replacement = "TRK-" + digest(f"tracking-rotation:{code.strip()}:{data.request_key}")
+    incident = active_tracking_incident(db, code, lock=True)
+    if not incident:
+        previous_rotation = tracked(db, replacement)
+        return {"tracking_code": replacement, "expires_at": previous_rotation.tracking_expires_at}
+    incident.tracking_hash = digest(replacement)
+    incident.tracking_expires_at = tracking_expiry()
+    record(db, "tracking.code_replaced", incident)
+    expires_at = incident.tracking_expires_at
+    db.commit()
+    return {"tracking_code": replacement, "expires_at": expires_at}
+
+
+def verified_tracking_account(user=Depends(current)):
+    if not user.verified:
+        raise HTTPException(403, "Verify your account email before using tracking recovery")
+    return user
+
+
+@router.post("/public/track/{code}/save-to-account")
+def save_tracking_to_account(
+    code: str, request: Request, response: Response, user=Depends(verified_tracking_account), db=Depends(get_db),
+):
+    limited("tracking-save:" + user.id, 20, 3600)
+    response.headers["Cache-Control"] = "no-store"
+    incident = tracked(db, code, lock=True)
+    if incident.tracking_owner_id and incident.tracking_owner_id != user.id:
+        raise HTTPException(409, "This case is already saved to an account")
+    if incident.tracking_owner_id is None:
+        incident.tracking_owner_id = user.id
+        record(db, "tracking.recovery_enabled", incident, user)
+        db.commit()
+    return {"status": "saved", "case_id": incident.case_id}
+
+
+@router.get("/account/tracking")
+def saved_tracking_cases(response: Response, user=Depends(verified_tracking_account), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    limited("tracking-account-list:" + user.id, 60, 60)
+    cases = db.execute(select(Incident.case_id, Incident.status, Incident.created_at).where(
+        Incident.tracking_owner_id == user.id,
+    ).order_by(Incident.created_at.desc(), Incident.id.desc()).limit(50))
+    return [{"case_id": case_id, "status": status, "created_at": created_at} for case_id, status, created_at in cases]
+
+
+CONTACT_SHARING_TERMINAL_STATES = ("closed", "resolved", "duplicate", "rejected")
+
+
+def owned_contact_case(db, case_id: str, user, lock: bool = False):
+    if user.role != "citizen":
+        raise HTTPException(403, "A verified citizen account is required")
+    query = select(Incident).where(Incident.case_id == case_id.upper(), Incident.tracking_owner_id == user.id)
+    incident = db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
+    if not incident:
+        raise HTTPException(404, "No saved case matches this reference")
+    return incident
+
+
+def incident_contact_share_data(db, incident_id: str):
+    share = db.get(IncidentContactShare, incident_id)
+    return {"contacts": share.contacts, "shared_at": share.shared_at} if share else None
+
+
+@router.get("/account/tracking/{case_id}/emergency-contacts")
+def get_case_emergency_contacts(case_id: str, response: Response, user=Depends(verified_tracking_account), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    incident = owned_contact_case(db, case_id, user)
+    profile = db.get(CitizenEmergencyProfile, user.id)
+    return {
+        "available": profile.contacts if profile else [],
+        "shared": incident_contact_share_data(db, incident.id),
+        "can_share": incident.status not in CONTACT_SHARING_TERMINAL_STATES,
+    }
+
+
+class CaseContactsSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contacts: list[tuple[str, str]] = Field(min_length=1, max_length=5)
+    consent_to_share: Literal[True]
+
+
+@router.put("/account/tracking/{case_id}/emergency-contacts")
+def share_case_emergency_contacts(
+    case_id: str, data: CaseContactsSelection, response: Response, user=Depends(verified_tracking_account), db=Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    incident = owned_contact_case(db, case_id, user, lock=True)
+    if incident.status in CONTACT_SHARING_TERMINAL_STATES:
+        raise HTTPException(409, "This case no longer accepts shared contacts")
+    profile = db.get(CitizenEmergencyProfile, user.id)
+    available = {(item["name"], item["phone"]): item for item in profile.contacts} if profile else {}
+    selection = list(dict.fromkeys(data.contacts))
+    if any(contact not in available for contact in selection):
+        raise HTTPException(409, "A selected contact has changed. Refresh your contacts and try again.")
+    contacts = [available[contact] for contact in selection]
+    share = db.get(IncidentContactShare, incident.id)
+    if not share or share.contacts != contacts:
+        if not share:
+            share = IncidentContactShare(incident_id=incident.id)
+            db.add(share)
+        share.contacts = contacts
+        share.shared_at = now()
+        record(db, "tracking.emergency_contacts_shared", incident, user)
+        db.commit()
+    return {"contacts": share.contacts, "shared_at": share.shared_at}
+
+
+@router.delete("/account/tracking/{case_id}/emergency-contacts")
+def revoke_case_emergency_contacts(case_id: str, response: Response, user=Depends(verified_tracking_account), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    incident = owned_contact_case(db, case_id, user, lock=True)
+    share = db.get(IncidentContactShare, incident.id)
+    if share:
+        db.delete(share)
+        record(db, "tracking.emergency_contacts_revoked", incident, user)
+        db.commit()
+    return {"shared": None}
+
+
+class TrackingRecovery(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    case_id: str = Field(min_length=3, max_length=32)
+
+
+@router.post("/account/tracking/recover")
+def recover_tracking(
+    data: TrackingRecovery, response: Response, user=Depends(verified_tracking_account), db=Depends(get_db),
+):
+    limited("tracking-recover:" + user.id, 15, 3600)
+    response.headers["Cache-Control"] = "no-store"
+    incident = db.scalar(select(Incident).where(
+        Incident.case_id == data.case_id.upper(), Incident.tracking_owner_id == user.id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if not incident:
+        raise HTTPException(404, "No saved case matches this reference")
+    replacement = "TRK-" + secrets.token_urlsafe(32)
+    incident.tracking_hash = digest(replacement)
+    incident.tracking_expires_at = tracking_expiry()
+    expires_at = incident.tracking_expires_at
+    record(db, "tracking.code_recovered", incident, user)
+    db.commit()
+    return {"tracking_code": replacement, "expires_at": expires_at}
 
 
 @router.post("/public/incidents", status_code=201)
@@ -274,14 +576,19 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
             pass
         existing = db.scalar(select(Incident).where(Incident.idempotency_key == idem_key))
         if existing:
+            existing_code = submission_tracking_code(existing, idem_key)
             return {
                 "id": existing.id,
                 "case_id": existing.case_id,
-                "tracking_code": "TRK-" + digest("tracking:" + idem_key),
-                "pdf_url": f"/api/v1/public/track/TRK-{digest('tracking:' + idem_key)}/report",
+                "tracking_code": existing_code,
+                "pdf_url": f"/api/v1/public/track/{existing_code}/report",
                 "status": existing.status,
                 "duplicate": True,
+                "intake_coverage": existing.intake_coverage,
             }
+
+    if settings().pilot_dispatch_enforced and data.hospital_id:
+        raise HTTPException(422, "Dispatch coordinates hospital referrals in pilot mode")
 
     code = "TRK-" + (digest("tracking:" + idem_key) if idem_key else secrets.token_urlsafe(24))
     case_id = generate_case_id(db)
@@ -291,11 +598,13 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
         idempotency_key=idem_key,
         tracking_hash=digest(code),
         category=data.category,
+        reporting_for=data.reporting_for,
         description=data.description.strip(),
         address=data.address.strip(),
         latitude=data.latitude,
         longitude=data.longitude,
         status="reported",
+        intake_coverage=assess_intake_coverage(db, data.latitude, data.longitude, data.category),
         priority=data.severity or "unassessed",
         detected_language=data.detected_language or "en",
         english_translation=data.english_translation,
@@ -311,9 +620,9 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
     db.flush()
 
     if data.recording_id:
-        rec = db.scalar(select(VoiceRecording).where(VoiceRecording.id == data.recording_id).with_for_update())
-        if not rec or rec.incident_id is not None:
-            raise HTTPException(409, "Recording is missing or already attached to a report")
+        from .speech.access import require_draft
+
+        rec = require_draft(db, data.recording_id, request, lock=True)
         if rec:
             rec.incident_id = i.id
             rec.recording_status = "completed"
@@ -331,12 +640,44 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
                     if (data.casualties_count is not None and confirmed.total_people is not None
                             and data.casualties_count > confirmed.total_people - (confirmed.safe_people or 0)):
                         raise HTTPException(422, "Assistance count exceeds the people not confirmed safe. Correct it or leave it unknown.")
-                    ext.extracted_json = {**ext.extracted_json, **confirmed.model_dump(),
+                    ext.extracted_json = {**ext.extracted_json, **confirmed.model_dump(exclude={"source_transcript", "extraction_provider"}),
                         "affected_people": data.casualties_count, "assistance_needed": data.casualties_count}
-                if data.corrected_transcript:
-                    tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id))
-                    if tr:
-                        tr.corrected_transcript = data.corrected_transcript
+            if data.corrected_transcript or data.expected_transcript_revision is not None:
+                from .speech.corrections import check_transcript_revision, save_transcript_correction
+
+                tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id))
+                if tr:
+                    check_transcript_revision(db, tr, data.expected_transcript_revision)
+                    if data.corrected_transcript:
+                        save_transcript_correction(db, tr, data.corrected_transcript, source="submission")
+
+    if data.guided_text_source:
+        from .speech.extraction import ExtractedIncident
+        from pydantic import ValidationError
+
+        try:
+            confirmed = ExtractedIncident.model_validate({
+                "title": "Reviewed emergency report",
+                **data.confirmed_extraction,
+                "category": data.category,
+                "description": data.description,
+                "location_text": data.address,
+                "affected_people": data.casualties_count,
+                "assistance_needed": data.casualties_count,
+                "source_transcript": data.guided_source_text,
+                "detected_language": data.detected_language or "en",
+                "severity": data.severity or "medium",
+                "extraction_provider": "reviewed_text",
+            })
+        except ValidationError as exc:
+            raise HTTPException(422, "Please check the confirmed extraction fields") from exc
+        if (data.casualties_count is not None and confirmed.total_people is not None
+                and data.casualties_count > confirmed.total_people - (confirmed.safe_people or 0)):
+            raise HTTPException(422, "Assistance count exceeds the people not confirmed safe. Correct it or leave it unknown.")
+        db.add(IncidentExtraction(
+            incident_id=i.id, extracted_json={**confirmed.model_dump(), "intake_source": data.guided_text_source},
+            extraction_status="confirmed", user_confirmed=True,
+        ))
 
     if data.evidence_ids:
         for eid in data.evidence_ids:
@@ -372,6 +713,11 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
         )
     )
     record(db, "incident.reported", i, case_id=case_id, category=i.category)
+    if data.reporter_meeting_location:
+        db.add(ReporterMeetingLocation(
+            incident_id=i.id, request_key=str(uuid4()), **data.reporter_meeting_location.model_dump(),
+        ))
+        record(db, "reporter.meeting_location_received", i)
 
     try:
         from app.speech.report import generate_incident_pdf
@@ -391,33 +737,131 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
         "case_id": case_id,
         "tracking_code": code,
         "status": i.status,
+        "intake_coverage": i.intake_coverage,
         "pdf_url": f"/api/v1/public/track/{code}/report",
     }
 
 
+def tracking_update_view(update: DispatchTrackingUpdate):
+    return {"id": update.id, "message": update.message, "created_at": update.created_at}
+
+
+def published_tracking_updates(db, incident_id: str):
+    updates = db.scalars(
+        select(DispatchTrackingUpdate).where(DispatchTrackingUpdate.incident_id == incident_id)
+        .order_by(DispatchTrackingUpdate.created_at.desc(), DispatchTrackingUpdate.id.desc()).limit(20)
+    )
+    return [tracking_update_view(update) for update in updates]
+
+
+class PublishTrackingUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    request_key: UUID
+    message: str = Field(min_length=3, max_length=1000)
+
+
+@router.post("/incidents/{id}/tracking-updates", status_code=201)
+def publish_tracking_update(id: str, data: PublishTrackingUpdate, user=Depends(roles(*OPS)), db=Depends(get_db)):
+    incident = get_incident(db, id, user, lock=True)
+    scope(user, incident.organization_id)
+    request_key = str(data.request_key)
+    previous = db.scalar(select(DispatchTrackingUpdate).where(
+        DispatchTrackingUpdate.incident_id == incident.id,
+        DispatchTrackingUpdate.request_key == request_key,
+    ))
+    if previous:
+        if previous.message != data.message:
+            raise HTTPException(409, "This publish request has already been used for another message")
+        return tracking_update_view(previous)
+    if incident.status in ("duplicate", "rejected"):
+        raise HTTPException(409, "This incident is no longer accepting tracking updates")
+    update = DispatchTrackingUpdate(incident_id=incident.id, request_key=request_key, message=data.message)
+    db.add(update)
+    db.flush()
+    record(db, "tracking.update_published", incident, user, update_id=update.id)
+    result = tracking_update_view(update)
+    db.commit()
+    return result
+
+
+def public_hospital_coordination(db, incident: Incident):
+    latest = select(
+        Referral.id,
+        func.row_number().over(
+            partition_by=Referral.patient_id,
+            order_by=(Referral.created_at.desc(), Referral.id.desc()),
+        ).label("position"),
+    ).where(Referral.incident_id == incident.id).subquery()
+    rows = db.execute(
+        select(Referral.status, Hospital.id, Hospital.name, Hospital.city, Reservation.status, Reservation.expires_at)
+        .join(latest, latest.c.id == Referral.id)
+        .join(Capacity, Capacity.id == Referral.capacity_id)
+        .join(Department, Department.id == Capacity.department_id)
+        .join(Hospital, Hospital.id == Department.hospital_id)
+        .outerjoin(Reservation, Reservation.referral_id == Referral.id)
+        .where(latest.c.position == 1)
+        .order_by(Hospital.name, Hospital.id, Referral.status)
+    )
+    destinations = {}
+    awaiting_response = False
+    needs_confirmation = False
+    active = incident.status not in ("closed", "resolved", "duplicate", "rejected")
+    current_time = now()
+    for status, hospital_id, name, city, reservation_status, expires_at in rows:
+        reserved = reservation_status == "reserved" and (expires_at is None or expires_at > current_time)
+        if status == "handed_over" or (active and status in ("accepted", "arrived") and reserved):
+            destinations[hospital_id, status] = {"name": name, "city": city, "status": status}
+        elif active and status == "pending":
+            awaiting_response = True
+        elif active:
+            needs_confirmation = True
+    return {
+        "destinations": list(destinations.values()),
+        "awaiting_response": awaiting_response,
+        "needs_confirmation": needs_confirmation,
+    }
+
+
+PUBLIC_TRACKING_MILESTONES = {
+    "incident.reported": "Report received",
+    "incident.voice_reported": "Voice report received",
+    "incident.verified": "Operator verified the report",
+    "incident.acknowledged": "Operator acknowledged",
+    "mission.assigned": "Crew assigned",
+    "mission.acknowledged": "Crew accepted",
+    "mission.en_route": "Crew travelling to the scene",
+    "mission.on_scene": "Crew arrived at the scene",
+    "mission.transporting": "Patient transport started",
+    "mission.handover": "Crew began hospital handover",
+    "mission.completed": "Crew completed the mission",
+    "mission.cancelled": "Crew assignment cancelled",
+    "mission.reassigned": "A replacement crew was assigned",
+    "referral.accepted": "Hospital accepted the referral",
+    "referral.arrived": "Hospital recorded arrival",
+    "referral.handed_over": "Hospital confirmed handover",
+    "incident.closed": "Incident closed",
+    "incident.resolved": "Incident resolved",
+    "incident.duplicate": "Report marked as duplicate",
+    "incident.cancellation_requested": "Cancellation requested",
+    "incident.cancellation_accepted": "Dispatch accepted cancellation",
+    "incident.cancellation_declined": "Dispatch kept the report open",
+}
+
+
+def public_tracking_milestones(db, incident_id: str):
+    return db.execute(select(Event.kind, Event.created_at).where(
+        Event.incident_id == incident_id,
+        Event.kind.in_(PUBLIC_TRACKING_MILESTONES),
+    ).order_by(Event.id)).all()
+
+
 @router.get("/public/track/{code}")
-def track(code: str, request: Request, db=Depends(get_db)):
+def track(code: str, request: Request, response: Response, db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
     client_ip = request.client.host if request.client else "unknown"
     limited("tracking:" + client_ip, 60, 60)
     i = tracked(db, code)
-    # Public capabilities expose milestones only, never patient, coordinates, personnel or internal notes.
-    events = db.scalars(select(Event).where(Event.incident_id == i.id).order_by(Event.id))
-    allowed = {
-        "incident.reported",
-        "incident.voice_reported",
-        "incident.verified",
-        "incident.acknowledged",
-        "mission.assigned",
-        "mission.acknowledged",
-        "mission.en_route",
-        "mission.on_scene",
-        "mission.transporting",
-        "mission.handover",
-        "referral.handed_over",
-        "incident.closed",
-        "incident.resolved",
-        "incident.duplicate",
-    }
     def format_ts(dt):
         if not dt:
             return None
@@ -425,73 +869,67 @@ def track(code: str, request: Request, db=Depends(get_db)):
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.isoformat()
 
+    from .routing.live_eta import ROAD_PROVIDERS, recent_live_route
+    from .telemetry import STALE_TELEMETRY_THRESHOLD_SECONDS, location_age_seconds
+
     active_mission = db.scalar(
-        select(Mission).where(Mission.incident_id == i.id).order_by(Mission.created_at.desc())
+        select(Mission)
+        .where(Mission.incident_id == i.id, Mission.status.in_(("en_route", "on_scene", "transporting", "handover")))
+        .order_by(case((Mission.status == "en_route", 0), else_=1), Mission.created_at.desc(), Mission.id.desc())
+        .limit(1)
     )
     eta_label = None
+    eta_source = None
     route_polyline = []
     eta_seconds = None
     distance_meters = None
-    if active_mission:
-        eta_seconds = active_mission.decision_eta_seconds
-        distance_meters = active_mission.decision_distance_meters
-        if active_mission.decision_eta_seconds is not None:
-            mins = max(1, round(active_mission.decision_eta_seconds / 60))
-            eta_label = f"{mins} min{'s' if mins != 1 else ''}"
-        elif active_mission.decision_distance_meters is not None:
-            km = round(active_mission.decision_distance_meters / 1000.0, 1)
-            eta_label = f"ETA unavailable ({km} km straight line)"
-        else:
-            eta_label = "ETA unavailable"
-        if active_mission.decision_route_polyline:
-            try:
-                route_polyline = json.loads(active_mission.decision_route_polyline)
-            except Exception:
-                route_polyline = []
-
     responder_info = None
     ambulance_loc = None
     if active_mission:
         amb = db.get(Ambulance, active_mission.ambulance_id)
         resp = db.get(User, active_mission.responder_id)
-        driver_name = (amb.driver_name if amb and amb.driver_name else None) or (resp.name if resp else "Emergency Driver")
-        driver_phone = (amb.driver_phone if amb and amb.driver_phone else None) or (resp.phone if resp and resp.phone else None) or "+91 91211 08108"
-        amb_reg = amb.registration if amb else "Emergency Ambulance"
-        amb_type = amb.vehicle_type if amb and amb.vehicle_type else "Advanced Life Support (ALS)"
-
         responder_info = {
-            "driver_name": driver_name,
-            "driver_phone": driver_phone,
-            "ambulance_registration": amb_reg,
-            "vehicle_type": amb_type,
+            "driver_name": (amb.driver_name if amb else None) or (resp.name if resp else None),
+            "driver_phone": (amb.driver_phone if amb else None) or (resp.phone if resp else None),
+            "ambulance_registration": amb.registration if amb else None,
+            "vehicle_type": amb.vehicle_type if amb else None,
         }
 
-        stale = False
-        age_seconds = None
-        if active_mission.location_at:
-            from datetime import timezone
-            loc_dt = active_mission.location_at
-            if loc_dt.tzinfo is None:
-                loc_dt = loc_dt.replace(tzinfo=timezone.utc)
-            age_seconds = round((datetime.now(timezone.utc) - loc_dt).total_seconds(), 1)
-            stale = age_seconds > 30.0
+        loc_dt = active_mission.location_at
+        if (loc_dt and active_mission.telemetry_consent and not (i.case_id or "").startswith("DEMO-")
+                and active_mission.latitude is not None and active_mission.longitude is not None):
+            age_seconds = location_age_seconds(loc_dt)
+            if age_seconds is not None:
+                ambulance_loc = {
+                    "latitude": active_mission.latitude,
+                    "longitude": active_mission.longitude,
+                    "location_at": format_ts(loc_dt),
+                    "accuracy_meters": active_mission.location_accuracy_meters,
+                    "stale": age_seconds > STALE_TELEMETRY_THRESHOLD_SECONDS,
+                    "age_seconds": round(age_seconds, 1),
+                }
 
-        if active_mission.latitude is not None and active_mission.longitude is not None:
-            ambulance_loc = {
-                "latitude": active_mission.latitude,
-                "longitude": active_mission.longitude,
-                "location_at": format_ts(active_mission.location_at or active_mission.dispatched_at),
-                "stale": stale,
-                "age_seconds": age_seconds,
-            }
-        elif route_polyline and len(route_polyline) > 0:
-            ambulance_loc = {
-                "latitude": route_polyline[0][0],
-                "longitude": route_polyline[0][1],
-                "location_at": format_ts(active_mission.dispatched_at),
-                "stale": False,
-                "age_seconds": 0.0,
-            }
+        if active_mission.status == "en_route":
+            eta_label = "ETA unavailable"
+            if ambulance_loc and not ambulance_loc["stale"]:
+                distance_meters = active_mission.decision_distance_meters
+                live_route = recent_live_route(active_mission.id, i.latitude, i.longitude)
+                if live_route:
+                    eta_source = "live_road"
+                    eta_seconds = live_route["duration_seconds"]
+                    distance_meters = live_route["distance_meters"]
+                    route_polyline = live_route["polyline"]
+                    eta_label = f"{max(1, round(eta_seconds / 60))} min from recent GPS"
+                elif active_mission.decision_routing_provider in ROAD_PROVIDERS:
+                    if active_mission.decision_eta_seconds is not None:
+                        eta_source = "dispatch"
+                        eta_seconds = active_mission.decision_eta_seconds
+                        eta_label = f"{max(1, round(eta_seconds / 60))} min at dispatch"
+                    if active_mission.decision_route_polyline:
+                        try:
+                            route_polyline = json.loads(active_mission.decision_route_polyline)
+                        except (ValueError, TypeError):
+                            pass
 
     incident_loc = None
     if i.latitude is not None and i.longitude is not None:
@@ -502,92 +940,103 @@ def track(code: str, request: Request, db=Depends(get_db)):
 
     return {
         "status": i.status,
+        "tracking_expires_at": format_ts(i.tracking_expires_at),
+        "case_id": i.case_id,
         "created_at": format_ts(i.created_at),
-        "timeline": [{"kind": e.kind, "at": format_ts(e.created_at)} for e in events if e.kind in allowed],
+        "timeline": [{"kind": kind, "at": format_ts(at)} for kind, at in public_tracking_milestones(db, i.id)],
         "eta_label": eta_label,
         "eta_seconds": eta_seconds,
+        "eta_source": eta_source,
         "distance_meters": distance_meters,
         "route_polyline": route_polyline,
         "responder": responder_info,
         "ambulance_location": ambulance_loc,
         "incident_location": incident_loc,
+        "hospital_coordination": public_hospital_coordination(db, i),
+        "tracking_updates": published_tracking_updates(db, i.id),
     }
 
 
-@router.post("/public/track/{code}/advance")
-def advance_ambulance(code: str, request: Request, db=Depends(get_db)):
-    """Advances the assigned ambulance towards the incident along the calculated route.
-    Permits real-time live map tracking demonstration and GPS telemetry ingestion."""
-    limited("advance:" + request.client.host, 120, 60)
-    i = tracked(db, code)
-    active_m = db.scalar(
-        select(Mission).where(Mission.incident_id == i.id).order_by(Mission.created_at.desc())
-    )
-    if not active_m:
-        raise HTTPException(404, "No active response mission found for this incident")
-    
-    polyline = []
-    if active_m.decision_route_polyline:
-        try:
-            polyline = json.loads(active_m.decision_route_polyline)
-        except Exception:
-            polyline = []
-
-    target_lat = i.latitude or 12.8828
-    target_lng = i.longitude or 77.6757
-
-    if len(polyline) < 2:
-        curr_lat = active_m.latitude if active_m.latitude is not None else 12.9716
-        curr_lng = active_m.longitude if active_m.longitude is not None else 77.5946
-        new_lat = curr_lat + (target_lat - curr_lat) * 0.2
-        new_lng = curr_lng + (target_lng - curr_lng) * 0.2
-        active_m.latitude = round(new_lat, 6)
-        active_m.longitude = round(new_lng, 6)
-        active_m.location_at = now()
-    else:
-        curr_lat = active_m.latitude
-        curr_lng = active_m.longitude
-        
-        closest_idx = 0
-        if curr_lat is not None and curr_lng is not None:
-            min_dist = float("inf")
-            for idx, pt in enumerate(polyline):
-                d = (pt[0] - curr_lat) ** 2 + (pt[1] - curr_lng) ** 2
-                if d < min_dist:
-                    min_dist = d
-                    closest_idx = idx
-            next_idx = min(len(polyline) - 1, closest_idx + 1)
-        else:
-            next_idx = 1
-        
-        active_m.latitude = polyline[next_idx][0]
-        active_m.longitude = polyline[next_idx][1]
-        active_m.location_at = now()
-    
-    if i.latitude is not None and i.longitude is not None:
-        rem_dist = haversine(active_m.latitude, active_m.longitude, i.latitude, i.longitude) * 1000.0
-        active_m.decision_distance_meters = round(rem_dist, 1)
-        if rem_dist < 100:
-            active_m.status = "on_scene"
-            i.status = "active"
-
-    from app.telemetry import TelemetryInput, ingest_mission_telemetry
-    t_in = TelemetryInput(latitude=active_m.latitude, longitude=active_m.longitude)
-    ingest_mission_telemetry(db, active_m, t_in)
-    db.commit()
+def tracking_share_metadata(share: TrackingShare):
     return {
-        "status": active_m.status,
-        "latitude": active_m.latitude,
-        "longitude": active_m.longitude,
-        "location_at": active_m.location_at.isoformat() if active_m.location_at else None,
-        "distance_meters": active_m.decision_distance_meters,
+        "id": share.id,
+        "created_at": share.created_at.astimezone(timezone.utc),
+        "expires_at": share.expires_at.astimezone(timezone.utc),
     }
+
+
+def active_tracking_shares(incident_id: str):
+    return select(TrackingShare).where(
+        TrackingShare.incident_id == incident_id,
+        TrackingShare.revoked_at.is_(None),
+        TrackingShare.expires_at > now(),
+    )
+
+
+@router.get("/public/track/{code}/shares")
+def list_tracking_shares(code: str, request: Request, response: Response, db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    limited("tracking-shares:" + (request.client.host if request.client else "unknown"), 60, 60)
+    incident = tracked(db, code)
+    shares = db.scalars(active_tracking_shares(incident.id).order_by(TrackingShare.created_at.desc()))
+    return [tracking_share_metadata(share) for share in shares]
+
+
+@router.post("/public/track/{code}/shares", status_code=201)
+def create_tracking_share(code: str, request: Request, response: Response, db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    limited("tracking-share-create:" + (request.client.host if request.client else "unknown"), 20, 3600)
+    incident = tracked(db, code, lock=True)
+    if len(db.scalars(active_tracking_shares(incident.id).limit(5)).all()) >= 5:
+        raise HTTPException(409, "Revoke an existing link before creating another")
+    token = secrets.token_urlsafe(32)
+    share = TrackingShare(incident_id=incident.id, token_hash=digest(token), expires_at=now() + timedelta(hours=24))
+    db.add(share)
+    db.flush()
+    record(db, "tracking.share_created", incident, share_id=share.id)
+    result = {**tracking_share_metadata(share), "token": token}
+    db.commit()
+    return result
+
+
+@router.delete("/public/track/{code}/shares/{share_id}")
+def revoke_tracking_share(code: str, share_id: UUID, request: Request, db=Depends(get_db)):
+    limited("tracking-share-revoke:" + (request.client.host if request.client else "unknown"), 30, 3600)
+    incident = tracked(db, code, lock=True)
+    share = db.scalar(select(TrackingShare).where(
+        TrackingShare.id == str(share_id), TrackingShare.incident_id == incident.id,
+    ))
+    if not share:
+        raise HTTPException(404, "Share not found")
+    if share.revoked_at is None:
+        share.revoked_at = now()
+        record(db, "tracking.share_revoked", incident, share_id=share.id)
+        db.commit()
+    return {"status": "revoked"}
+
+
+class SharedTrackingRequest(BaseModel):
+    token: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+@router.post("/public/shared-tracking")
+def shared_tracking(data: SharedTrackingRequest, request: Request, response: Response, db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    limited("shared-tracking:" + (request.client.host if request.client else "unknown"), 60, 60)
+    incident = db.scalar(select(Incident).join(TrackingShare).where(
+        TrackingShare.token_hash == digest(data.token),
+        TrackingShare.revoked_at.is_(None),
+        TrackingShare.expires_at > now(),
+    ))
+    if not incident:
+        raise HTTPException(404, "This status link is unavailable")
+    return {"case_id": incident.case_id, "status": incident.status}
 
 
 @router.post("/public/track/{code}/notes")
 def add_note(code: str, data: Note, request: Request, db=Depends(get_db)):
     limited("note:" + request.client.host, 20, 3600)
-    i = tracked(db, code)
+    i = tracked(db, code, lock=True)
     if i.status in ("closed", "duplicate"):
         raise HTTPException(409, "This incident no longer accepts updates")
     db.add(Report(incident_id=i.id, text=data.text))
@@ -596,52 +1045,112 @@ def add_note(code: str, data: Note, request: Request, db=Depends(get_db)):
     return {"message": "Update received"}
 
 
+@router.post("/public/track/{code}/meeting-location")
+def update_meeting_location(code: str, data: MeetingLocationUpdate, request: Request, db=Depends(get_db)):
+    limited("meeting-location:" + (request.client.host if request.client else "unknown"), 20, 3600)
+    incident = tracked(db, code, lock=True)
+    key = str(data.request_key)
+    previous = db.scalar(select(ReporterMeetingLocation).where(
+        ReporterMeetingLocation.incident_id == incident.id, ReporterMeetingLocation.request_key == key,
+    ))
+    location = (data.landmark, data.latitude, data.longitude)
+    if previous:
+        if (previous.landmark, previous.latitude, previous.longitude) != location:
+            raise HTTPException(409, "This update key has already been used for another location")
+        return {"status": "received"}
+    if incident.status in ("closed", "resolved", "rejected", "duplicate"):
+        raise HTTPException(409, "This incident no longer accepts location updates")
+    db.add(ReporterMeetingLocation(
+        incident_id=incident.id, request_key=key, landmark=data.landmark,
+        latitude=data.latitude, longitude=data.longitude,
+    ))
+    record(db, "reporter.meeting_location_received", incident)
+    db.commit()
+    return {"status": "received"}
+
+
+CANCELLATION_EVENTS = ("incident.cancellation_requested", "incident.cancellation_accepted", "incident.cancellation_declined")
+
+
+def latest_cancellation_event(db, incident_id: str):
+    return db.scalar(select(Event.kind).where(
+        Event.incident_id == incident_id, Event.kind.in_(CANCELLATION_EVENTS)
+    ).order_by(Event.id.desc()).limit(1))
+
+
+@router.post("/public/track/{code}/cancellation-request")
+def request_cancellation(code: str, data: Note, request: Request, db=Depends(get_db)):
+    limited("cancellation:" + (request.client.host if request.client else "unknown"), 20, 3600)
+    incident = tracked(db, code, lock=True)
+    if len(data.text.strip()) < 3:
+        raise HTTPException(422, "Enter a cancellation reason")
+    if incident.status in ("closed", "resolved", "rejected", "duplicate"):
+        raise HTTPException(409, "This incident no longer accepts cancellation requests")
+    if latest_cancellation_event(db, incident.id) != CANCELLATION_EVENTS[0]:
+        record(db, CANCELLATION_EVENTS[0], incident, note=data.text.strip())
+        db.commit()
+    return {"status": "pending_review"}
+
+
+class CancellationReview(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    decision: Literal["accept", "decline"]
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+@router.post("/incidents/{id}/cancellation-review")
+def review_cancellation(id: str, data: CancellationReview, user=Depends(roles(*OPS)), db=Depends(get_db)):
+    incident = get_incident(db, id, user, True)
+    if latest_cancellation_event(db, incident.id) != CANCELLATION_EVENTS[0]:
+        raise HTTPException(409, "There is no pending cancellation request")
+    if data.decision == "accept":
+        if incident.status not in ("reported", "submitted", "pending_verification", "verified"):
+            raise HTTPException(409, "Review the operational incident before accepting cancellation")
+        if db.scalar(select(Mission.id).where(Mission.incident_id == incident.id,
+                Mission.status.not_in(("completed", "cancelled"))).limit(1)) or db.scalar(
+            select(Referral.id).where(Referral.incident_id == incident.id,
+                Referral.status.in_(("pending", "accepted", "arrived"))).limit(1)):
+            raise HTTPException(409, "Resolve all active missions and referrals before accepting cancellation")
+        previous = incident.status
+        incident.status = "rejected"
+        db.add(IncidentStatusHistory(incident_id=incident.id, previous_status=previous,
+            new_status=incident.status, actor_id=user.id, notes=data.reason))
+    event = CANCELLATION_EVENTS[1] if data.decision == "accept" else CANCELLATION_EVENTS[2]
+    record(db, event, incident, user, note=data.reason)
+    db.commit()
+    return {"status": incident.status}
+
+
 @router.get("/incidents")
 def incidents(
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     status: str | None = None,
     hospital_id: str | None = None,
+    pending_cancellation: bool = False,
     user=Depends(roles(*STAFF)),
     db=Depends(get_db),
 ):
     q = select(Incident)
     target_hosp = hospital_id or user.hospital_id
     if user.role == "responder":
-        conditions = [Mission.responder_id == user.id]
-        if target_hosp:
-            conditions.append(Incident.hospital_id == target_hosp)
-        q = q.outerjoin(Mission, Mission.incident_id == Incident.id).where(or_(*conditions))
+        q = q.where(Incident.id.in_(
+            select(Mission.incident_id).where(Mission.responder_id == user.id)
+        ))
     elif user.role == "hospital":
-        if target_hosp:
-            q = q.where(
-                or_(
-                    Incident.hospital_id == target_hosp,
-                    Incident.id.in_(
-                        select(Referral.incident_id)
-                        .join(Capacity)
-                        .join(Department)
-                        .where(Department.hospital_id == target_hosp)
-                    ),
-                )
-            )
-        else:
-            q = q.where(
-                Incident.id.in_(
-                    select(Referral.incident_id)
-                    .join(Capacity)
-                    .join(Department)
-                    .join(Hospital)
-                    .where(Hospital.organization_id == user.organization_id)
-                )
-            )
+        allowed_hospitals = hospital_scope(user, hospital_id)
+        q = q.where(or_(
+            Incident.hospital_id.in_(allowed_hospitals),
+            Incident.id.in_(select(Referral.incident_id).join(Capacity).join(Department)
+                            .where(Department.hospital_id.in_(allowed_hospitals))),
+        ))
     elif user.role != "admin":
-        conds = [Incident.organization_id == user.organization_id]
+        organization_scope = Incident.organization_id == user.organization_id
         if user.role == "operator":
-            conds.append(Incident.organization_id.is_(None))
+            organization_scope = or_(organization_scope, Incident.organization_id.is_(None))
+        q = q.where(organization_scope)
         if target_hosp:
-            conds.append(Incident.hospital_id == target_hosp)
-        q = q.where(or_(*conds))
+            q = q.where(Incident.hospital_id == target_hosp)
     elif hospital_id:
         q = q.where(
             or_(
@@ -654,6 +1163,14 @@ def incidents(
                 ),
             )
         )
+    if pending_cancellation:
+        if user.role not in OPS:
+            raise HTTPException(403, "Cancellation review requires dispatch access")
+        latest = select(Event.kind).where(
+            Event.incident_id == Incident.id, Event.kind.in_(CANCELLATION_EVENTS)
+        ).order_by(Event.id.desc()).limit(1).scalar_subquery()
+        q = q.where(latest == CANCELLATION_EVENTS[0],
+                    Incident.status.not_in(("closed", "resolved", "rejected", "duplicate")))
     if status:
         q = q.where(Incident.status == status)
     count = db.scalar(select(func.count()).select_from(q.subquery()))
@@ -673,19 +1190,37 @@ def incidents(
 
 
 @router.get("/incidents/{id}")
-def detail(id: str, user=Depends(roles(*STAFF)), db=Depends(get_db)):
+def detail(id: str, response: Response, user=Depends(roles(*STAFF)), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
     i = get_incident(db, id, user)
-    m = db.scalar(
+    mission_query = (
         select(Mission)
         .where(Mission.incident_id == i.id)
         .order_by(
             case((Mission.status.in_(["cancelled", "completed"]), 1), else_=0),
             Mission.created_at.desc(),
+            Mission.id.desc(),
         )
     )
-    mission_data = serialize_mission_details(db, m) if m else None
+    if user.role == "responder":
+        mission_query = mission_query.where(Mission.responder_id == user.id)
+    if user.role in OPS:
+        active_missions = [
+            serialize_mission_details(db, mission)
+            for mission in db.scalars(mission_query.where(Mission.status.not_in(("cancelled", "completed"))))
+        ]
+    else:
+        active_missions = []
+    if active_missions:
+        mission_data = active_missions[0]
+    elif user.role == "hospital":
+        mission_data = None
+    else:
+        mission = db.scalar(mission_query.limit(1))
+        mission_data = serialize_mission_details(db, mission) if mission else None
 
-    ref = db.scalar(select(Referral).where(Referral.incident_id == i.id).order_by(Referral.created_at.desc()))
+    referral_query = scoped_referrals(select(Referral).where(Referral.incident_id == i.id), user)
+    ref = db.scalar(referral_query.order_by(Referral.created_at.desc(), Referral.id.desc()).limit(1))
     ref_data = None
     if ref:
         cap = db.get(Capacity, ref.capacity_id) if ref.capacity_id else None
@@ -701,14 +1236,51 @@ def detail(id: str, user=Depends(roles(*STAFF)), db=Depends(get_db)):
             "hospital_longitude": hosp.longitude if hosp else None,
         }
 
+    dispatch_history = []
+    meeting_location = None
+    shared_contacts = None
+    if user.role in OPS:
+        if i.status not in CONTACT_SHARING_TERMINAL_STATES and (user.role == "admin" or (i.organization_id and i.organization_id == user.organization_id)):
+            shared_contacts = incident_contact_share_data(db, i.id)
+        latest_location = db.scalar(select(ReporterMeetingLocation).where(
+            ReporterMeetingLocation.incident_id == i.id,
+        ).order_by(ReporterMeetingLocation.created_at.desc(), ReporterMeetingLocation.id.desc()).limit(1))
+        if latest_location:
+            meeting_location = {
+                field: getattr(latest_location, field)
+                for field in ("landmark", "latitude", "longitude", "created_at")
+            }
+        dispatch_history = [
+            {
+                "id": mission.id,
+                "registration": registration,
+                "status": mission.status,
+                "dispatched_at": mission.dispatched_at or mission.created_at,
+                "cancelled_at": mission.cancelled_at,
+                "cancel_reason": mission.cancel_reason,
+            }
+            for mission, registration in db.execute(
+                select(Mission, Ambulance.registration)
+                .join(Ambulance, Ambulance.id == Mission.ambulance_id)
+                .where(Mission.incident_id == i.id)
+                .order_by(Mission.created_at.desc(), Mission.id.desc())
+            )
+        ]
+
     return {
         **serial(i),
+        "triage_summary": {} if user.role in ("hospital", "responder") else i.triage_summary,
         "mission": mission_data,
+        "active_missions": active_missions,
+        "dispatch_history": dispatch_history,
+        "reporter_meeting_location": meeting_location,
+        "shared_emergency_contacts": shared_contacts,
+        "tracking_updates": published_tracking_updates(db, i.id) if user.role in OPS else [],
         "referral": ref_data,
         "reports": [
-            serial(r) for r in db.scalars(select(Report).where(Report.incident_id == id).order_by(Report.created_at))
+            serial(r) for r in db.scalars(select(Report).where(Report.incident_id == i.id).order_by(Report.created_at))
         ],
-        "events": [serial(e) for e in db.scalars(select(Event).where(Event.incident_id == id).order_by(Event.id))],
+        "events": [serial(e) for e in incident_events(db, i.id, user)],
     }
 
 
@@ -760,10 +1332,41 @@ class StatusUpdate(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+TERMINAL_PATIENT_OUTCOMES = ("handed_over", "no_transport_required")
+
+
+def require_incident_ready_to_close(db, incident: Incident):
+    completed = db.scalar(
+        select(Mission.id).where(Mission.incident_id == incident.id, Mission.status == "completed").limit(1)
+    )
+    non_transport_only = db.scalar(select(Patient.id).where(
+        Patient.incident_id == incident.id, Patient.arrival_status == "no_transport_required",
+        Patient.non_transport_recorded_at.is_not(None),
+    ).limit(1)) and not db.scalar(select(Patient.id).where(
+        Patient.incident_id == incident.id, Patient.arrival_status != "no_transport_required",
+    ).limit(1))
+    if not completed or (incident.status != "handover" and not non_transport_only):
+        raise HTTPException(409, "Complete the mission and document its patient outcomes before closure")
+    if db.scalar(select(Mission.id).where(
+        Mission.incident_id == incident.id, Mission.status.not_in(("cancelled", "completed"))
+    ).limit(1)):
+        raise HTTPException(409, "Complete or cancel all remaining missions before closure")
+    if db.scalar(select(Patient.id).where(
+        Patient.incident_id == incident.id, Patient.arrival_status.not_in(TERMINAL_PATIENT_OUTCOMES)
+    ).limit(1)):
+        raise HTTPException(409, "Record handover or a documented non-transport outcome for every patient before closure")
+    if db.scalar(select(Referral.id).where(
+        Referral.incident_id == incident.id, Referral.status.in_(("pending", "accepted", "arrived"))
+    ).limit(1)):
+        raise HTTPException(409, "Resolve all open hospital referrals before closure")
+
+
 @router.post("/incidents/{id}/status")
 def update_status(id: str, data: StatusUpdate, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user, True)
     old_status = i.status
+    if data.status == "closed":
+        require_incident_ready_to_close(db, i)
     if data.status in ("rejected", "duplicate") and not data.note.strip():
         raise HTTPException(422, "A mandatory reason note is required when rejecting or marking duplicate")
     i.status = data.status
@@ -831,20 +1434,39 @@ def duplicate(id: str, data: Duplicate, user=Depends(roles(*OPS)), db=Depends(ge
 @router.post("/incidents/{id}/dispatch", status_code=201)
 def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user, True)
-    if i.status not in ("reported", "verified", "active"):
+    if i.status not in ("reported", "verified", "active") and not (i.status == "dispatched" and data.patient_ids):
         raise HTTPException(409, "Verify or activate the incident before dispatch")
     a = db.scalar(select(Ambulance).where(Ambulance.id == data.ambulance_id).with_for_update())
     r = db.scalar(select(User).where(User.id == data.responder_id).with_for_update())
     if not a or not a.active or not r or r.role != "responder" or r.suspended or not r.verified:
         raise HTTPException(422, "Select an active ambulance and verified responder")
-    if a.organization_id and i.organization_id and a.organization_id != i.organization_id:
-        raise HTTPException(404, "Resource not found")
+    organization_id = i.organization_id or user.organization_id
+    if not organization_id or a.organization_id != organization_id or r.organization_id != organization_id:
+        raise HTTPException(404, "Resource not found in incident organization")
+    require_pilot_dispatch_coverage(db, i, organization_id)
     if db.scalar(
         select(Mission.id).where(
             ~Mission.status.in_(["completed", "cancelled"]), or_(Mission.ambulance_id == a.id, Mission.responder_id == r.id)
         )
     ):
         raise HTTPException(409, "A selected resource is already assigned")
+    check_shift_assignment(db, a, r)
+    patients = []
+    if data.patient_ids:
+        patient_ids = set(data.patient_ids)
+        if len(patient_ids) > a.patient_capacity:
+            raise HTTPException(409, "Selected patients exceed ambulance capacity")
+        patients = db.scalars(select(Patient).where(
+            Patient.id.in_(patient_ids), Patient.incident_id == i.id
+        ).with_for_update()).all()
+        if len(patients) != len(patient_ids):
+            raise HTTPException(404, "Patient not found in this incident")
+        for patient in patients:
+            previous = db.get(Mission, patient.mission_id) if patient.mission_id else None
+            if patient.arrival_status in TERMINAL_PATIENT_OUTCOMES:
+                raise HTTPException(409, "A selected patient already has a final outcome")
+            if previous and previous.status != "cancelled":
+                raise HTTPException(409, "A selected patient already has a transport assignment")
     m = Mission(
         incident_id=i.id,
         ambulance_id=a.id,
@@ -886,8 +1508,7 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
     # Calculate route if both points known
     if origin and destination:
         try:
-            from .optimization.dijkstra import calculate_shortest_road_route
-            route_res = asyncio.run(calculate_shortest_road_route(origin, destination))
+            route_res = asyncio.run(RoutingService().get_directions(origin, destination))
             m.decision_eta_seconds = int(route_res.duration_seconds) if route_res.duration_seconds is not None else None
             m.decision_distance_meters = float(route_res.distance_meters)
             m.decision_route_polyline = json.dumps(route_res.polyline)
@@ -897,6 +1518,8 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
 
     db.add(m)
     db.flush()
+    for patient in patients:
+        patient.mission_id = m.id
 
     if origin and destination and m.decision_distance_meters is not None:
         eta_rec = ETAPredictionRecord(
@@ -915,15 +1538,92 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
         )
         db.add(eta_rec)
 
-    i.status = "dispatched"
+    if i.status != "active":
+        i.status = "dispatched"
+    enqueue_mission_notification(db, m, "assignment")
     record(db, "mission.assigned", i, user, mission_id=m.id)
     db.commit()
     return serialize_mission_details(db, m)
 
 
+def mission_referrals(db, mission, patient_ids):
+    query = select(Referral).where(Referral.incident_id == mission.incident_id)
+    if patient_ids:
+        query = query.join(Patient, Patient.referral_id == Referral.id).where(
+            Patient.id.in_(patient_ids), Referral.patient_id == Patient.id,
+        )
+    else:
+        # Legacy incident-level referrals are only attributable to a single active mission.
+        other_active = db.scalar(select(Mission.id).where(
+            Mission.incident_id == mission.incident_id, Mission.id != mission.id,
+            Mission.status.not_in(("completed", "cancelled")),
+        ).limit(1))
+        if other_active or mission.status in ("cancelled", "completed"):
+            return []
+        query = query.where(Referral.patient_id.is_(None)).limit(1)
+    return db.scalars(query.order_by(Referral.created_at.desc(), Referral.id)).all()
+
+
+def verified_emergency_entrance(hospital):
+    if (hospital.verification_status.lower() == "approved" and hospital.emergency_access_verified_at
+            and hospital.entrance_latitude is not None and hospital.entrance_longitude is not None):
+        return hospital.entrance_latitude, hospital.entrance_longitude
+    return None
+
+
+def mission_hospital_destination(db, mission, referral):
+    import urllib.parse
+
+    capacity = db.get(Capacity, referral.capacity_id)
+    department = db.get(Department, capacity.department_id) if capacity else None
+    hospital = db.get(Hospital, department.hospital_id) if department else None
+    if not hospital:
+        return None
+
+    destination = None
+    reservation = db.scalar(select(Reservation).where(Reservation.referral_id == referral.id))
+    expired = reservation and reservation.expires_at and reservation.expires_at <= now()
+    verified_entrance = verified_emergency_entrance(hospital)
+    if mission.status not in ("completed", "cancelled") and referral.status in ("accepted", "arrived") and not expired:
+        if verified_entrance:
+            destination = f"{verified_entrance[0]},{verified_entrance[1]}"
+        elif hospital.latitude is not None and hospital.longitude is not None:
+            destination = f"{hospital.latitude},{hospital.longitude}"
+        elif hospital.address:
+            destination = urllib.parse.quote(hospital.address, safe="")
+
+    patient = db.get(Patient, referral.patient_id) if referral.patient_id else None
+    return {
+        "referral_id": referral.id, "patient_id": referral.patient_id,
+        "patient_name": patient.name if patient else None, "referral_status": referral.status,
+        "referral_notes": referral.notes,
+        "reservation_expires_at": reservation.expires_at if reservation else None,
+        "reservation_deadline_passed": bool(expired),
+        "hospital_nav_url": f"https://www.google.com/maps/dir/?api=1&destination={destination}" if destination else None,
+        "hospital": {
+            "id": hospital.id, "name": hospital.name, "hospital_type": hospital.hospital_type,
+            "address": hospital.address, "city": hospital.city, "emergency_phone": hospital.emergency_phone,
+            "latitude": hospital.latitude, "longitude": hospital.longitude,
+            "entrance_latitude": hospital.entrance_latitude if verified_entrance else None,
+            "entrance_longitude": hospital.entrance_longitude if verified_entrance else None,
+            "ambulance_access_instructions": hospital.ambulance_access_instructions,
+            "emergency_access_verified_at": hospital.emergency_access_verified_at,
+            "operating_status": hospital.operating_status, "department_name": department.name,
+        },
+    }
+
+
 def serialize_mission_details(db, m: Mission) -> dict:
     import urllib.parse
+    from .telemetry import STALE_TELEMETRY_THRESHOLD_SECONDS, location_age_seconds
+
     data = serial(m)
+    age = location_age_seconds(m.location_at)
+    data["gps_status"] = (
+        "unavailable" if age is None or m.latitude is None or m.longitude is None
+        else "stale" if age > STALE_TELEMETRY_THRESHOLD_SECONDS
+        else "recent"
+    )
     inc = db.get(Incident, m.incident_id)
     if inc:
         data["case_id"] = inc.case_id or inc.id[:8].upper()
@@ -964,6 +1664,14 @@ def serialize_mission_details(db, m: Mission) -> dict:
         if not data.get("driver_phone"):
             data["driver_phone"] = resp_user.phone
 
+    patients = db.scalars(select(Patient).where(Patient.mission_id == m.id)).all()
+    data["assigned_patient_ids"] = [patient.id for patient in patients]
+    data["can_complete_without_transport"] = bool(
+        m.status == "on_scene" and patients and all(
+            patient.arrival_status == "no_transport_required" and patient.non_transport_recorded_at
+            for patient in patients
+        )
+    )
     data["decision_eta_seconds"] = m.decision_eta_seconds
     data["decision_distance_meters"] = m.decision_distance_meters
     polyline = []
@@ -985,49 +1693,148 @@ def serialize_mission_details(db, m: Mission) -> dict:
     else:
         data["eta_label"] = "ETA unavailable"
 
-    referral = db.scalar(
-        select(Referral)
-        .where(Referral.incident_id == m.incident_id)
-        .order_by(Referral.created_at.desc())
-    )
-    if referral:
-        data["referral_id"] = referral.id
-        data["referral_status"] = referral.status
-        data["referral_priority"] = referral.priority
-        data["referral_eta_minutes"] = referral.eta_minutes
-        data["referral_notes"] = referral.notes
-        cap = db.get(Capacity, referral.capacity_id) if referral.capacity_id else None
-        dept = db.get(Department, cap.department_id) if cap else None
-        hosp = db.get(Hospital, dept.hospital_id) if dept else None
-        if hosp:
-            data["hospital"] = {
-                "id": hosp.id,
-                "name": hosp.name,
-                "hospital_type": hosp.hospital_type,
-                "address": hosp.address,
-                "city": hosp.city,
-                "emergency_phone": hosp.emergency_phone,
-                "latitude": hosp.latitude,
-                "longitude": hosp.longitude,
-                "operating_status": hosp.operating_status,
-                "department_name": dept.name if dept else "Emergency Department",
-            }
-            if hosp.latitude is not None and hosp.longitude is not None:
-                data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={hosp.latitude},{hosp.longitude}"
-            elif hosp.address:
-                data["hospital_nav_url"] = f"https://www.google.com/maps/dir/?api=1&destination={urllib.parse.quote(hosp.address)}"
-            else:
-                data["hospital_nav_url"] = None
-        else:
-            data["hospital"] = None
-            data["hospital_nav_url"] = None
-    else:
-        data["hospital"] = None
-        data["hospital_nav_url"] = None
-        data["referral_id"] = None
-        data["referral_status"] = None
+    transport_patient_ids = [patient.id for patient in patients if patient.arrival_status != "no_transport_required"]
+    referrals = mission_referrals(db, m, transport_patient_ids) if transport_patient_ids or not patients else []
+    destinations = [result for referral in referrals if (result := mission_hospital_destination(db, m, referral))]
+    data["hospital_destinations"] = destinations
+    data.update(hospital=None, hospital_nav_url=None, referral_id=None, referral_status=None)
+    if len(destinations) == 1:
+        selected = destinations[0]
+        referral = next(item for item in referrals if item.id == selected["referral_id"])
+        data.update(
+            hospital=selected["hospital"], hospital_nav_url=selected["hospital_nav_url"],
+            referral_id=referral.id, referral_status=referral.status, referral_priority=referral.priority,
+            referral_eta_minutes=referral.eta_minutes, referral_notes=referral.notes,
+        )
 
     return data
+
+
+def hospital_reservation_alerts(db, user, current_time):
+    replacement = aliased(Referral)
+    affected_patient = aliased(Patient)
+    same_patient = replacement.patient_id.is_not_distinct_from(Referral.patient_id)
+    later = or_(replacement.created_at > Referral.created_at,
+                and_(replacement.created_at == Referral.created_at, replacement.id > Referral.id))
+    related_replacements = select(replacement.id).where(
+        replacement.incident_id == Referral.incident_id, same_patient, later,
+    )
+    superseded = related_replacements.where(
+        replacement.status.in_(("accepted", "arrived", "handed_over", "expired", "cancelled")),
+    ).exists()
+    pending = related_replacements.where(replacement.status == "pending").exists()
+    transporting = select(Mission.id).outerjoin(Patient, Patient.mission_id == Mission.id).where(
+        Mission.incident_id == Incident.id, Mission.status == "transporting",
+        or_(Referral.patient_id.is_(None), Patient.id == Referral.patient_id),
+    ).correlate(Incident, Referral).exists()
+    since = func.coalesce(Reservation.released_at, Reservation.expires_at, Referral.created_at)
+    query = (
+        select(Incident.id, Incident.case_id, Referral.id, Reservation.status, Hospital.name, affected_patient.name,
+               since.label("since"), pending.label("pending"), transporting.label("transporting"))
+        .join(Referral, Referral.incident_id == Incident.id)
+        .join(Reservation, Reservation.referral_id == Referral.id)
+        .outerjoin(affected_patient, affected_patient.id == Referral.patient_id)
+        .join(Capacity, Capacity.id == Referral.capacity_id)
+        .join(Department, Department.id == Capacity.department_id)
+        .join(Hospital, Hospital.id == Department.hospital_id)
+        .where(
+            Incident.status.not_in(("closed", "resolved", "duplicate", "cancelled")),
+            or_(
+                Reservation.status.in_(("expired", "cancelled")),
+                and_(Referral.status == "accepted", Reservation.status == "reserved",
+                     Reservation.expires_at <= current_time),
+            ),
+            ~superseded,
+        )
+        .order_by(transporting.desc(), since, Referral.id)
+        .limit(25)
+    )
+    if user.role != "admin":
+        query = query.where(Incident.organization_id == user.organization_id)
+    return [{
+        "incident_id": incident_id, "case_id": case_id or incident_id[:8].upper(),
+        "referral_id": referral_id,
+        "kind": "reservation_cancelled" if status == "cancelled" else "reservation_expired",
+        "recipient": recipient, "patient_name": patient_name, "waiting_since": timestamp.isoformat(),
+        "replacement_pending": replacement_pending, "transport_in_progress": transport_in_progress,
+    } for incident_id, case_id, referral_id, status, recipient, patient_name, timestamp, replacement_pending, transport_in_progress
+        in db.execute(query)]
+
+
+def stale_gps_alerts(db, user, current_time):
+    from .telemetry import STALE_TELEMETRY_THRESHOLD_SECONDS
+
+    delayed_before = current_time - timedelta(seconds=STALE_TELEMETRY_THRESHOLD_SECONDS)
+    query = (
+        select(Incident.id, Incident.case_id, Mission.id, Ambulance.registration, Mission.location_at, Mission.status)
+        .join(Mission, Mission.incident_id == Incident.id)
+        .join(Ambulance, Ambulance.id == Mission.ambulance_id)
+        .where(
+            Mission.status.in_(("en_route", "transporting")),
+            Mission.telemetry_consent.is_(True),
+            Mission.latitude.is_not(None),
+            Mission.longitude.is_not(None),
+            Mission.location_at < delayed_before,
+            Incident.status.not_in(("closed", "resolved", "rejected", "duplicate")),
+            or_(Incident.case_id.is_(None), ~Incident.case_id.startswith("DEMO-")),
+        )
+        .order_by(Mission.location_at, Mission.id)
+        .limit(25)
+    )
+    if user.role != "admin":
+        query = query.where(Incident.organization_id == user.organization_id)
+    return [{
+        "incident_id": incident_id,
+        "case_id": case_id or incident_id[:8].upper(),
+        "mission_id": mission_id,
+        "kind": "gps_delayed",
+        "recipient": registration,
+        "waiting_since": last_fix.isoformat(),
+        "transport_in_progress": status == "transporting",
+    } for incident_id, case_id, mission_id, registration, last_fix, status in db.execute(query)]
+
+
+@router.get("/operations/acknowledgements")
+def overdue_acknowledgements(user=Depends(roles(*OPS)), db=Depends(get_db)):
+    config = settings()
+    current_time = now()
+    crew_since = func.coalesce(Mission.dispatched_at, Mission.created_at)
+    referral_since = func.coalesce(Referral.referred_at, Referral.created_at)
+    crew = (
+        select(Incident.id, Incident.case_id, crew_since.label("since"), Ambulance.registration)
+        .join(Mission, Mission.incident_id == Incident.id)
+        .join(Ambulance, Ambulance.id == Mission.ambulance_id)
+        .where(
+            Mission.status == "assigned",
+            crew_since <= current_time - timedelta(minutes=config.crew_acknowledgement_minutes),
+        )
+    )
+    hospital = (
+        select(Incident.id, Incident.case_id, referral_since.label("since"), Hospital.name)
+        .join(Referral, Referral.incident_id == Incident.id)
+        .join(Capacity, Capacity.id == Referral.capacity_id)
+        .join(Department, Department.id == Capacity.department_id)
+        .join(Hospital, Hospital.id == Department.hospital_id)
+        .where(
+            Referral.status == "pending",
+            Incident.status.not_in(("closed", "duplicate")),
+            referral_since <= current_time - timedelta(minutes=config.referral_acknowledgement_minutes),
+        )
+    )
+    alerts = hospital_reservation_alerts(db, user, current_time)
+    alerts.extend(stale_gps_alerts(db, user, current_time))
+    for kind, query in (("crew", crew), ("hospital", hospital)):
+        if user.role != "admin":
+            query = query.where(Incident.organization_id == user.organization_id)
+        for incident_id, case_id, since, recipient in db.execute(query.order_by("since").limit(25)):
+            alerts.append({
+                "incident_id": incident_id,
+                "case_id": case_id or incident_id[:8].upper(),
+                "kind": kind,
+                "recipient": recipient,
+                "waiting_since": since.isoformat(),
+            })
+    return alerts
 
 
 @router.get("/missions")
@@ -1041,15 +1848,11 @@ def missions(
     q = select(Mission).join(Incident)
     target_hosp = hospital_id or user.hospital_id
     if user.role == "responder":
-        conditions = [Mission.responder_id == user.id]
-        if target_hosp:
-            conditions.append(Incident.hospital_id == target_hosp)
-        q = q.where(or_(*conditions))
+        q = q.where(Mission.responder_id == user.id)
     elif user.role != "admin":
-        conds = [Incident.organization_id == user.organization_id]
+        q = q.where(Incident.organization_id == user.organization_id)
         if target_hosp:
-            conds.append(Incident.hospital_id == target_hosp)
-        q = q.where(or_(*conds))
+            q = q.where(Incident.hospital_id == target_hosp)
     elif hospital_id:
         q = q.where(Incident.hospital_id == hospital_id)
     return [serialize_mission_details(db, m) for m in db.scalars(q.order_by(Mission.created_at.desc()).offset(offset).limit(limit))]
@@ -1066,7 +1869,18 @@ def get_mission(
         raise HTTPException(404, "Mission not found")
     if user.role == "responder" and m.responder_id != user.id:
         raise HTTPException(403, "Access forbidden to this mission")
+    get_incident(db, m.incident_id, user)
     return serialize_mission_details(db, m)
+
+
+def mission_progress_receipt(mission: Mission, receipt: MissionUpdateReceipt) -> dict:
+    return {
+        **serial(mission),
+        "update_receipt": {
+            **serial(receipt),
+            "applied_at": receipt.applied_at.astimezone(timezone.utc).isoformat(),
+        },
+    }
 
 
 @router.post("/missions/{id}/progress")
@@ -1078,16 +1892,50 @@ def progress(id: str, data: Progress, user=Depends(roles("responder", "operator"
     i = get_incident(db, m.incident_id, user, True)
     m = db.scalar(select(Mission).where(Mission.id == id).with_for_update().execution_options(populate_existing=True))
     order = ["assigned", "acknowledged", "en_route", "on_scene", "transporting", "handover", "completed"]
-    if m.status == "completed" or order.index(data.status) != order.index(m.status) + 1:
+    if not m or (user.role == "responder" and m.responder_id != user.id):
+        raise HTTPException(404, "Mission not found")
+    update_id = str(data.client_update_id) if data.client_update_id else None
+    receipt = None
+    if update_id:
+        if user.role != "responder":
+            raise HTTPException(403, "Queued progress is only available to the assigned responder")
+        receipt = db.get(MissionUpdateReceipt, (id, update_id))
+        if receipt:
+            if (receipt.responder_id != user.id or receipt.expected_status != data.expected_status
+                    or receipt.applied_status != data.status):
+                raise HTTPException(409, "This queued update ID belongs to a different progress update")
+            return mission_progress_receipt(m, receipt)
+    if data.expected_status is not None:
+        if order.index(data.status) != order.index(data.expected_status) + 1:
+            raise HTTPException(409, "Invalid mission transition")
+        if not update_id and m.status == data.status:
+            return serial(m)
+        if m.status != data.expected_status:
+            raise HTTPException(409, "Mission changed. Refresh before sending another update.")
+    if m.status not in order or order.index(data.status) != order.index(m.status) + 1:
         raise HTTPException(409, "Invalid mission transition")
     if data.status in ("transporting", "handover", "completed"):
-        referral = db.scalar(
-            select(Referral).where(Referral.incident_id == i.id, Referral.status.in_(["accepted", "handed_over"]))
-        )
-        if not referral:
-            raise HTTPException(409, "An accepted hospital referral is required")
-        if data.status == "completed" and referral.status != "handed_over":
-            raise HTTPException(409, "Hospital must confirm patient handover first")
+        referral_statuses = ("handed_over",) if data.status == "completed" else ("accepted", "arrived", "handed_over")
+        expired_reservation = select(Reservation.id).where(
+            Reservation.referral_id == Referral.id, Reservation.status == "reserved",
+            Reservation.expires_at <= now(),
+        ).exists()
+        referral_valid = (Referral.status.in_(referral_statuses), ~expired_reservation)
+        assigned = db.scalars(select(Patient).where(Patient.mission_id == m.id)).all()
+        patient_ids = {patient.id for patient in assigned if patient.arrival_status != "no_transport_required"}
+        if assigned and not patient_ids:
+            raise HTTPException(409, "Complete this mission without transport")
+        if patient_ids:
+            covered = set(db.scalars(select(Patient.id).join(Referral, Patient.referral_id == Referral.id).where(
+                Patient.id.in_(patient_ids), Referral.patient_id == Patient.id, *referral_valid,
+            )))
+            if covered != patient_ids:
+                raise HTTPException(409, "Confirm the required hospital status for every patient assigned to this mission")
+        elif not db.scalar(select(Referral.id).where(
+            Referral.incident_id == i.id, Referral.patient_id.is_(None), *referral_valid,
+        ).limit(1)):
+            message = "Hospital must confirm patient handover first" if data.status == "completed" else "An active accepted hospital referral is required"
+            raise HTTPException(409, message)
     m.status = data.status
     if data.status == "on_scene":
         m.arrived_at = now()
@@ -1109,7 +1957,15 @@ def progress(id: str, data: Progress, user=Depends(roles("responder", "operator"
     if data.status == "handover":
         i.status = "handover"
     record(db, "mission." + data.status, i, user, note=data.note, mission_id=m.id)
+    if update_id:
+        receipt = MissionUpdateReceipt(
+            mission_id=id, client_update_id=update_id, responder_id=user.id,
+            expected_status=data.expected_status, applied_status=data.status,
+        )
+        db.add(receipt)
     db.commit()
+    if receipt:
+        return mission_progress_receipt(m, receipt)
     return serial(m)
 
 
@@ -1118,7 +1974,8 @@ def location(id: str, data: Location, user=Depends(roles("responder", "operator"
     m = db.scalar(select(Mission).where(Mission.id == id).with_for_update())
     if not m or (user.role == "responder" and m.responder_id != user.id):
         raise HTTPException(404, "Mission not found")
-    if m.status == "completed" or data.latitude is None:
+    get_incident(db, m.incident_id, user)
+    if m.status in ("completed", "cancelled") or data.latitude is None:
         raise HTTPException(409, "An active mission and coordinates are required")
     from app.telemetry import TelemetryInput, ingest_mission_telemetry
     t_in = TelemetryInput(latitude=data.latitude, longitude=data.longitude)
@@ -1132,17 +1989,22 @@ def location(id: str, data: Location, user=Depends(roles("responder", "operator"
 def telemetry(
     id: str,
     data: dict,
+    background_tasks: BackgroundTasks,
     user=Depends(roles("responder", "operator", "admin")),
     db=Depends(get_db),
 ):
     m = db.scalar(select(Mission).where(Mission.id == id).with_for_update())
     if not m or (user.role == "responder" and m.responder_id != user.id):
         raise HTTPException(404, "Mission not found")
-    if m.status == "completed":
+    get_incident(db, m.incident_id, user)
+    if m.status in ("completed", "cancelled"):
         raise HTTPException(409, "An active mission is required")
     from app.telemetry import TelemetryInput, ingest_mission_telemetry
     t_in = TelemetryInput(**data)
     res = ingest_mission_telemetry(db, m, t_in, user)
+    if res["mission_status"] == "en_route" and t_in.consent is not False:
+        from .routing.live_eta import refresh_live_route
+        background_tasks.add_task(refresh_live_route, id)
     return res
 
 
@@ -1152,6 +2014,10 @@ def get_telemetry_snapshot(
     user=Depends(roles("responder", "operator", "admin", "hospital", "analyst")),
     db=Depends(get_db),
 ):
+    m = db.get(Mission, id)
+    if not m or (user.role == "responder" and m.responder_id != user.id):
+        raise HTTPException(404, "Mission not found")
+    get_incident(db, m.incident_id, user)
     from app.telemetry import get_latest_mission_telemetry
     res = get_latest_mission_telemetry(db, id)
     if not res:
@@ -1165,6 +2031,10 @@ def get_mission_breadcrumbs(
     user=Depends(roles("responder", "operator", "admin", "hospital", "analyst")),
     db=Depends(get_db),
 ):
+    m = db.get(Mission, id)
+    if not m or (user.role == "responder" and m.responder_id != user.id):
+        raise HTTPException(404, "Mission not found")
+    get_incident(db, m.incident_id, user)
     from app.telemetry import get_mission_trail
     return {"mission_id": id, "trail": get_mission_trail(db, id)}
 
@@ -1175,14 +2045,17 @@ def advance_mission_step(
     user=Depends(roles("responder", "operator", "admin")),
     db=Depends(get_db),
 ):
+    if not settings().demo_mode:
+        raise HTTPException(404, "Simulation unavailable")
     m = db.scalar(select(Mission).where(Mission.id == id).with_for_update())
     if not m or (user.role == "responder" and m.responder_id != user.id):
         raise HTTPException(404, "Mission not found")
+    get_incident(db, m.incident_id, user)
     
     i = db.get(Incident, m.incident_id)
-    if not i:
-        raise HTTPException(404, "Incident not found")
-        
+    if not i or not (i.case_id or "").startswith("DEMO-") or m.status in ("completed", "cancelled"):
+        raise HTTPException(404, "Active demonstration mission not found")
+
     polyline = []
     if m.decision_route_polyline:
         try:
@@ -1253,8 +2126,8 @@ def hospital_profile(hospital_id: str | None = None, user=Depends(roles("hospita
         h = db.get(Hospital, target_id)
     else:
         h = db.scalar(select(Hospital).where(Hospital.organization_id == user.organization_id))
-    if not h:
-        h = db.scalar(select(Hospital).order_by(Hospital.name))
+    if h:
+        scope(user, h.organization_id)
     if not h:
         return {"registered": False}
     depts = db.scalars(select(Department).where(Department.hospital_id == h.id).order_by(Department.name)).all()
@@ -1279,13 +2152,47 @@ def hospital_profile(hospital_id: str | None = None, user=Depends(roles("hospita
                 {
                     **serial(c),
                     "department": name,
-                    "available": max(0, c.total - c.occupied - c.reserved - (c.out_of_service or 0)),
+                    **capacity_snapshot(c),
                 }
                 for c, name in caps
             ],
             "capacity_history": [serial(ch) for ch in history],
         },
     }
+
+
+class HospitalEmergencyAccess(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
+    entrance_latitude: float | None = Field(ge=-90, le=90)
+    entrance_longitude: float | None = Field(ge=-180, le=180)
+    ambulance_access_instructions: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def coordinate_pair(self):
+        if (self.entrance_latitude is None) != (self.entrance_longitude is None):
+            raise ValueError("Enter both entrance coordinates or leave both blank")
+        return self
+
+
+@router.put("/hospitals/{id}/emergency-access")
+def update_hospital_emergency_access(
+    id: str, data: HospitalEmergencyAccess, user=Depends(roles("hospital", "admin")), db=Depends(get_db),
+):
+    hospital = db.scalar(select(Hospital).where(Hospital.id == id).with_for_update())
+    if not hospital or (user.role == "hospital" and user.hospital_id and user.hospital_id != id):
+        raise HTTPException(404, "Hospital not found")
+    scope(user, hospital.organization_id)
+    if hospital.verification_status.lower() != "approved":
+        raise HTTPException(409, "Approve the hospital profile before confirming emergency access")
+    hospital.entrance_latitude = data.entrance_latitude
+    hospital.entrance_longitude = data.entrance_longitude
+    hospital.ambulance_access_instructions = data.ambulance_access_instructions or None
+    hospital.emergency_access_verified_at = now()
+    hospital.emergency_access_verified_by = user.id
+    audit(db, "hospital.emergency_access_confirmed", hospital.id, user,
+          entrance_recorded=data.entrance_latitude is not None)
+    db.commit()
+    return serial(hospital)
 
 
 @router.post("/hospital/onboard")
@@ -1372,49 +2279,186 @@ def hospital_onboard(data: HospitalOnboard, user=Depends(roles("hospital", "admi
 
     default_dept = next(iter(dept_map.values()))
 
+    confirmed_at = now()
     for c in data.capacities:
-        kind = c.get("kind", "Emergency Bed").strip()
-        dept_name = c.get("department")
-        target_dept = dept_map.get(dept_name, default_dept)
-        total = int(c.get("total", 0))
-        occupied = int(c.get("occupied", 0))
-        out_of_service = int(c.get("out_of_service", 0))
-
-        cap = db.scalar(select(Capacity).where(Capacity.department_id == target_dept.id, Capacity.kind == kind))
-        if not cap:
-            cap = Capacity(
-                department_id=target_dept.id,
-                kind=kind,
-                total=total,
-                occupied=occupied,
-                reserved=0,
-                out_of_service=out_of_service,
-            )
+        target_dept = dept_map.get(c.department, default_dept)
+        cap = db.scalar(select(Capacity).where(
+            Capacity.department_id == target_dept.id, Capacity.kind == c.kind,
+        ).with_for_update().execution_options(populate_existing=True))
+        reserved = cap.reserved if cap else 0
+        if c.occupied + reserved + c.out_of_service > c.total:
+            raise HTTPException(409, "Capacity cannot be less than occupied, reserved, and out-of-service beds")
+        previous = (cap.total, cap.occupied, cap.reserved) if cap else (0, 0, 0)
+        if cap is None:
+            cap = Capacity(department_id=target_dept.id, kind=c.kind, reserved=0)
             db.add(cap)
-            db.flush()
-        else:
-            cap.total = total
-            cap.occupied = occupied
-            cap.out_of_service = out_of_service
+        cap.total, cap.occupied, cap.out_of_service = c.total, c.occupied, c.out_of_service
+        cap.confirmed_at, cap.confirmed_by_id = confirmed_at, user.id
+        db.flush()
 
-        db.add(
-            CapacityHistory(
-                hospital_id=h.id,
-                capacity_id=cap.id,
-                previous_total=0,
-                previous_occupied=0,
-                previous_reserved=0,
-                new_total=total,
-                new_occupied=occupied,
-                new_reserved=0,
-                updated_by_id=user.id,
-                reason="Initial onboarding registration",
-            )
-        )
+        db.add(CapacityHistory(
+            hospital_id=h.id, capacity_id=cap.id, previous_total=previous[0],
+            previous_occupied=previous[1], previous_reserved=previous[2],
+            new_total=c.total, new_occupied=c.occupied, new_reserved=reserved,
+            updated_by_id=user.id, reason="Hospital profile capacity confirmation",
+        ))
 
     record(db, "hospital.onboarded", user=user, event_scope=user.organization_id, hospital_id=h.id, name=h.name)
     db.commit()
     return {"registered": True, "hospital": serial(h)}
+
+
+@router.get("/public/campus-access")
+def campus_access():
+    return settings().campus_access_points
+
+
+DESK_DUTY_SECONDS = 90
+
+
+def live_desk_organizations(current: datetime):
+    live_session = select(Session.id).where(
+        Session.family_id == OperatorDeskDuty.session_family_id, Session.user_id == OperatorDeskDuty.user_id,
+        Session.revoked.is_(False), Session.expires_at > current,
+    ).exists()
+    return select(OperatorDeskDuty.organization_id).join(User, User.id == OperatorDeskDuty.user_id).join(
+        Membership, Membership.user_id == User.id,
+    ).where(
+        OperatorDeskDuty.expires_at > current, User.verified.is_(True), User.suspended.is_(False),
+        Membership.organization_id == OperatorDeskDuty.organization_id,
+        Membership.role_id == "operator", live_session,
+    )
+
+
+def operator_duty_is_active(duty, user, current):
+    return bool(duty and duty.user_id == user.id and duty.organization_id == user.organization_id
+                and duty.expires_at > current and user.verified)
+
+
+@router.get("/operations/desk-duty")
+def get_operator_desk_duty(request: Request, response: Response, user=Depends(roles("operator")), db=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    duty = db.get(OperatorDeskDuty, request.state.session_family_id)
+    active = operator_duty_is_active(duty, user, now())
+    return {"active": active, "expires_at": duty.expires_at if active else None}
+
+
+class OperatorDeskDutyUpdate(BaseModel):
+    action: Literal["start", "heartbeat", "stop"]
+
+
+@router.post("/operations/desk-duty")
+def update_operator_desk_duty(
+    data: OperatorDeskDutyUpdate, request: Request, response: Response, user=Depends(roles("operator")), db=Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    if not user.verified or not user.organization_id:
+        raise HTTPException(403, "A verified operator account and organization are required")
+    db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    family_id = request.state.session_family_id
+    duty = db.get(OperatorDeskDuty, family_id)
+    current = now()
+    active = operator_duty_is_active(duty, user, current)
+    if data.action == "stop":
+        if duty:
+            db.delete(duty)
+            audit(db, "operator.desk_duty_stopped", user.organization_id, user)
+            db.commit()
+        return {"active": False, "expires_at": None}
+    if data.action == "heartbeat" and not active:
+        raise HTTPException(409, "Desk check-in expired. Start duty again.")
+    if duty is None:
+        duty = OperatorDeskDuty(session_family_id=family_id)
+        db.add(duty)
+    duty.user_id = user.id
+    duty.organization_id = user.organization_id
+    duty.expires_at = current + timedelta(seconds=DESK_DUTY_SECONDS)
+    if not active:
+        audit(db, "operator.desk_duty_started", user.organization_id, user)
+    expiry = duty.expires_at
+    db.commit()
+    return {"active": True, "expires_at": expiry}
+
+
+def area_is_staffed(area: PilotServiceArea, current: datetime) -> bool:
+    if not area.active or not area.staffed_from <= current < area.staffed_until:
+        return False
+    if not area.weekly_staffing:
+        return True
+    try:
+        local = current.astimezone(ZoneInfo(area.staffing_timezone or ""))
+    except (ValueError, ZoneInfoNotFoundError):
+        return False
+    weekday, clock = local.weekday(), local.strftime("%H:%M")
+    for window in area.weekly_staffing:
+        day, start, end = window["weekday"], window["start"], window["end"]
+        if start < end and weekday == day and start <= clock < end:
+            return True
+        if start > end and ((weekday == day and clock >= start) or (weekday == (day + 1) % 7 and clock < end)):
+            return True
+    return False
+
+
+def area_covers_incident(area, latitude, longitude, category, current):
+    return (
+        area is not None and area_is_staffed(area, current)
+        and latitude is not None and longitude is not None
+        and (category is None or category in (area.supported_categories or []))
+        and distance(latitude, longitude, area.latitude, area.longitude) <= area.radius_km
+    )
+
+
+def require_pilot_dispatch_coverage(db, incident, organization_id):
+    if not settings().pilot_dispatch_enforced:
+        return
+    if incident.status == "reported":
+        raise HTTPException(409, "Verify the incident before pilot dispatch")
+    area = db.scalar(select(PilotServiceArea).where(
+        PilotServiceArea.organization_id == organization_id,
+    ).with_for_update(read=True))
+    current = now()
+    if not area_covers_incident(area, incident.latitude, incident.longitude, incident.category, current):
+        raise HTTPException(409, "The incident type and location must be covered by the organization's staffed pilot")
+    approval = db.scalar(select(PilotOperatingApproval).where(
+        PilotOperatingApproval.organization_id == organization_id,
+        PilotOperatingApproval.active.is_(True),
+        PilotOperatingApproval.approved_revision == area.approval_revision,
+    ).with_for_update(read=True))
+    if not approval:
+        raise HTTPException(409, "The organization's current pilot configuration needs operating approval")
+    if not db.scalar(live_desk_organizations(current).where(OperatorDeskDuty.organization_id == organization_id).limit(1)):
+        raise HTTPException(409, "The organization needs a checked-in dispatch operator")
+
+
+def staffed_coverage_organizations(db, latitude: float, longitude: float, category: IncidentCategory | None = None):
+    current = now()
+    staffed = (select(PilotServiceArea, Organization.name)
+        .join(Organization, Organization.id == PilotServiceArea.organization_id)
+        .join(PilotOperatingApproval, PilotOperatingApproval.organization_id == PilotServiceArea.organization_id)
+        .where(PilotOperatingApproval.active.is_(True),
+               PilotOperatingApproval.approved_revision == PilotServiceArea.approval_revision,
+               PilotServiceArea.active.is_(True), PilotServiceArea.staffed_from <= current,
+               PilotServiceArea.staffed_until > current))
+    if settings().pilot_dispatch_enforced:
+        staffed = staffed.where(PilotServiceArea.organization_id.in_(live_desk_organizations(current)))
+    return sorted(name for area, name in db.execute(staffed) if area_covers_incident(area, latitude, longitude, category, current))
+
+
+def assess_intake_coverage(db, latitude: float | None, longitude: float | None, category: IncidentCategory):
+    if latitude is None or longitude is None:
+        return "location_unknown"
+    return "covered" if staffed_coverage_organizations(db, latitude, longitude, category) else "outside"
+
+
+@router.get("/public/coverage")
+def public_coverage(
+    latitude: float = Query(ge=-90, le=90),
+    longitude: float = Query(ge=-180, le=180),
+    category: IncidentCategory | None = None,
+    db=Depends(get_db),
+):
+    names = staffed_coverage_organizations(db, latitude, longitude, category)
+    return {"covered": bool(names), "organizations": names}
 
 
 @router.get("/public/hospitals")
@@ -1462,7 +2506,7 @@ def hospitals(
                     {
                         **serial(c),
                         "department": name,
-                        "available": max(0, c.total - c.occupied - c.reserved - (c.out_of_service or 0)),
+                        **capacity_snapshot(c),
                     }
                     for c, name in caps
                 ],
@@ -1477,6 +2521,8 @@ def capacity(id: str, data: CapacityUpdate, user=Depends(roles("hospital", "admi
     if not c:
         raise HTTPException(404, "Capacity not found")
     h = db.get(Hospital, db.get(Department, c.department_id).hospital_id)
+    if user.role == "hospital" and user.hospital_id and user.hospital_id != h.id:
+        raise HTTPException(404, "Capacity not found")
     scope(user, h.organization_id)
     oos = data.out_of_service if data.out_of_service is not None else (c.out_of_service or 0)
     if data.occupied + c.reserved + oos > data.total:
@@ -1486,7 +2532,8 @@ def capacity(id: str, data: CapacityUpdate, user=Depends(roles("hospital", "admi
     c.total = data.total
     c.occupied = data.occupied
     c.out_of_service = oos
-    h.last_capacity_update = datetime.now(timezone.utc)
+    c.confirmed_at = h.last_capacity_update = now()
+    c.confirmed_by_id = user.id
     db.add(
         CapacityHistory(
             hospital_id=h.id,
@@ -1512,27 +2559,124 @@ def capacity(id: str, data: CapacityUpdate, user=Depends(roles("hospital", "admi
         reason=data.reason,
     )
     db.commit()
-    return {**serial(c), "available": max(0, c.total - c.occupied - c.reserved - (c.out_of_service or 0))}
+    return {**serial(c), **capacity_snapshot(c)}
 
 
 @router.get("/incidents/{id}/patients")
 def get_patients(id: str, user=Depends(roles(*STAFF)), db=Depends(get_db)):
-    i = get_incident(db, id, user, True)
-    pts = db.scalars(select(Patient).where(Patient.incident_id == i.id).order_by(Patient.created_at)).all()
-    if not pts:
-        p = Patient(
-            incident_id=i.id,
-            name="Patient 1 (Primary Caller/Victim)",
-            triage_priority="immediate" if i.priority in ("critical", "high") else ("delayed" if i.priority == "medium" else "minor"),
-            condition_summary=f"Reported emergency: {i.category}. {getattr(i, 'description', '')}".strip(),
-            requested_department="Emergency & Trauma",
-            required_bed_category="Emergency Bed" if i.priority != "critical" else "ICU Bed",
-            arrival_status="pending",
-        )
-        db.add(p)
-        db.commit()
-        pts = [p]
-    return [serial(p) for p in pts]
+    i = get_incident(db, id, user)
+    patients = db.scalars(scoped_patients(i.id, user)).all()
+    missions = dict(db.execute(select(Mission.id, Mission.status).where(Mission.incident_id == i.id)).all())
+    rows = [{**serial(patient), "mission_status": missions.get(patient.mission_id)} for patient in patients]
+    if user.role not in OPS:
+        for row in rows:
+            row.pop("non_transport_reason", None)
+            row.pop("non_transport_recorded_by_id", None)
+    return rows
+
+
+class NonTransportOutcome(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    reason: str = Field(min_length=5, max_length=1000)
+
+
+@router.post("/incidents/{id}/patients/{patient_id}/no-transport")
+def record_non_transport_outcome(
+    id: str, patient_id: str, data: NonTransportOutcome, user=Depends(roles(*OPS)), db=Depends(get_db),
+):
+    incident = get_incident(db, id, user, True)
+    patient = db.scalar(select(Patient).where(Patient.id == patient_id, Patient.incident_id == incident.id).with_for_update())
+    if not patient:
+        raise HTTPException(404, "Patient not found")
+    if patient.arrival_status == "no_transport_required" and patient.non_transport_reason == data.reason:
+        return serial(patient)
+    if incident.status in ("closed", "duplicate", "rejected", "resolved"):
+        raise HTTPException(409, "This incident is no longer active")
+    if patient.arrival_status in TERMINAL_PATIENT_OUTCOMES:
+        raise HTTPException(409, "This patient already has a final outcome")
+    mission = db.get(Mission, patient.mission_id) if patient.mission_id else None
+    if not mission or mission.incident_id != incident.id or mission.status != "on_scene":
+        raise HTTPException(409, "An assigned crew must confirm it is on scene before recording this outcome")
+    if db.scalar(select(Referral.id).where(
+        Referral.incident_id == incident.id,
+        or_(Referral.patient_id == patient.id, Referral.patient_id.is_(None)),
+        Referral.status.in_(("pending", "accepted", "arrived", "handed_over")),
+    ).limit(1)):
+        raise HTTPException(409, "Resolve the patient's hospital referral before recording a non-transport outcome")
+    patient.arrival_status = "no_transport_required"
+    patient.non_transport_reason = data.reason
+    patient.non_transport_recorded_at = now()
+    patient.non_transport_recorded_by_id = user.id
+    record(db, "patient.non_transport_recorded", incident, user, patient_id=patient.id, mission_id=mission.id)
+    db.commit()
+    return serial(patient)
+
+
+class NonTransportCorrection(NonTransportOutcome):
+    expected_recorded_at: AwareDatetime
+
+
+@router.post("/incidents/{id}/patients/{patient_id}/no-transport/correct")
+def correct_non_transport_outcome(
+    id: str, patient_id: str, data: NonTransportCorrection, user=Depends(roles("admin")), db=Depends(get_db),
+):
+    incident = get_incident(db, id, user, True)
+    patient = db.scalar(select(Patient).where(
+        Patient.id == patient_id, Patient.incident_id == incident.id,
+    ).with_for_update())
+    if not patient:
+        raise HTTPException(404, "Patient not found")
+    if patient.arrival_status != "no_transport_required" or patient.non_transport_recorded_at != data.expected_recorded_at:
+        raise HTTPException(409, "Outcome changed. Refresh the incident before making a correction")
+    mission = db.get(Mission, patient.mission_id) if patient.mission_id else None
+    if (incident.status in ("closed", "resolved", "duplicate", "rejected") or not mission
+            or mission.incident_id != incident.id or mission.status != "on_scene"):
+        raise HTTPException(409, "Only an active on-scene mission supports this correction")
+
+    referral = db.get(Referral, patient.referral_id) if patient.referral_id else None
+    previous_referral_status = referral.status if referral and referral.patient_id == patient.id else None
+    if previous_referral_status in ("accepted", "arrived", "handed_over"):
+        raise HTTPException(409, "Review the patient's hospital referral before making this correction")
+
+    restored_status = previous_referral_status or "pending"
+    audit(db, "patient.non_transport_correction_details", patient.id, user=user,
+          incident_id=incident.id, mission_id=mission.id, correction_reason=data.reason,
+          original_reason=patient.non_transport_reason,
+          original_recorded_at=patient.non_transport_recorded_at.isoformat(),
+          original_recorded_by_id=patient.non_transport_recorded_by_id,
+          restored_status=restored_status)
+    patient.arrival_status = restored_status
+    patient.non_transport_reason = None
+    patient.non_transport_recorded_at = None
+    patient.non_transport_recorded_by_id = None
+    record(db, "patient.non_transport_corrected", incident, user, patient_id=patient.id, mission_id=mission.id)
+    db.commit()
+    return serial(patient)
+
+
+@router.post("/missions/{id}/complete-without-transport")
+def complete_without_transport(id: str, user=Depends(roles("responder", *OPS)), db=Depends(get_db)):
+    mission = db.get(Mission, id)
+    if not mission or (user.role == "responder" and mission.responder_id != user.id):
+        raise HTTPException(404, "Mission not found")
+    incident = get_incident(db, mission.incident_id, user, True)
+    mission = db.scalar(select(Mission).where(Mission.id == id).with_for_update().execution_options(populate_existing=True))
+    if not mission or (user.role == "responder" and mission.responder_id != user.id):
+        raise HTTPException(404, "Mission not found")
+    patients = db.scalars(select(Patient).where(Patient.mission_id == mission.id)).all()
+    if not patients or any(
+        patient.arrival_status != "no_transport_required" or patient.non_transport_recorded_at is None
+        for patient in patients
+    ):
+        raise HTTPException(409, "Document non-transport outcomes for every patient on this mission first")
+    if mission.status == "completed":
+        return serial(mission)
+    if mission.status != "on_scene":
+        raise HTTPException(409, "Only an on-scene mission can complete without transport")
+    mission.status = "completed"
+    record(db, "mission.completed", incident, user, mission_id=mission.id, outcome="no_transport_required")
+    db.commit()
+    return serial(mission)
 
 
 @router.post("/incidents/{id}/patients", status_code=201)
@@ -1556,16 +2700,29 @@ def add_patient(id: str, data: PatientCreate, user=Depends(roles(*OPS)), db=Depe
     return serial(p)
 
 
+def eligible_pilot_receiving_hospitals(organization_id: str | None):
+    return select(PilotReceivingHospital.hospital_id).join(
+        PilotServiceArea, PilotServiceArea.organization_id == PilotReceivingHospital.organization_id,
+    ).join(PilotOperatingApproval, PilotOperatingApproval.organization_id == PilotServiceArea.organization_id).where(
+        PilotReceivingHospital.organization_id == organization_id,
+        PilotServiceArea.active.is_(True),
+        PilotOperatingApproval.active.is_(True),
+        PilotOperatingApproval.approved_revision == PilotServiceArea.approval_revision,
+    )
+
+
 @router.get("/incidents/{id}/hospital-recommendations")
 def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user)
-    hosps = db.scalars(
-        select(Hospital)
-        .where(Hospital.operating_status == "Operational")
-        .order_by(Hospital.name)
-    ).all()
-    if not hosps:
-        hosps = db.scalars(select(Hospital).order_by(Hospital.name)).all()
+    query = select(Hospital).where(
+        func.lower(Hospital.operating_status) == "operational",
+        func.lower(Hospital.verification_status) == "approved",
+        Hospital.diversion_status.is_(False),
+    )
+    if settings().pilot_dispatch_enforced:
+        query = query.where(Hospital.id.in_(eligible_pilot_receiving_hospitals(i.organization_id)))
+    hosps = db.scalars(query.order_by(Hospital.name)).all()
+    observed_at = now()
 
     recommendations = []
     category = (i.category or "").lower()
@@ -1585,24 +2742,30 @@ def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_
         required_caps = ["Emergency trauma support", "ICU support"]
 
     for h in hosps:
-        dist = haversine(i.latitude, i.longitude, h.latitude, h.longitude)
+        entrance = verified_emergency_entrance(h)
+        latitude, longitude = entrance if entrance else (h.latitude, h.longitude)
+        coordinates = i.latitude, i.longitude, latitude, longitude
+        dist = haversine(*coordinates) if None not in coordinates else None
         caps = db.execute(
             select(Capacity, Department.name, Department.id)
             .join(Department)
-            .where(Department.hospital_id == h.id)
+            .where(Department.hospital_id == h.id, func.lower(Department.status) == "active")
         ).all()
 
         categories_available = []
         total_avail_beds = 0
+        fresh_beds = 0
         for c, dept_name, dept_id in caps:
-            avail = max(0, c.total - c.occupied - c.reserved - (c.out_of_service or 0))
-            total_avail_beds += avail
+            snapshot = capacity_snapshot(c, observed_at)
+            total_avail_beds += snapshot["available"]
+            if snapshot["freshness"] == "fresh":
+                fresh_beds += snapshot["available"]
             categories_available.append({
                 "capacity_id": c.id,
                 "department_id": dept_id,
                 "department": dept_name,
                 "kind": c.kind,
-                "available": avail,
+                **snapshot,
                 "total": c.total,
                 "occupied": c.occupied,
                 "reserved": c.reserved,
@@ -1616,14 +2779,11 @@ def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_
         matched_caps = [c for c in required_caps if any(c.lower() in str(hc).lower() for hc in hosp_caps)]
 
         score = 100
-        score -= min(50, dist * 2)
-        score += min(30, total_avail_beds * 3)
+        score -= min(50, dist * 2) if dist is not None else 50
+        score += min(30, fresh_beds * 3)
         score += len(matched_caps) * 10
-        score = max(10, min(99, int(score)))
 
-        eta = max(5, int(dist * 2.2 + 3))
-
-        recommendations.append({
+        recommendations.append((score, {
             "hospital_id": h.id,
             "name": h.name,
             "hospital_type": h.hospital_type or "General Hospital",
@@ -1632,18 +2792,22 @@ def hospital_recommendations(id: str, user=Depends(roles(*OPS)), db=Depends(get_
             "city": h.city,
             "state": h.state,
             "distance_km": dist,
-            "estimated_eta_minutes": eta,
-            "score": score,
+            "estimated_eta_minutes": None,
+            "fresh_available_beds": fresh_beds,
+            "capacity_needs_confirmation": not categories_available or any(
+                item["freshness"] != "fresh" for item in categories_available
+            ),
+            "score": max(10, min(99, int(score))),
             "total_available_beds": total_avail_beds,
             "verification_status": h.verification_status or "Approved",
             "operating_status": h.operating_status or "Operational",
             "capabilities": hosp_caps,
             "matched_capabilities": matched_caps,
             "bed_options": categories_available,
-        })
+        }))
 
-    recommendations.sort(key=lambda x: (x["score"], x["total_available_beds"]), reverse=True)
-    return recommendations
+    recommendations.sort(key=lambda item: (-item[0], -item[1]["fresh_available_beds"], item[1]["name"]))
+    return [recommendation for _, recommendation in recommendations]
 
 
 def hospital_for(db, r):
@@ -1670,24 +2834,37 @@ def refer(id: str, data: ReferralCreate, user=Depends(roles(*OPS)), db=Depends(g
         if not patient or patient.incident_id != i.id:
             raise HTTPException(404, "Patient does not belong to this incident")
     if not patient:
-        patient = db.scalar(select(Patient).where(Patient.incident_id == id).order_by(Patient.created_at))
+        patient = db.scalar(select(Patient).where(Patient.incident_id == i.id).order_by(Patient.created_at))
 
     if patient:
-        dup = db.scalar(select(Referral).where(Referral.incident_id == id, Referral.patient_id == patient.id, Referral.status.in_(["pending", "accepted", "arrived"])))
+        if patient.arrival_status in TERMINAL_PATIENT_OUTCOMES:
+            raise HTTPException(409, "This patient already has a documented final outcome")
+        dup = db.scalar(select(Referral).where(Referral.incident_id == i.id, Referral.patient_id == patient.id, Referral.status.in_(["pending", "accepted", "arrived"])))
         if dup:
             raise HTTPException(409, f"An active referral already exists for {patient.name}")
     else:
-        dup = db.scalar(select(Referral).where(Referral.incident_id == id, Referral.status.in_(["pending", "accepted", "arrived"])))
+        dup = db.scalar(select(Referral).where(Referral.incident_id == i.id, Referral.status.in_(["pending", "accepted", "arrived"])))
         if dup:
             raise HTTPException(409, "An active referral already exists for this incident")
 
-    h = hospital_for(db, type("RefObj", (), {"capacity_id": data.capacity_id}))
+    dept = db.get(Department, c.department_id)
+    h = db.get(Hospital, dept.hospital_id) if dept else None
+    if not h or h.diversion_status:
+        raise HTTPException(409, "Hospital is unavailable for new referrals")
+    if settings().pilot_dispatch_enforced:
+        if h.verification_status.lower() != "approved" or h.operating_status.lower() != "operational":
+            raise HTTPException(409, "Hospital is unavailable for new referrals")
+        partner = db.scalar(eligible_pilot_receiving_hospitals(i.organization_id).where(
+            PilotReceivingHospital.hospital_id == h.id,
+        ).with_for_update(read=True, of=(PilotServiceArea, PilotOperatingApproval)))
+        if not partner:
+            raise HTTPException(409, "Select an approved receiving hospital for this pilot organization")
     r = Referral(
-        incident_id=id,
+        incident_id=i.id,
         capacity_id=data.capacity_id,
         patient_id=patient.id if patient else None,
         priority=data.priority or "immediate",
-        eta_minutes=data.eta_minutes or 15,
+        eta_minutes=data.eta_minutes,
         notes=data.notes,
         status="pending",
     )
@@ -1695,16 +2872,19 @@ def refer(id: str, data: ReferralCreate, user=Depends(roles(*OPS)), db=Depends(g
 
     # Calculate route from incident/mission to hospital
     ref_origin = None
-    active_m = db.scalar(
-        select(Mission).where(Mission.incident_id == id).order_by(Mission.created_at.desc())
-    )
+    if patient:
+        active_m = db.get(Mission, patient.mission_id) if patient.mission_id else None
+    else:
+        active_m = db.scalar(
+            select(Mission).where(Mission.incident_id == i.id).order_by(Mission.created_at.desc()).limit(1)
+        )
     if active_m and active_m.latitude is not None and active_m.longitude is not None:
         ref_origin = (float(active_m.latitude), float(active_m.longitude))
     elif i.latitude is not None and i.longitude is not None:
         ref_origin = (float(i.latitude), float(i.longitude))
 
-    ref_dest = None
-    if h and h.latitude is not None and h.longitude is not None:
+    ref_dest = verified_emergency_entrance(h)
+    if ref_dest is None and h.latitude is not None and h.longitude is not None:
         ref_dest = (float(h.latitude), float(h.longitude))
 
     if ref_origin and ref_dest:
@@ -1757,21 +2937,13 @@ def referrals(
     limit: int = Query(100, ge=1, le=100),
 ):
     q = select(Referral).join(Incident)
-    target_hosp = hospital_id or user.hospital_id
-    if user.role == "hospital":
-        if target_hosp:
-            q = q.join(Capacity).join(Department).where(Department.hospital_id == target_hosp)
-        else:
-            q = q.join(Capacity).join(Department).join(Hospital).where(Hospital.organization_id == user.organization_id)
-    elif user.role == "responder":
-        conditions = [Mission.responder_id == user.id]
-        if target_hosp:
-            conditions.append(Incident.hospital_id == target_hosp)
-        q = q.join(Mission, Mission.incident_id == Referral.incident_id).where(or_(*conditions))
-    elif user.role not in ("admin", "operator", "analyst"):
-        q = q.where(Incident.organization_id == user.organization_id)
-    elif hospital_id:
-        q = q.join(Capacity).join(Department).where(Department.hospital_id == hospital_id)
+    if user.role in ("hospital", "responder"):
+        q = scoped_referrals(q, user, hospital_id)
+    else:
+        if user.role != "admin":
+            q = q.where(Incident.organization_id == user.organization_id)
+        if hospital_id:
+            q = q.join(Capacity).join(Department).where(Department.hospital_id == hospital_id)
 
     refs = db.scalars(q.order_by(Referral.created_at.desc()).offset(offset).limit(limit)).all()
     out = []
@@ -1781,7 +2953,12 @@ def referrals(
         dept = db.get(Department, cap.department_id) if cap else None
         hosp = db.get(Hospital, dept.hospital_id) if dept else None
         pat = db.get(Patient, r.patient_id) if r.patient_id else None
-        mission = db.scalar(select(Mission).where(Mission.incident_id == inc.id).order_by(Mission.created_at.desc())) if inc else None
+        if pat:
+            mission = db.get(Mission, pat.mission_id) if pat.mission_id else None
+        else:
+            mission = db.scalar(
+                select(Mission).where(Mission.incident_id == r.incident_id).order_by(Mission.created_at.desc()).limit(1)
+            )
 
         polyline = []
         if r.decision_route_polyline:
@@ -1800,8 +2977,12 @@ def referrals(
             )
         )
 
+        reservation = db.scalar(select(Reservation).where(Reservation.referral_id == r.id))
         out.append({
             **serial(r),
+            "reservation_expires_at": reservation.expires_at if reservation else None,
+            "reservation_deadline_passed": bool(reservation and reservation.expires_at and reservation.expires_at <= now()),
+
             "incident_case_id": inc.case_id if inc else "N/A",
             "incident_category": inc.category if inc else "General Emergency",
             "incident_priority": inc.priority if inc else "high",
@@ -1814,7 +2995,8 @@ def referrals(
             "hospital_name": hosp.name if hosp else "Receiving Hospital",
             "available_in_category": max(0, cap.total - cap.occupied - cap.reserved - (cap.out_of_service or 0)) if cap else 0,
             "mission_status": mission.status if mission else "dispatched",
-            "eta_minutes": r.eta_minutes or 15,
+            "eta_minutes": r.eta_minutes,
+            "crew_location_at": mission.location_at.isoformat() if mission and mission.location_at else None,
             "decision_eta_seconds": r.decision_eta_seconds,
             "decision_distance_meters": r.decision_distance_meters,
             "decision_route_polyline": polyline,
@@ -1826,23 +3008,120 @@ def referrals(
     return out
 
 
+def lock_referral(db, id, user=None, *, skip_locked=False):
+    initial = db.get(Referral, id)
+    if not initial:
+        if skip_locked:
+            return None, None, None
+        raise HTTPException(404, "Referral not found")
+    hospital = hospital_for(db, initial)
+    if user:
+        if not hospital or (user.role == "hospital" and user.hospital_id and user.hospital_id != hospital.id):
+            raise HTTPException(404, "Referral not found")
+        scope(user, hospital.organization_id)
+    incident = db.scalar(select(Incident).where(Incident.id == initial.incident_id)
+                         .with_for_update(skip_locked=skip_locked))
+    if incident is None and skip_locked:
+        return None, None, None
+    referral = db.scalar(select(Referral).where(Referral.id == id)
+                         .with_for_update().execution_options(populate_existing=True))
+    return referral, incident, hospital
+
+
+def reservation_for(db, referral):
+    return db.scalar(select(Reservation).where(Reservation.referral_id == referral.id)
+                     .with_for_update().execution_options(populate_existing=True))
+
+
+def record_capacity_transition(db, hospital, capacity, before, reason, user=None):
+    db.add(CapacityHistory(
+        hospital_id=hospital.id, capacity_id=capacity.id, previous_total=capacity.total,
+        new_total=capacity.total, previous_occupied=before[0], previous_reserved=before[1],
+        new_occupied=capacity.occupied, new_reserved=capacity.reserved,
+        updated_by_id=user.id if user else None, reason=reason,
+    ))
+
+
+def release_referral_reservation(db, referral, incident, hospital, status, *, user=None, reason=None):
+    if referral.status != "accepted":
+        return False
+    capacity = db.scalar(select(Capacity).where(Capacity.id == referral.capacity_id).with_for_update())
+    reservation = reservation_for(db, referral)
+    if not hospital or not capacity or not reservation or reservation.status != "reserved" or capacity.reserved < 1:
+        return False
+    current = now()
+    if status == "expired" and (not reservation.expires_at or reservation.expires_at > current):
+        return False
+
+    before = (capacity.occupied, capacity.reserved)
+    capacity.reserved -= 1
+    reservation.status = status
+    reservation.released_at = current
+    referral.status = status
+    if reason:
+        referral.reason = reason
+    if referral.patient_id:
+        patient = db.get(Patient, referral.patient_id)
+        if patient and patient.referral_id == referral.id:
+            patient.arrival_status = status
+    record_capacity_transition(db, hospital, capacity, before, "Reservation " + status, user)
+    record(db, "referral.reservation_" + status, incident, user, referral_id=referral.id)
+    return True
+
+
+class ReservationChange(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=255)
+
+
+@router.post("/referrals/{id}/reservation/renew")
+def renew_reservation(id: str, data: ReservationChange, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
+    referral, incident, hospital = lock_referral(db, id, user)
+    reservation = reservation_for(db, referral)
+    if referral.status != "accepted" or not reservation or reservation.status != "reserved":
+        raise HTTPException(409, "An accepted referral with a reserved bed is required")
+    deadline = now() + timedelta(minutes=settings().hospital_reservation_minutes)
+    reservation.expires_at = max(reservation.expires_at or deadline, deadline)
+    record(db, "referral.reservation_renewed", incident, user, referral_id=id, reason=data.reason)
+    db.commit()
+    return {"status": reservation.status, "expires_at": reservation.expires_at}
+
+
+@router.post("/referrals/{id}/reservation/cancel")
+def cancel_reservation(id: str, data: ReservationChange, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
+    referral, incident, hospital = lock_referral(db, id, user)
+    if not release_referral_reservation(db, referral, incident, hospital, "cancelled", user=user, reason=data.reason):
+        raise HTTPException(409, "Only an accepted referral with a reserved bed can be cancelled")
+    db.commit()
+    return serial(referral)
+
+
+def require_unexpired_bed(db, referral):
+    reservation = reservation_for(db, referral)
+    if not reservation or reservation.status != "reserved":
+        raise HTTPException(409, "A reserved bed is required")
+    if reservation.expires_at and reservation.expires_at <= now():
+        raise HTTPException(409, "The reservation deadline has passed. Confirm capacity before continuing.")
+    return reservation
+
+
 @router.post("/referrals/{id}/decision")
 def decide(id: str, data: Decision, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
-    r = db.scalar(select(Referral).where(Referral.id == id).with_for_update())
-    if not r:
-        raise HTTPException(404, "Referral not found")
-    h = hospital_for(db, r)
-    if h:
-        scope(user, h.organization_id)
+    r, incident, h = lock_referral(db, id, user)
     if r.status != "pending":
         raise HTTPException(409, "Referral already reviewed")
     if data.accept:
+        if not h or h.diversion_status:
+            raise HTTPException(409, "Hospital is unavailable for new referrals")
         c = db.scalar(select(Capacity).where(Capacity.id == r.capacity_id).with_for_update())
         avail = c.total - c.occupied - c.reserved - (c.out_of_service or 0)
         if avail < 1:
             raise HTTPException(409, "No verified capacity available in this category")
+        before = (c.occupied, c.reserved)
         c.reserved += 1
-        db.add(Reservation(referral_id=r.id, capacity_id=c.id))
+        db.add(Reservation(referral_id=r.id, capacity_id=c.id,
+                           expires_at=now() + timedelta(minutes=settings().hospital_reservation_minutes)))
+        record_capacity_transition(db, h, c, before, "Reservation accepted", user)
         r.status = "accepted"
         if r.patient_id:
             pat = db.get(Patient, r.patient_id)
@@ -1855,21 +3134,18 @@ def decide(id: str, data: Decision, user=Depends(roles("hospital", "admin")), db
             if pat:
                 pat.arrival_status = "rejected"
     r.reason = data.reason
-    record(db, "referral." + r.status, db.get(Incident, r.incident_id), user, referral_id=r.id, reason=data.reason)
+    record(db, "referral." + r.status, incident, user, referral_id=r.id, reason=data.reason)
     db.commit()
     return serial(r)
 
 
 @router.post("/referrals/{id}/arrival")
 def arrival(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
-    r = db.scalar(select(Referral).where(Referral.id == id).with_for_update())
-    if not r:
-        raise HTTPException(404, "Referral not found")
-    h = hospital_for(db, r)
-    if h:
-        scope(user, h.organization_id)
+    r, incident, _ = lock_referral(db, id, user)
     if r.status != "accepted":
         raise HTTPException(409, "Referral must be accepted before recording arrival")
+    reservation = require_unexpired_bed(db, r)
+    reservation.expires_at = None
     r.status = "arrived"
     r.arrived_at = now()
     if r.patient_id:
@@ -1891,32 +3167,26 @@ def arrival(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_db
             if rec.predicted_duration_seconds is not None:
                 rec.error_seconds = actual_dur - rec.predicted_duration_seconds
 
-    record(db, "referral.arrived", db.get(Incident, r.incident_id), user, referral_id=r.id)
+    record(db, "referral.arrived", incident, user, referral_id=r.id)
     db.commit()
-    return serial(r)
     return serial(r)
 
 
 @router.post("/referrals/{id}/handover")
 def handover(id: str, user=Depends(roles("hospital", "admin")), db=Depends(get_db)):
-    r = db.get(Referral, id)
-    if not r:
-        raise HTTPException(404, "Referral not found")
-    h = hospital_for(db, r)
-    if h:
-        scope(user, h.organization_id)
-    i = db.scalar(select(Incident).where(Incident.id == r.incident_id).with_for_update())
-    r = db.scalar(select(Referral).where(Referral.id == id).with_for_update().execution_options(populate_existing=True))
+    r, i, hospital = lock_referral(db, id, user)
     if r.status not in ("accepted", "arrived"):
         raise HTTPException(409, "Referral must be accepted or arrived before handover")
     c = db.scalar(select(Capacity).where(Capacity.id == r.capacity_id).with_for_update())
-    reservation = db.scalar(select(Reservation).where(Reservation.referral_id == r.id).with_for_update())
-    if reservation and reservation.status != "occupied":
-        c.reserved = max(0, c.reserved - 1)
-        c.occupied += 1
-        reservation.status = "occupied"
-    elif not reservation:
-        c.occupied += 1
+    reservation = require_unexpired_bed(db, r)
+    if c.reserved < 1:
+        raise HTTPException(409, "Reserved capacity cannot be reconciled")
+    before = (c.occupied, c.reserved)
+    c.reserved -= 1
+    c.occupied += 1
+    reservation.status = "occupied"
+    reservation.expires_at = None
+    record_capacity_transition(db, hospital, c, before, "Reservation converted to occupancy", user)
     r.status = "handed_over"
     if r.patient_id:
         pat = db.get(Patient, r.patient_id)
@@ -1949,16 +3219,7 @@ def verify_hospital(id: str, action: str = Query(...), reason: str | None = None
 @router.post("/incidents/{id}/close")
 def close(id: str, data: Note, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user, True)
-    m = db.scalar(
-        select(Mission)
-        .where(Mission.incident_id == i.id)
-        .order_by(
-            case((Mission.status.in_(["cancelled", "completed"]), 1), else_=0),
-            Mission.created_at.desc(),
-        )
-    )
-    if i.status != "handover" or not m or m.status != "completed":
-        raise HTTPException(409, "Complete the mission and hospital handover before closure")
+    require_incident_ready_to_close(db, i)
     i.status = "closed"
     record(db, "incident.closed", i, user, note=data.text)
     db.commit()
@@ -2009,7 +3270,7 @@ def suggestions(id: str, user=Depends(roles(*OPS)), db=Depends(get_db)):
         for h in db.scalars(select(Hospital).where(Hospital.latitude.is_not(None))):
             available = (
                 db.scalar(
-                    select(func.sum(Capacity.total - Capacity.occupied - Capacity.reserved))
+                    select(func.sum(Capacity.total - Capacity.occupied - Capacity.reserved - Capacity.out_of_service))
                     .join(Department)
                     .where(Department.hospital_id == h.id)
                 )
@@ -2040,14 +3301,15 @@ async def get_dispatch_recommendations(
     db=Depends(get_db),
 ):
     inc = get_incident(db, incident_id, user)
-    busy = set(db.scalars(select(Mission.ambulance_id).where(Mission.status != "completed")))
-    q_amb = select(Ambulance).where(Ambulance.active.is_(True), Ambulance.id.notin_(busy))
-    if user.role != "admin":
-        q_amb = q_amb.where(Ambulance.organization_id == inc.organization_id)
-    available_ambs = list(db.scalars(q_amb).all())
+    organization_id = inc.organization_id or user.organization_id
+    ambulances = db.scalars(select(Ambulance).where(
+        Ambulance.active.is_(True), Ambulance.organization_id == organization_id,
+    )).all()
+    crews = dispatch_candidate_crews(db, ambulances)
+    available_ambs = [vehicle for vehicle in ambulances if vehicle.id in crews]
 
     from app.dispatch_intelligence import rank_ambulances_for_incident, rank_hospitals_for_incident
-    ranked_ambs = await rank_ambulances_for_incident(db, inc, available_ambs)
+    ranked_ambs = await rank_ambulances_for_incident(db, inc, available_ambs, candidate_crews=crews)
     ranked_hospitals = await rank_hospitals_for_incident(db, inc, limit=5)
 
     return {
@@ -2121,8 +3383,7 @@ def update_hospital_status(
     h = db.get(Hospital, id)
     if not h:
         raise HTTPException(404, "Hospital not found")
-    if user.role == "hospital" and h.organization_id != user.organization_id:
-        raise HTTPException(403, "Access forbidden to this hospital")
+    scope(user, h.organization_id)
     if data.diversion_status is not None:
         h.diversion_status = data.diversion_status
     if data.specialties is not None:
@@ -2139,20 +3400,28 @@ def update_hospital_status(
 # ==========================================
 
 class MissionCancelRequest(BaseModel):
-    reason: str
-    notes: str | None = None
+    model_config = ConfigDict(str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+    notes: str | None = Field(default=None, max_length=1000)
 
 
 @router.post("/missions/{id}/cancel")
 def cancel_mission(
     id: str,
     data: MissionCancelRequest,
-    user=Depends(roles("operator", "admin")),
+    user=Depends(roles("operator", "admin", "responder")),
     db=Depends(get_db),
 ):
     m = db.get(Mission, id)
     if not m:
         raise HTTPException(404, "Mission not found")
+    inc = get_incident(db, m.incident_id, user, True)
+    m = db.scalar(select(Mission).where(Mission.id == id).with_for_update().execution_options(populate_existing=True))
+    if user.role == "responder":
+        if m.responder_id != user.id:
+            raise HTTPException(404, "Mission not found")
+        if m.status != "assigned":
+            raise HTTPException(409, "Only an unacknowledged assignment can be declined. Contact dispatch for an active mission.")
     if m.status in ("completed", "cancelled"):
         raise HTTPException(409, f"Mission cannot be cancelled in state '{m.status}'")
 
@@ -2160,27 +3429,27 @@ def cancel_mission(
     m.cancel_reason = data.reason
     m.cancelled_at = now()
 
-    inc = db.get(Incident, m.incident_id)
-    if inc:
-        other_active = db.scalar(
-            select(func.count(Mission.id)).where(
-                Mission.incident_id == inc.id,
-                Mission.id != m.id,
-                ~Mission.status.in_(["completed", "cancelled"]),
-            )
+    other_active = db.scalar(
+        select(func.count(Mission.id)).where(
+            Mission.incident_id == inc.id,
+            Mission.id != m.id,
+            ~Mission.status.in_(["completed", "cancelled"]),
         )
-        if not other_active:
-            prev_status = inc.status
-            inc.status = "verified"
-            db.add(IncidentStatusHistory(
-                incident_id=inc.id,
-                previous_status=prev_status,
-                new_status="verified",
-                actor_id=user.id,
-                notes=f"Mission {m.id} cancelled: {data.reason}",
-            ))
-            record(db, "mission.cancelled", inc)
+    )
+    if not other_active:
+        prev_status = inc.status
+        inc.status = "verified"
+        db.add(IncidentStatusHistory(
+            incident_id=inc.id,
+            previous_status=prev_status,
+            new_status="verified",
+            actor_id=user.id,
+            notes=f"Mission {m.id} cancelled: {data.reason}",
+        ))
+    record(db, "mission.cancelled", inc, user, mission_id=m.id, declined_by_responder=user.role == "responder")
 
+    if user.role != "responder":
+        enqueue_mission_notification(db, m, "cancelled")
     audit(db, "mission.cancelled", m.id, user, reason=data.reason, notes=data.notes)
     db.commit()
 
@@ -2211,12 +3480,10 @@ def reassign_mission(
     old_m = db.get(Mission, id)
     if not old_m:
         raise HTTPException(404, "Mission not found")
+    inc = get_incident(db, old_m.incident_id, user, True)
+    old_m = db.scalar(select(Mission).where(Mission.id == id).with_for_update().execution_options(populate_existing=True))
     if old_m.status in ("completed", "cancelled"):
         raise HTTPException(409, f"Mission cannot be reassigned in state '{old_m.status}'")
-
-    inc = db.get(Incident, old_m.incident_id)
-    if not inc:
-        raise HTTPException(404, "Incident not found")
 
     new_amb = db.scalar(select(Ambulance).where(Ambulance.id == data.new_ambulance_id).with_for_update())
     new_resp = db.scalar(select(User).where(User.id == data.new_responder_id).with_for_update())
@@ -2224,6 +3491,8 @@ def reassign_mission(
         raise HTTPException(422, "Select an active ambulance and verified responder")
     if new_amb.organization_id != inc.organization_id or new_resp.organization_id != inc.organization_id:
         raise HTTPException(404, "Resource not found in incident organization")
+
+    require_pilot_dispatch_coverage(db, inc, inc.organization_id)
 
     active_conflict = db.scalar(
         select(Mission.id).where(
@@ -2234,6 +3503,7 @@ def reassign_mission(
     if active_conflict:
         raise HTTPException(409, "A selected resource is already assigned to another active mission")
 
+    check_shift_assignment(db, new_amb, new_resp)
     old_m.status = "cancelled"
     old_m.cancel_reason = f"Reassigned: {data.reason}"
     old_m.cancelled_at = now()
@@ -2275,8 +3545,19 @@ def reassign_mission(
         except Exception:
             pass
 
+    assigned_patients = db.scalars(select(Patient).where(Patient.mission_id == old_m.id).with_for_update()).all()
+    patients = [patient for patient in assigned_patients if patient.arrival_status not in TERMINAL_PATIENT_OUTCOMES]
+    if assigned_patients and not patients:
+        raise HTTPException(409, "Complete the existing mission because its patients already have outcomes")
+    if len(patients) > new_amb.patient_capacity:
+        raise HTTPException(409, "Replacement ambulance does not have enough patient capacity")
     db.add(new_m)
-    audit(db, "mission.reassigned", inc.id, user, old_mission_id=old_m.id, new_mission_id=new_m.id, reason=data.reason)
+    db.flush()
+    for patient in patients:
+        patient.mission_id = new_m.id
+    enqueue_mission_notification(db, old_m, "reassigned")
+    enqueue_mission_notification(db, new_m, "replacement_assignment")
+    record(db, "mission.reassigned", inc, user, old_mission_id=old_m.id, new_mission_id=new_m.id, reason=data.reason)
     db.commit()
 
     from app.telemetry import publish_realtime_event
@@ -2401,12 +3682,17 @@ def get_incident_triage(
     db=Depends(get_db),
 ):
     i = get_incident(db, id, user)
-    pts = db.scalars(select(Patient).where(Patient.incident_id == i.id).order_by(Patient.created_at)).all()
+    patients = db.scalars(scoped_patients(i.id, user)).all()
+    rows = [serial(patient) for patient in patients]
+    if user.role not in OPS:
+        for row in rows:
+            row.pop("non_transport_reason", None)
+            row.pop("non_transport_recorded_by_id", None)
     return {
         "incident_id": i.id,
-        "casualties_count": i.casualties_count or len(pts),
-        "triage_summary": i.triage_summary or {},
-        "patients": [serial(p) for p in pts],
+        "casualties_count": i.casualties_count or len(patients),
+        "triage_summary": (i.triage_summary or {}) if user.role not in ("hospital", "responder") else {},
+        "patients": rows,
     }
 
 

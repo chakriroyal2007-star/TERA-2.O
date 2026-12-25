@@ -1,0 +1,950 @@
+{
+  "paper": [
+    [
+      "abstract",
+      "Emergency dispatch decisions depend on more than the distance to the nearest free ambulance. Several incidents may compete for the same vehicle, and a nearby hospital may lack the required service or free beds. This paper presents TERA OPTIMA, a proposed mathematical framework linked to the TERA emergency coordination platform. We inspect the local implementation and separate its existing heuristics from the proposed integer linear programming model. The current code includes weighted incident scoring, greedy multi-patient allocation, hospital ranking and a Dijkstra demonstration graph. It does not contain an integer programming solver or implementations of the six optimization techniques discussed here. The proposed model combines priority-weighted response and transport times with explicit availability, capability and hospital-capacity constraints. Five continuous search methods are assigned to policy calibration, while evolutionary search is reserved for discrete assignment experiments. Worked scenarios give weighted dispatch totals of nineteen and twenty-nine minutes for two feasible mappings and show why a joint decision can differ from a sequential choice. Isolated checks of the existing source also expose a soft capability penalty that can admit a basic vehicle for a critical case. These results illustrate model behavior; they do not establish clinical benefit or operational performance."
+    ],
+    [
+      "index",
+      "Ambulance dispatch, emergency medical services, hospital allocation, integer linear programming, mathematical optimization, resource allocation, routing."
+    ],
+    [
+      "h1",
+      "I. INTRODUCTION"
+    ],
+    [
+      "p",
+      "Emergency medical services (EMS) coordinate vehicles, crews, roads and receiving hospitals. When several reports arrive together, these resources interact. Sending the closest available ambulance to one incident can remove the best option for another. Selecting a nearby hospital also fails if the needed department cannot receive the patient. A useful recommendation therefore needs both a travel estimate and a clear account of resource eligibility."
+    ],
+    [
+      "p",
+      "Closest-idle dispatch remains an understandable baseline, but the objective matters. Earlier work shows that a policy can reduce late arrivals while increasing mean response time [1]. Online decisions also lack knowledge of future calls, whereas an offline benchmark can use the complete arrival sequence [2]. A small snapshot optimizer cannot remove that uncertainty. It can, however, compare the incidents currently waiting for resources under the same stated rules."
+    ],
+    [
+      "p",
+      "TERA is the coordination platform examined in this work. Its local repository contains a React and TypeScript interface, a FastAPI backend, SQLAlchemy models and Alembic migrations for PostgreSQL. It supports incident reporting, operator actions, responder missions, hospital referrals and event updates. Recent research modules add priority scores and allocation recommendations. These modules provide a starting point for experiments, but their presence does not establish that the proposed mathematical framework has been implemented."
+    ],
+    [
+      "p",
+      "TERA OPTIMA is the proposed extension. Its workflow is to validate an incident snapshot, build feasible ambulance and hospital choices, obtain route-time estimates, solve an assignment model and return the result for operator review. Dispatch and referral acceptance remain explicit workflow actions. The objectives are to formulate a feasible joint model, explain where six course techniques fit, and define an evaluation that separates policy effects from assumptions about speed and capacity."
+    ],
+    [
+      "p",
+      "This paper contributes a formulation and a source-grounded implementation account, supported by controlled worked scenarios. It does not claim a new general EMS algorithm, a completed solver integration or a field trial. Section II reviews related methods. Section III presents the model, method mapping, implementation checks and evaluation design. Section IV states the remaining work."
+    ],
+    [
+      "h1",
+      "II. LITERATURE SURVEY"
+    ],
+    [
+      "h2",
+      "A. Dispatch Policies"
+    ],
+    [
+      "p",
+      "Jagtenberg, Bhulai and van der Mei compare closest-idle dispatch with a Markov decision approach and a scalable heuristic [1]. Their findings show a trade-off between lateness and mean response time. Jagtenberg, van den Berg and van der Mei then use offline solutions to benchmark online decisions [2]. Lim, Mamat and Bräunl examine dispatch policies within dynamic ambulance planning [3]. Together, these studies support using several outcome measures instead of judging a policy by one average."
+    ],
+    [
+      "h2",
+      "B. Optimization Models for Ambulance Planning"
+    ],
+    [
+      "p",
+      "Brotcorne, Laporte and Semet distinguish deterministic, probabilistic and dynamic ambulance location models [4]. These planning choices differ from assigning a vehicle to a waiting incident. Yoon, Albert and White connect the location of two ambulance types with dispatch to patients of different priorities through two-stage stochastic programming [5]. Their model shows how vehicle type and uncertain travel conditions can enter one planning problem."
+    ],
+    [
+      "p",
+      "Lei, Lin and Miao consider redeployment when demand and the unavailable times of busy vehicles are uncertain [6]. Bélanger, Ruiz and Soriano review location, relocation and dispatch models and their connections [7]. Wang, Wang, Zhen and Qu also study location and dispatch under demand and traffic uncertainty [8]. TERA OPTIMA adopts a narrower deterministic snapshot. Station placement, future calls and vehicle return times remain outside its initial formulation."
+    ],
+    [
+      "h2",
+      "C. Routing and Travel Time"
+    ],
+    [
+      "p",
+      "Dijkstra finds minimum-cost paths on graphs with nonnegative edge weights [9]. A* uses a heuristic estimate to guide graph search [10]; a consistent lower bound on remaining travel time supports a reliable implementation. Min and colleagues consider uncertain travel times together with signal preemption [11]. Their work is broader than shortest-distance routing. TERA does not implement traffic-signal control, and its small local demonstration graph cannot represent a city-wide traffic feed."
+    ],
+    [
+      "h2",
+      "D. Hospital Selection"
+    ],
+    [
+      "p",
+      "Hospital allocation is a related resource problem, but inpatient planning and emergency referral are different tasks. Zhou, Geng, Jiang and Wang study inpatient room allocation and patient scheduling with equity considerations [12]. Their work motivates attention to capacity and competing demands; it does not validate the hospital-ranking rule in TERA. Our proposed referral model requires a recorded service match and capacity in the particular receiving department, followed by hospital confirmation."
+    ],
+    [
+      "h2",
+      "E. Search and Gradient Methods"
+    ],
+    [
+      "p",
+      "Hooke and Jeeves develop direct search through objective evaluations [13]. Nelder and Mead use a moving geometric simplex to minimize a continuous function without derivatives [14]. These methods suit small policy-calibration problems when the simulation response is nonsmooth or derivatives are unavailable. Simplex Search in this paper means the Nelder–Mead family of direct search, rather than the simplex algorithm for linear programming."
+    ],
+    [
+      "p",
+      "Evolutionary methods can explore discrete candidate mappings. Deb and colleagues describe NSGA-II for multiple objectives and constrained evolutionary search [15]. This is a methodological reference, not a claim that NSGA-II is implemented in TERA. Steepest descent and Newton’s method instead require a differentiable continuous loss. Their planned role is to adjust policy parameters through a smooth surrogate, with feasibility checked again in the discrete model."
+    ],
+    [
+      "h2",
+      "F. Research Gap and Scope"
+    ],
+    [
+      "p",
+      "The reviewed literature already links several EMS decisions. We therefore make no claim that integrated allocation is new. The project-specific gap is between TERA’s current recommendation code and a reproducible model with hard capability rules, coordinated receiving capacity and fair comparisons. The present study defines that model and identifies the implementation work needed to test it. Its worked examples explain decisions without suggesting that small constructed cases establish general superiority."
+    ],
+    [
+      "h1",
+      "III. METHODOLOGY"
+    ],
+    [
+      "h2",
+      "A. Workflow and Verified Implementation"
+    ],
+    [
+      "p",
+      "The intended decision starts after an operator checks the incident. The input snapshot contains waiting incidents, available vehicles, crew eligibility, hospital departments and capacity records. Road travel times should be obtained for feasible ambulance-to-scene and scene-to-hospital pairs. The optimizer returns recommendations and explicit unmet demand. The operator then creates missions through the normal dispatch endpoint; a hospital coordinator accepts or rejects each referral."
+    ],
+    [
+      "p",
+      "The inspected checkout already has backend/app/optimization modules for priority, allocation, hospital ranking, routing and evaluation. The allocation endpoint excludes vehicles in active missions before calling the allocator. The allocator orders incidents by score and repeatedly chooses the remaining vehicle with the lowest local cost until demand is covered or the fleet is exhausted. This is a greedy procedure. Its objective total is not an optimality certificate, despite the linear-programming description in its module header."
+    ],
+    [
+      "p",
+      "Several boundaries affect the model. Vehicle suitability is penalized rather than enforced as a hard constraint. Allocation travel estimates use Haversine distance at an assumed 38 km/h plus 1.5 minutes; hospital ranking uses 42 km/h plus one minute. The hospital ranker excludes diversion and some zero-capacity cases, but specialty mismatch remains a cost. It subtracts occupied and reserved beds while omitting out-of-service beds. The referral-acceptance workflow does subtract those beds and locks the capacity row."
+    ],
+    [
+      "p",
+      "The routing service supports OSRM, Google and Mapbox adapters, caching and a circuit breaker. A separate research wrapper tries a provider and then a 12-node, 14-link demonstration graph using heap-based Dijkstra. This graph has manually assigned distances and speeds. Its endpoint connections are geometric links, so it must not be treated as verified road geometry outside the example corridor. No A* implementation, ILP solver dependency or six-method calibration implementation was found."
+    ],
+    [
+      "h2",
+      "B. Snapshot Data and Assumptions"
+    ],
+    [
+      "p",
+      "Let I be waiting single-patient incidents, A ambulances and H hospital department-capacity units. Each candidate receiving unit represents one service and bed category, avoiding a pooled count across unrelated departments. For incident j, p_j is a positive policy weight and d_j is bed demand. Parameters t_ij and r_jh are estimated response and transport times in minutes. Availability a_i, capability c_ij and hospital service eligibility s_jh are binary inputs. The verified free capacity is B_h."
+    ],
+    [
+      "p",
+      "The core model below assumes one ambulance and one receiving unit per incident. A multi-casualty incident must first be split into patient tasks or handled by an extended vehicle-capacity model. This restriction makes the mathematical example distinct from the current multi-patient greedy allocator. Trained staff must supply medical eligibility and priority. The default scoring weights are software settings, not a validated clinical triage scale."
+    ],
+    [
+      "p",
+      "The current priority function combines severity S_j, waiting score W_j, patient-count score N_j and resource urgency U_j. Waiting contributes five points per elapsed minute, capped at 100. Patient count contributes 25 points per patient, also capped at 100. The default normalized score is"
+    ],
+    [
+      "eq",
+      "q_j = 0.40S_j + 0.25W_j\n+ 0.20N_j + 0.15U_j.",
+      1
+    ],
+    [
+      "p",
+      "For a critical cardiac incident with two patients and ten minutes elapsed, the raw scores are 100, 50, 50 and 100. Substitution in (1) gives 77.5. This calculation was reproduced from the source. The paper’s illustrative weights p_j = 3 and 1 are separate model inputs; they are not claimed to be fitted from q_j or approved medical priorities."
+    ],
+    [
+      "p",
+      "Every input needs a timestamp and an origin. A vehicle location should state whether it came from a responder update, a registry entry or a demonstration fixture. Hospital capacity should identify its department, bed category and last update. If a route provider returns no duration, the pair should remain unavailable until a reviewed fallback supplies one. Replacing an unknown location with a city centre can create an apparently precise but unsupported recommendation."
+    ],
+    [
+      "p",
+      "The operational snapshot should also distinguish availability from vehicle capacity. A four-place vehicle is not four independent ambulances, and it cannot attend two scenes at once. Similarly, an empty bed count does not establish staffing, equipment readiness or acceptance. These are separate eligibility conditions. The initial model assumes they have been checked before optimization; the software must expose any condition it cannot verify."
+    ],
+    [
+      "h2",
+      "C. Proposed Joint Integer Linear Program"
+    ],
+    [
+      "p",
+      "Let x_ij equal one when ambulance i serves incident j; y_jh equal one when j is referred to receiving unit h; and u_j equal one when j remains unassigned. Let M_j be an explicit unmet-demand penalty and β a nonnegative transport-time coefficient. The proposed objective and its two travel components are"
+    ],
+    [
+      "eq",
+      "min Z = R + βD + Σ_j M_j u_j,",
+      2
+    ],
+    [
+      "eq",
+      "R = Σ_{i,j} p_j t_{ij} x_{ij},\nD = Σ_{j,h} p_j r_{jh} y_{jh}.",
+      3
+    ],
+    [
+      "p",
+      "In (3), R and D are priority-weighted response and transport totals. Each incident receives a feasible response and destination or is left unassigned:"
+    ],
+    [
+      "eq",
+      "Σ_i x_{ij} + u_j = 1,  ∀j ∈ I.",
+      4
+    ],
+    [
+      "eq",
+      "Σ_j x_{ij} ≤ a_i,  ∀i ∈ A.",
+      5
+    ],
+    [
+      "eq",
+      "x_{ij} ≤ c_{ij},  ∀i,j.",
+      6
+    ],
+    [
+      "eq",
+      "Σ_h y_{jh} = 1 − u_j,  ∀j ∈ I.",
+      7
+    ],
+    [
+      "eq",
+      "y_{jh} ≤ s_{jh},  ∀j,h.",
+      8
+    ],
+    [
+      "eq",
+      "Σ_j d_j y_{jh} ≤ B_h,  ∀h ∈ H.",
+      9
+    ],
+    [
+      "eq",
+      "x_{ij}, y_{jh}, u_j ∈ {0,1}.",
+      10
+    ],
+    [
+      "p",
+      "Constraint (5) prevents double use and excludes unavailable vehicles. Constraints (6) and (8) reject capability and service mismatches. The receiving capacity in (9) must use total minus occupied, reserved and out-of-service beds for that unit. Values below zero indicate inconsistent input and should stop that candidate from being used. A crew-assignment extension must also prevent double booking a responder."
+    ],
+    [
+      "p",
+      "The unmet-demand term prevents the zero-assignment solution from appearing best merely because all travel costs are positive. M_j must be stated and tested; a small penalty can deliberately prefer leaving a feasible incident unserved. If service coverage is mandatory whenever feasible, use a lexicographic objective that first minimizes priority-weighted unmet demand and then travel cost. A solver must report infeasibility, a time limit and its remaining optimality gap without silently labeling an incumbent optimal."
+    ],
+    [
+      "p",
+      "For multiple patients, one extension introduces integer transported quantities z_ij. Enforce 0 ≤ z_ij ≤ k_i x_ij for vehicle capacity k_i, and Σᵢ z_ij + v_j = n_j for patient demand n_j and unmet patients v_j. Hospital assignments then need patient-level destination quantities. Simply summing vehicle capacities does not prove that all patients have suitable receiving beds. The current code’s multi-patient coverage percentage should therefore not be read as a hospital-admission measure."
+    ],
+    [
+      "p",
+      "The model is linear because all times, priorities, penalties and eligibility flags are fixed for one solve. Multiplying a binary assignment by a known time is a linear term. A future model with congestion affected by its own routing decisions would need different assumptions. Likewise, changing hospital load within the objective should use a declared piecewise-linear or other suitable formulation, rather than quietly treating a changing quantity as a constant."
+    ],
+    [
+      "p",
+      "For a deterministic snapshot, infeasibility can be made explainable by retaining exclusion reasons. An incident may have no available capable vehicle, no reachable receiving service, or insufficient confirmed beds. A time-limited solver may also fail to find a feasible solution even when one exists. These cases should have different labels. The operator needs to see which data or constraint caused the unresolved recommendation."
+    ],
+    [
+      "h2",
+      "D. Graph Routing and Capacity Confirmation"
+    ],
+    [
+      "p",
+      "For G = (V,E), let w_e ≥ 0 be the estimated traversal time of edge e. Route selection provides the minimum path cost used in the assignment matrix:"
+    ],
+    [
+      "eq",
+      "T(s,d) = min_{P:s→d} Σ_{e∈P} w_e.",
+      11
+    ],
+    [
+      "p",
+      "Dijkstra is suitable for fixed nonnegative times. A proposed A* variant needs a lower-bound time heuristic, such as straight-line distance divided by a justified maximum speed. Traffic changes require a new matrix snapshot. Negative weights, missing routes and disconnected components must be handled explicitly. A distance-only fallback should not become a fabricated road ETA."
+    ],
+    [
+      "p",
+      "An optimization result does not reserve a vehicle or bed by itself. TERA’s dispatch handler locks resources and checks for existing active missions. Its PostgreSQL model has unique partial indexes on ambulance and responder for missions whose status is neither completed nor cancelled. Referral acceptance locks the relevant capacity and creates a reservation in the same transaction. These checks must be repeated at approval because a recommendation may already be stale."
+    ],
+    [
+      "h2",
+      "E. Roles of the Six Optimization Techniques"
+    ],
+    [
+      "p",
+      "Table I assigns each course method to a compatible variable type. All six roles are proposed experiments. Five involve continuous policy calibration; evolutionary search concerns discrete allocation. The exact ILP is the principal feasibility model and is separate from this six-method list. It can provide a small-instance reference when a solver is added."
+    ],
+    [
+      "table1"
+    ],
+    [
+      "p",
+      "Let θ collect nonnegative, bounded policy weights and coverage penalties, and let L(θ) denote an evaluation loss on training scenarios. Unidirectional Search minimizes L(θ + αd) over a bounded step length α for a fixed direction d. Hooke–Jeeves tests positive and negative coordinate changes, keeps improvements and reduces step sizes when exploration stalls. Simplex Search compares n + 1 parameter vectors using reflection, expansion, contraction and shrink operations."
+    ],
+    [
+      "p",
+      "For a differentiable surrogate, steepest descent and a damped Newton update are respectively"
+    ],
+    [
+      "eq",
+      "θ_{k+1} = Π(θ_k − α_k ∇L(θ_k)),",
+      12
+    ],
+    [
+      "eq",
+      "θ_{k+1} = Π(θ_k − α_k H_k^{-1}∇L(θ_k)).",
+      13
+    ],
+    [
+      "p",
+      "Here Π projects onto the stated parameter bounds; H_k is the surrogate Hessian. A singular or indefinite Hessian requires a safeguard or another direction. Neither update directly chooses binary x_ij. Evolutionary Search instead encodes a discrete mapping and repairs or rejects repeated vehicles and ineligible destinations before accepting a candidate. Its objective must include the same unmet-demand and transport terms as the exact model."
+    ],
+    [
+      "p",
+      "Calibration and evaluation need different scenarios. Otherwise a parameter setting can fit one fixed workload without improving other cases. Comparisons should use the same number of objective evaluations for derivative-free methods and should report derivative costs for gradient methods. No convergence or runtime advantage is claimed here. Non-smooth assignment changes also mean that a better surrogate loss need not yield a better dispatch policy."
+    ],
+    [
+      "p",
+      "A small teaching loss makes the continuous roles concrete. Let L(u,v) = (u − 2)² + (v − 1)², starting at (0,0). Coordinate exploration with unit steps can reach (1,1), reducing the loss from 5 to 1. Steepest descent with step 0.25 reaches (1,0.5), giving 1.25. The Hessian is twice the identity, so a full Newton step reaches (2,1), where the loss is zero. These are checks on a chosen quadratic, not measurements of ambulance performance."
+    ],
+    [
+      "p",
+      "For evolutionary experiments, a candidate must describe the complete resource mapping. Crossover may combine two feasible parents into an infeasible child by repeating the same ambulance. Repair therefore needs a documented rule and can itself influence outcomes. Save the best feasible candidate found, the evaluation budget and independent-run variation. A population method should not be called exact simply because it matches an ILP solution on a few small examples."
+    ],
+    [
+      "h2",
+      "F. Worked Dispatch and Hospital Allocation"
+    ],
+    [
+      "p",
+      "Table II reproduces the guide’s invented two-incident arithmetic and adds an explicitly illustrative receiving-capacity check. Both ambulances are assumed available and capable. Travel times from A1 to I1 and I2 are 5 and 8 minutes; from A2 they are 7 and 4 minutes. Priorities are 3 and 1. The table’s dispatch totals exclude the transport term, so they explain only the response component of (2)."
+    ],
+    [
+      "table2"
+    ],
+    [
+      "p",
+      "Candidate A is preferred to B for these inputs, with totals 19 and 29 weighted minutes. Its mean response time is 4.5 minutes, compared with 7.5 minutes for B. Both incidents independently prefer different ambulances, so this example does not demonstrate a benefit over nearest-time dispatch. Receiving unit H1 has one suitable free bed and H2 has one; allocating I1 to H1 and I2 to H2 is feasible. Sending both patients to H1 violates (9), regardless of the favorable response total."
+    ],
+    [
+      "p",
+      "A second constructed case exposes contention. Keep priorities 3 and 1, but set the response matrix to rows A1 = (5,6) and A2 = (6,20) minutes. Processing I1 first and choosing its fastest ambulance gives A1→I1 and A2→I2, with total 35. The joint mapping A2→I1 and A1→I2 gives 24. The urgent incident waits one additional minute while the total weighted cost falls by 11. That trade-off requires an explicit operational policy; a lower total alone does not justify it."
+    ],
+    [
+      "h2",
+      "G. Controlled Source Checks and Discussion"
+    ],
+    [
+      "p",
+      "We executed seven deterministic checks in a standalone Python harness. The harness extracts the unchanged relevant function and class bodies from the repository with Python’s abstract syntax tree and supplies synthetic in-memory records. It does not start FastAPI, connect to PostgreSQL or call an external provider. Time is fixed at 19 November 2026, 06:00 UTC. These checks assess arithmetic and selected algorithm behavior, rather than full application integration."
+    ],
+    [
+      "p",
+      "The priority check produced 77.5. On a four-node graph with paths A-B-D = 3000 m and A-C-D = 1700 m, Dijkstra selected A-C-D, with 153 seconds at the common assumed speed of 40 km/h. A multi-patient case assigned all four patients using distinct vehicles. A shortage case with three patients and one two-place ambulance left one patient unserved. A critical cardiac case with only a basic life support vehicle still received a recommendation, confirming that the allocator’s capability penalty is not a hard exclusion."
+    ],
+    [
+      "p",
+      "The remaining checks reproduced Table II and the contention totals. These are deliberately small cases with exact expected outcomes, so no random seed or repeated statistical estimate is involved. They do not measure response-time improvements in a service region. In particular, they do not validate the allocator against the joint ILP, because that solver is not present. They establish useful test conditions for the next implementation stage."
+    ],
+    [
+      "p",
+      "The existing evaluation endpoint cannot supply a fair policy comparison as written. It assumes 32 km/h and 180 seconds turnout for the baseline, but 42 km/h and 45 seconds for the optimized side. Its hospital-bed utilization values are fixed at 62.5% and 84%. It does not call Dijkstra in the metric calculation. Reported gains therefore mix dispatch rules with imposed assumptions and constants; we exclude them as empirical evidence of optimization benefit."
+    ],
+    [
+      "h2",
+      "H. Planned Comparative Simulation"
+    ],
+    [
+      "p",
+      "The next evaluation should compare Baseline 1, nearest available ambulance by distance, and Baseline 2, lowest estimated road travel time, against the proposed model. Both baselines should process the same ordered incident snapshots and obey the same capability and receiving-capacity rules. An unconstrained policy can be included as a separate diagnostic, but its invalid assignments must be counted rather than credited as successful service."
+    ],
+    [
+      "p",
+      "Use scenarios covering one call, simultaneous calls, congestion, a full receiving department, specialized vehicle demand, fleet shortage and a resource-state change. The repository includes a five-incident, six-vehicle demonstration loader with eleven patients and three hospital fixtures. These are synthetic configurations, including their capacity values. The loader writes persistent records and is not a field dataset. The executed checks above use separate in-memory fixtures."
+    ],
+    [
+      "p",
+      "All policies must share the same route matrix, available fleet, hospital snapshot, turnout model and simulated clock. Record mean and high-priority response times, weighted objective, unmet incidents and patients, capability mismatches, receiving suitability, feasibility and recommendation runtime. Report travel estimates separately from observed arrival intervals. Utilization requires a simulated time horizon and busy-time denominator; a multiplier on the fraction of assigned vehicles is not time utilization."
+    ],
+    [
+      "p",
+      "For stochastic workloads, publish scenario-generation rules and seeds, solver version, hardware, stopping criteria and time limits. Use paired repeated scenarios and report dispersion and confidence intervals. If baseline mean T_b is positive, a response-time reduction can be reported as 100(T_b − T_p)/T_b, but the served population must be comparable. Leaving difficult calls unserved can lower the mean while making the service worse. Coverage and priority-specific outcomes must accompany every time comparison."
+    ],
+    [
+      "p",
+      "A paired design should also separate dispatch from routing. First hold the route matrix fixed while comparing assignment rules. Then hold assignments fixed while examining route changes, including a closed edge or a slower corridor. Finally combine both components. This staged evaluation identifies whether a change comes from the allocation policy, the travel information or both. The same separation is needed when adding hospital selection to an ambulance-only baseline."
+    ],
+    [
+      "p",
+      "Unmet demand deserves a patient-level analysis in multi-casualty cases. One incident with four patients is different from one patient even if each counts as a single call. Report the number transported, the number still waiting and the number with a feasible receiving allocation. Use explicit identifiers to prevent the same patient from being counted twice across vehicles. The present checks establish vehicle uniqueness only; they do not verify such an end-to-end patient transfer ledger."
+    ],
+    [
+      "p",
+      "For resource-state changes, keep a snapshot version with every recommendation. At approval, the backend should recheck each resource and reject a stale selection with a specific explanation. Reoptimization may then produce a new proposal, but should not silently change an accepted mission. Record both proposals and the final operator action. This gives a reproducible chain from input data to suggestion to committed dispatch, while preserving the transaction safeguards already present."
+    ],
+    [
+      "h2",
+      "I. Practical Limits and Integration Work"
+    ],
+    [
+      "p",
+      "Before integrating the ILP, validate organization scope, resource freshness and medical capability as candidate filters. The current research routes use role checks but their queries are not consistently scoped to the user’s organization. The priority endpoint also includes unverified reports, and the custom priority weights are stored in process memory. A production design needs durable, versioned configuration and a reproducible record of each input snapshot and approval."
+    ],
+    [
+      "p",
+      "Missing coordinates currently fall back to demonstration-city values in the research allocator. Such values may support a classroom fixture but cannot justify an operational recommendation. Unknown locations should remain unknown and require review. Likewise, hospital specialty labels and capacity freshness need a stated validation rule. These limitations concern input trust as much as solver choice; adding an exact optimizer cannot correct an incorrect resource snapshot."
+    ],
+    [
+      "h1",
+      "IV. CONCLUSION"
+    ],
+    [
+      "p",
+      "TERA provides the data and workflow structure for studying ambulance and hospital allocation. Its present research code supplies transparent heuristics and a small routing example, while TERA OPTIMA defines a proposed joint ILP with hard eligibility and receiving-capacity constraints. The worked scenarios explain weighted assignment and capacity conflicts. The isolated source checks also identify a capability mismatch that a hard-constrained model must prevent."
+    ],
+    [
+      "p",
+      "The next steps are to implement the solver, align route and capacity inputs, enforce scoped candidate selection and run paired simulations under common assumptions. The six course methods should be tested only in their stated roles, with held-out scenarios for calibration. Until operational data and professional review support further claims, TERA OPTIMA remains an academic decision-support framework with controlled examples, not a validated emergency dispatch service."
+    ],
+    [
+      "refs"
+    ]
+  ],
+  "table1": [
+    [
+      "Unidirectional Search",
+      "Continuous α",
+      "Search along fixed direction d; update step α and θ + αd."
+    ],
+    [
+      "Evolutionary Search",
+      "Discrete mapping",
+      "Explore fleet assignments; update feasible ambulance / patient / hospital choices."
+    ],
+    [
+      "Simplex Search",
+      "Continuous θ",
+      "Derivative-free calibration; update n + 1 simplex vertices."
+    ],
+    [
+      "Hooke–Jeeves Method",
+      "Continuous θ, Δ",
+      "Coordinate exploration; update policy weights and step sizes."
+    ],
+    [
+      "Steepest Descent",
+      "Continuous θ",
+      "Smooth surrogate calibration; update θ using negative gradient."
+    ],
+    [
+      "Newton’s Method",
+      "Continuous θ",
+      "Smooth surrogate calibration; update θ using gradient and Hessian."
+    ]
+  ],
+  "table2": [
+    [
+      "A",
+      "A1→I1: 3×5; A2→I2: 1×4",
+      "19 weighted min"
+    ],
+    [
+      "B",
+      "A2→I1: 3×7; A1→I2: 1×8",
+      "29 weighted min"
+    ],
+    [
+      "H valid",
+      "I1→H1; I2→H2; d1=d2=1; B1=B2=1",
+      "1 bed each; feasible"
+    ],
+    [
+      "H invalid",
+      "I1→H1; I2→H1; B1=1",
+      "2 > 1; reject"
+    ]
+  ],
+  "references": [
+    {
+      "original": 1,
+      "citation": "C. J. Jagtenberg, S. Bhulai, and R. D. van der Mei, “Dynamic ambulance dispatching: Is the closest-idle policy always optimal?,” Health Care Manag. Sci., vol. 20, no. 4, pp. 517–531, Dec. 2017, doi: 10.1007/s10729-016-9368-0.",
+      "source": "https://link.springer.com/article/10.1007/s10729-016-9368-0",
+      "note": "Corrected draft page range; author manuscript also inspected."
+    },
+    {
+      "original": 2,
+      "citation": "C. J. Jagtenberg, P. L. van den Berg, and R. D. van der Mei, “Benchmarking online dispatch algorithms for Emergency Medical Services,” Eur. J. Oper. Res., vol. 258, no. 2, pp. 715–725, Apr. 2017, doi: 10.1016/j.ejor.2016.08.061.",
+      "source": "https://www.sciencedirect.com/science/article/pii/S0377221716307007",
+      "note": "Corrected DOI from draft suffix .055 to .061; issue year 2017."
+    },
+    {
+      "original": 9,
+      "citation": "C. S. Lim, R. Mamat, and T. Bräunl, “Impact of ambulance dispatch policies on performance of emergency medical services,” IEEE Trans. Intell. Transp. Syst., vol. 12, no. 2, pp. 624–632, Jun. 2011, doi: 10.1109/TITS.2010.2101063.",
+      "source": "https://research-repository.uwa.edu.au/en/publications/impact-of-ambulance-dispatch-policies-on-performance-of-emergency/",
+      "note": "Retained; matched author institutional record."
+    },
+    {
+      "original": 3,
+      "citation": "L. Brotcorne, G. Laporte, and F. Semet, “Ambulance location and relocation models,” Eur. J. Oper. Res., vol. 147, no. 3, pp. 451–463, Jun. 2003, doi: 10.1016/S0377-2217(02)00364-8.",
+      "source": "https://www.sciencedirect.com/science/article/pii/S0377221702003648",
+      "note": "Corrected DOI from (02)00564-X to (02)00364-8."
+    },
+    {
+      "original": 4,
+      "citation": "S. Yoon, L. A. Albert, and V. M. White, “A stochastic programming approach for locating and dispatching two types of ambulances,” Transp. Sci., vol. 55, no. 2, pp. 275–296, Mar.–Apr. 2021, doi: 10.1287/trsc.2020.1023.",
+      "source": "https://pubsonline.informs.org/doi/10.1287/trsc.2020.1023",
+      "note": "Corrected DOI from .1010 to .1023."
+    },
+    {
+      "original": 10,
+      "citation": "C. Lei, W.-H. Lin, and L. Miao, “A stochastic emergency vehicle redeployment model for an effective response to traffic incidents,” IEEE Trans. Intell. Transp. Syst., vol. 16, no. 2, pp. 898–909, Apr. 2015, doi: 10.1109/TITS.2014.2345480.",
+      "source": "https://experts.arizona.edu/en/publications/a-stochastic-emergency-vehicle-redeployment-model-for-an-effectiv/",
+      "note": "Corrected DOI from .2346985 to .2345480."
+    },
+    {
+      "original": 13,
+      "citation": "V. Bélanger, A. Ruiz, and P. Soriano, “Recent optimization models and trends in location, relocation, and dispatching of emergency medical vehicles,” Eur. J. Oper. Res., vol. 272, no. 1, pp. 1–23, Jan. 2019, doi: 10.1016/j.ejor.2018.02.055.",
+      "source": "https://www.sciencedirect.com/science/article/pii/S0377221718302054",
+      "note": "Retained; publisher metadata matched."
+    },
+    {
+      "original": 14,
+      "citation": "W. Wang, S. Wang, L. Zhen, and X. Qu, “EMS location-allocation problem under uncertainties,” Transp. Res. E, Logist. Transp. Rev., vol. 168, Dec. 2022, Art. no. 102945, doi: 10.1016/j.tre.2022.102945.",
+      "source": "https://www.sciencedirect.com/science/article/pii/S1366554522003222",
+      "note": "Retained; publisher and author manuscript matched."
+    },
+    {
+      "original": 5,
+      "citation": "E. W. Dijkstra, “A note on two problems in connexion with graphs,” Numer. Math., vol. 1, pp. 269–271, Dec. 1959, doi: 10.1007/BF01386390.",
+      "source": "https://link.springer.com/article/10.1007/BF01386390",
+      "note": "Retained; publisher metadata matched."
+    },
+    {
+      "original": 6,
+      "citation": "P. E. Hart, N. J. Nilsson, and B. Raphael, “A formal basis for the heuristic determination of minimum cost paths,” IEEE Trans. Syst. Sci. Cybern., vol. SSC-4, no. 2, pp. 100–107, Jul. 1968, doi: 10.1109/TSSC.1968.300136.",
+      "source": "https://ai.stanford.edu/~nilsson/OnlinePubs-Nils/PublishedPapers/astar.pdf",
+      "note": "Retained; author-hosted paper and publication list matched."
+    },
+    {
+      "original": 11,
+      "citation": "W. Min, L. Yu, P. Chen, M. Zhang, Y. Liu, and J. Wang, “On-demand greenwave for emergency vehicles in a time-varying road network with uncertainties,” IEEE Trans. Intell. Transp. Syst., vol. 21, no. 7, pp. 3056–3068, Jul. 2020, doi: 10.1109/TITS.2019.2923802.",
+      "source": "https://ieeexplore.ieee.org/abstract/document/8751138",
+      "note": "Retained; IEEE publisher metadata and abstract matched."
+    },
+    {
+      "original": 12,
+      "citation": "L. Zhou, N. Geng, Z. Jiang, and X. Wang, “Public hospital inpatient room allocation and patient scheduling considering equity,” IEEE Trans. Autom. Sci. Eng., vol. 17, no. 3, pp. 1124–1139, Jul. 2020, doi: 10.1109/TASE.2019.2942990.",
+      "source": "https://www.sugli.sjtu.edu.cn/teacher1/2346.html",
+      "note": "Corrected all draft authors and DOI .2954848 to .2942990. Author institutional publication list verifies complete title, authors, issue year, volume, pages and DOI."
+    },
+    {
+      "original": 7,
+      "citation": "R. Hooke and T. A. Jeeves, “‘Direct search’ solution of numerical and statistical problems,” J. ACM, vol. 8, no. 2, pp. 212–229, Apr. 1961, doi: 10.1145/321062.321069.",
+      "source": "https://projects.csail.mit.edu/jacm/jacm61.html",
+      "note": "Retained; journal bibliography and author commentary at https://garfield.library.upenn.edu/classics1980/A1980JK10100001.pdf matched; ACM full page access restricted."
+    },
+    {
+      "original": 8,
+      "citation": "J. A. Nelder and R. Mead, “A simplex method for function minimization,” Comput. J., vol. 7, no. 4, pp. 308–313, Jan. 1965, doi: 10.1093/comjnl/7.4.308.",
+      "source": "https://academic.oup.com/comjnl/article-abstract/7/4/308/354237",
+      "note": "Retained; publisher metadata matched. Published erratum concerns statistical matrix factors, not the role mapping used here."
+    },
+    {
+      "original": 15,
+      "citation": "K. Deb, A. Pratap, S. Agarwal, and T. Meyarivan, “A fast and elitist multiobjective genetic algorithm: NSGA-II,” IEEE Trans. Evol. Comput., vol. 6, no. 2, pp. 182–197, Apr. 2002, doi: 10.1109/4235.996017.",
+      "source": "https://ieeexplore.ieee.org/abstract/document/996017/metrics",
+      "note": "Retained; IEEE publisher metadata and abstract matched."
+    }
+  ],
+  "report": [
+    [
+      "page"
+    ],
+    [
+      "h1",
+      "1. Architecture and user workflow"
+    ],
+    [
+      "p",
+      "The browser application uses React 18, TypeScript, React Router, TanStack Query, Vite and Leaflet. Nginx serves the built frontend and proxies API/WebSocket traffic. FastAPI exposes the workflow, authentication, administration, speech, companion, routing, research optimization and DBMS Studio routers. SQLAlchemy models target persistent relational storage; Alembic revisions 0001 through 0023 describe schema changes. PostgreSQL 16 and Redis 7 are configured in Compose. Redis supports rate limits and route caching; durable application events are stored in SQL."
+    ],
+    [
+      "code",
+      "Browser (React / TypeScript / Leaflet)\n    | HTTPS / same-origin REST and WebSocket\nNginx -> FastAPI -> SQLAlchemy -> PostgreSQL\n                    |-> Redis (limits / route cache)\n                    |-> local private files or S3-compatible storage\n                    |-> SMTP / Google OIDC\n                    |-> routing providers (OSRM / Google / Mapbox)\n                    |-> speech / companion providers (when configured)"
+    ],
+    [
+      "p",
+      "Six roles appear in the membership and permission design: citizen, operator, responder, hospital, analyst and admin. Citizen reporting can use anonymous tracking capabilities. Operators manage intake, dispatch and closure; responders update assigned missions; hospital staff manage referrals and bed capacity; analysts view reports; administrators manage resources and access. Role checks and organization checks are distinct. The newer optimization router has explicit role dependencies but broad queries, so its scope cannot be inferred from the older architecture document."
+    ],
+    [
+      "h2",
+      "Core operational sequence"
+    ],
+    [
+      "p",
+      "A public report stores an incident and tracking information. An operator verifies or updates the report and selects ambulance and responder resources. Dispatch creates a mission after locking the relevant resources and checking active assignments. A responder progresses through assigned, acknowledged, en_route, on_scene, transporting, handover and completed. Cancellation is represented separately. Hospital referral acceptance reserves a bed; arrival/handover updates referral and capacity records. Closure records the operational outcome rather than automatically discharging a patient from a bed."
+    ],
+    [
+      "p",
+      "Useful workflow routes include POST /api/v1/public/incidents, POST /api/v1/incidents/{id}/verify, POST /api/v1/incidents/{id}/dispatch, POST /api/v1/missions/{id}/progress, POST /api/v1/incidents/{id}/referrals and POST /api/v1/referrals/{id}/decision. Appendix B lists the complete static route catalog and source handler locations."
+    ],
+    [
+      "h2",
+      "Database domains and relations"
+    ],
+    [
+      "p",
+      "Identity and access records include users, roles, memberships, organizations, permissions, sessions, challenges and invitations. Incidents connect reports, history, evidence, patients and missions. Ambulances belong to organizations and may be linked to hospitals. Hospitals own departments; departments own capacity categories. Referrals link incidents/patients with capacity; reservations track the bed state. Telemetry, ETA prediction, ranking weights and optimization execution logs support later modules. Companion protocols, translations, sessions, messages and call records form another domain."
+    ],
+    [
+      "p",
+      "The actual mapped schema is enumerated in Appendix A. Do not reuse the supplied guide’s historical count of 41 tables and 65 foreign keys without checking this checkout. The model and migration history are authoritative for this source review, but a live database can differ if migrations have not been applied. Static declarations are not evidence that a deployed database has the same constraints. schema_v1.py is a frozen 17-table initial schema used by migration 0001; it is excluded from the active-model count and dictionary to avoid double counting."
+    ],
+    [
+      "h2",
+      "Transaction and integrity boundaries"
+    ],
+    [
+      "p",
+      "Mission model indexes one_active_ambulance and one_active_responder are unique with predicate status NOT IN ('completed', 'cancelled'). The dispatch handler locks incident, ambulance and responder rows and separately checks existing active missions. Migration 0023 drops an incident-level active-mission index if present to allow more than one ambulance per incident. A recommendation alone does not commit a mission or reserve beds."
+    ],
+    [
+      "p",
+      "Capacity update and referral acceptance handlers use row locks and subtract out_of_service as well as occupied and reserved beds. The current Capacity model explicitly checks nonnegative values but does not declare occupied + reserved + out_of_service <= total as a database check. That stronger condition is enforced by relevant application paths; it must not be advertised as a current universal SQL constraint. Concurrent and direct SQL behavior need integration testing."
+    ],
+    [
+      "page"
+    ],
+    [
+      "h1",
+      "2. Implemented algorithms and research boundaries"
+    ],
+    [
+      "table",
+      [
+        "Component",
+        "Observed implementation",
+        "Boundary"
+      ],
+      [
+        [
+          "priority.py",
+          "Four-factor normalized score: severity .40, wait .25, patients .20, urgency .15. Waiting capped at 100; patient score capped at 100.",
+          "Decision-support settings, not clinically validated triage. Custom router weights are process-local."
+        ],
+        [
+          "allocation.py",
+          "Sort descending by score; repeatedly choose minimum-cost unused active vehicle; subtract carried patients.",
+          "Greedy local selection, no ILP solver or global optimality bound."
+        ],
+        [
+          "hospital_ranking.py",
+          "Travel .35, free-bed score .30, specialty .20, incoming demand .15; sort ascending.",
+          "Specialty is soft; counts pooled across departments; out-of-service omitted."
+        ],
+        [
+          "dijkstra.py",
+          "heapq shortest path; local 12-node / 14-bidirectional-link demonstration graph.",
+          "Manually coded graph, not a verified city-wide road dataset; endpoint links are geometric."
+        ],
+        [
+          "routing/service.py",
+          "Provider selection, rounded-coordinate Redis cache, circuit breaker; distance-only unavailable fallback.",
+          "External provider responses and credentials were not tested."
+        ],
+        [
+          "evaluation.py",
+          "FIFO nearest baseline vs greedy allocator with formula-based summary metrics.",
+          "Different travel speeds/turnout and fixed utilization values confound reported improvements."
+        ]
+      ]
+    ],
+    [
+      "h2",
+      "Allocation cost and behavior"
+    ],
+    [
+      "p",
+      "For each candidate, allocation.py adds 2 times ETA, subtracts 15 times priority_score/100, then adds medical and capacity penalties. High-acuity incidents incur 25 cost units when the vehicle type is not recognized as advanced/ALS/ICU. Using ALS for a low-acuity case adds 5 units. A vehicle smaller than remaining demand adds 30 units; excess capacity adds 2 units per unused place. Cost is rounded to two decimals and clipped below at 1. For a given incident, priority_discount is the same across vehicles; incident ordering is what gives priority its main allocation effect."
+    ],
+    [
+      "p",
+      "ETA uses rounded Haversine kilometres divided by 38 km/h plus 1.5 minutes. Missing coordinates fall back to Tirupati demonstration coordinates. The standalone allocator only filters active vehicles; the router supplies active-mission filtering. It does not choose responders or enforce organization scope. The output records recommended assignments and unserved patients. The allocation route logs summary counts and runtime to optimization_executions when that write succeeds; it does not persist a complete reproducible input/output snapshot or dispatch missions automatically."
+    ],
+    [
+      "h2",
+      "Hospital score details"
+    ],
+    [
+      "p",
+      "The ranker loads hospitals with operating_status Operational and known coordinates, excluding diversion. It computes free beds as max(0,total-occupied-reserved) and rejects hospitals with no relevant aggregate beds. The travel score is min(100,2.5*ETA), bed score is clamp(100-10*free_beds,0,100), and demand score is min(100,20*active_referrals). Specialty match is based on string membership; no match receives a score of 65 rather than rejection. The displayed recommendation score is clipped 100-cost, not a calibrated probability of successful admission."
+    ],
+    [
+      "p",
+      "This ranking is different from the proposed hard-constrained receiving-unit model and from the older dispatch_intelligence.py advisory ranker. dispatch_intelligence.py also scores ETA, capability, readiness and workload with separate persisted DispatchRankingWeights. Its fallback location logic uses Bengaluru coordinates, whereas the research allocator uses Tirupati. A unified location and eligibility policy is still needed."
+    ],
+    [
+      "h2",
+      "Routing and telemetry"
+    ],
+    [
+      "p",
+      "RoutingService selects OSRM, Google or Mapbox, checks a Redis cache keyed by rounded coordinates and provider, then uses a circuit breaker to avoid repeated failed requests. Default cache TTL is 300 seconds, failure threshold is three, and reset interval is 60 seconds. Its straight-line fallback returns duration_seconds=None and status unavailable. The research Dijkstra wrapper first accepts a provider road result; otherwise it snaps to the local demonstration graph and adds endpoint links. It can label this result as a road network route even though those connector segments have not been road-validated."
+    ],
+    [
+      "p",
+      "Mission and referral models store decision ETA, distance, route polyline, provider and timestamps. ETA prediction records compare predicted duration with actual arrival. Ambulance telemetry history stores mission-linked coordinates and timestamps. Demo frontend animation and constant-speed movement are simulations; they do not prove live GPS transmission. Source files Map.tsx, MapView.tsx and Operations.tsx connect visualization and operational screens."
+    ],
+    [
+      "h2",
+      "Other backend modules"
+    ],
+    [
+      "p",
+      "DBMS Studio exposes schema inspection, relational views, SQL execution gates and functional-dependency teaching tools. algorithms.py actually implements attribute closure, superkey checks, candidate-key search and normal-form analysis. It also implements minimal-cover reduction. The docstring mentions dependency preservation and lossless join, but no standalone implementation of those tests was found. Speech modules handle recording, transcription, extraction, corrections and report generation. Companion modules manage guidance protocols, language content, sessions, chat, tools and provider integration. Clinical quality of these modules is outside this source audit."
+    ],
+    [
+      "h2",
+      "Authentication, files and events"
+    ],
+    [
+      "p",
+      "security.py and auth.py implement password hashing, cookies, refresh/session state, email challenges, optional TOTP and Google OIDC integration. Evidence and speech storage paths handle file metadata and private retrieval. realtime.py supplies notifications and a WebSocket route backed by persisted events. The presence of these mechanisms is source evidence, not a penetration-test result. The code includes development defaults, compatibility routes and newer research code that need a deployment-specific review."
+    ],
+    [
+      "page"
+    ],
+    [
+      "h1",
+      "3. Proposed mathematical framework"
+    ],
+    [
+      "p",
+      "The paper’s core model is a single-patient snapshot ILP. Binary x_ij chooses an ambulance, y_jh chooses a receiving department-capacity unit and u_j marks unserved demand. Minimize sum(p_j*t_ij*x_ij) + beta*sum(p_j*r_jh*y_jh) + sum(M_j*u_j). Every incident has exactly one ambulance or is unserved. Each available ambulance serves at most one new incident. x_ij cannot exceed capability c_ij; y_jh cannot exceed service suitability s_jh. Receiving choices sum to 1-u_j, and sum(d_j*y_jh) cannot exceed verified free capacity B_h."
+    ],
+    [
+      "p",
+      "The unmet penalty is explicit because minimizing positive travel costs with optional service otherwise prefers assigning no vehicles. If all feasible calls must be served before time cost is considered, use a lexicographic service-coverage objective. Select penalties and priorities through a stated policy, not by claiming they represent clinical benefit. No solver package was found in backend/pyproject.toml or the allocation implementation. OR-Tools and PuLP remain candidate future integrations."
+    ],
+    [
+      "p",
+      "The current allocator supports several patients by allocating vehicle capacity. To extend the ILP, use integer transported quantities bounded by each selected vehicle’s capacity, plus explicit unmet-patient variables. Split receiving demand into patient tasks or add compatible flow variables. A single incident-level hospital binary is insufficient when patients need different departments or multiple hospitals. Crew availability and an approval-time snapshot check also belong in an operational extension."
+    ],
+    [
+      "h2",
+      "Six course methods"
+    ],
+    [
+      "table",
+      [
+        "Method",
+        "Variable / exact planned update"
+      ],
+      [
+        [
+          "Unidirectional Search",
+          "Continuous α; Search along fixed direction d; update step α and θ + αd."
+        ],
+        [
+          "Evolutionary Search",
+          "Discrete mapping; Explore fleet assignments; update feasible ambulance / patient / hospital choices."
+        ],
+        [
+          "Simplex Search",
+          "Continuous θ; Derivative-free calibration; update n + 1 simplex vertices."
+        ],
+        [
+          "Hooke–Jeeves Method",
+          "Continuous θ, Δ; Coordinate exploration; update policy weights and step sizes."
+        ],
+        [
+          "Steepest Descent",
+          "Continuous θ; Smooth surrogate calibration; update θ using negative gradient."
+        ],
+        [
+          "Newton’s Method",
+          "Continuous θ; Smooth surrogate calibration; update θ using gradient and Hessian."
+        ]
+      ]
+    ],
+    [
+      "p",
+      "Five methods concern continuous calibration: Unidirectional Search, Simplex Search, Hooke-Jeeves, Steepest Descent and Newton. Evolutionary Search concerns discrete mappings. The supplied draft incorrectly counts these continuous methods in places. Simplex Search is Nelder-Mead-style direct search over n+1 vertices; it is not the LP simplex algorithm. Gradient and Hessian methods require a smooth surrogate and cannot directly optimize the binary assignment variables."
+    ],
+    [
+      "p",
+      "Use parameter bounds, normalization where appropriate, and a stated training loss. Keep held-out evaluation scenarios separate. Evolutionary candidates must be repaired or rejected when they violate availability, capability, uniqueness or receiving capacity. Compare against exact small-instance solutions when an ILP solver is implemented. No implementation or comparative outcome for these six methods is claimed in this checkout."
+    ],
+    [
+      "page"
+    ],
+    [
+      "h1",
+      "4. Controlled checks and worked scenarios"
+    ],
+    [
+      "h2",
+      "Guide scenario and hospital capacity"
+    ],
+    [
+      "p",
+      "The guide supplies invented travel times: A1 to (I1,I2) = (5,8) minutes; A2 = (7,4); priorities are (3,1). Mapping A1-I1/A2-I2 yields 19 weighted minutes. Reversing gives 29. Mean response times are 4.5 and 7.5 minutes. Both incidents prefer different vehicles, so this does not establish a gain over nearest-time dispatch. Add suitable units H1 and H2 with one bed each: one patient per unit is feasible, while both patients at H1 exceed its capacity. These extra hospital numbers are illustrative additions, not guide measurements."
+    ],
+    [
+      "h2",
+      "Contention and trade-off"
+    ],
+    [
+      "p",
+      "In a separate invented matrix A1=(5,6), A2=(6,20) with priorities (3,1), priority-first nearest-time gives 35 weighted minutes. Jointly assigning A2-I1 and A1-I2 gives 24. The higher-priority patient waits six rather than five minutes. This example shows why a lower total and a faster urgent response are different objectives. Both calculations are exhaustively checked by the generation script."
+    ],
+    [
+      "h2",
+      "Reproducibility of local checks"
+    ],
+    [
+      "p",
+      "scripts/generate_tera_documents.py reads the selected source bodies with ast, compiles those bodies unchanged and evaluates them using synthetic SimpleNamespace records. This avoids database/provider side effects and missing application dependencies. The checked functions are priority scoring, assignment cost, travel estimation, greedy allocation, Haversine distance and RoadGraph/Dijkstra. The check timestamp is fixed at 2026-11-19T06:00:00+00:00. No random generator is used. Full outputs are recorded in tmp/tera_documents/controlled_checks.json."
+    ],
+    [
+      "p",
+      "The selected checks passed. They are intentionally narrower than running backend/tests: no PostgreSQL instance, Redis service, HTTP app, authentication workflow or external provider was exercised. No solver runtime, statistical confidence interval, field response improvement or clinical outcome can be inferred from these checks."
+    ],
+    [
+      "h2",
+      "Why existing comparison metrics are not research evidence"
+    ],
+    [
+      "p",
+      "evaluation.py sets baseline speed to 32 km/h and turnout to 180 s, optimized speed to 42 km/h and turnout to 45 s. It adds index*120 s queue delay on one side and multiplies optimized response by a priority factor on the other. Baseline bed utilization is fixed at 62.5 and optimized at 84.0, regardless of the hospitals argument. Vehicle utilization is also derived using fixed multipliers. The Dijkstra algorithm is not called to calculate these metrics. The resulting percentages mix assumptions with policy behavior and cannot establish a causal optimization improvement."
+    ],
+    [
+      "h2",
+      "Fair simulation design"
+    ],
+    [
+      "p",
+      "Baseline 1 selects the nearest available eligible vehicle by distance. Baseline 2 selects the eligible vehicle with the lowest road ETA. Process a documented incident order and use the same matrices, clocks, capacity, capability and turnout assumptions for both baselines and the proposed model. Include single incidents, simultaneous arrivals, congestion, full departments, specialized capability, shortage and changed resource state. Preserve accepted missions. Publish seeds and repeat counts for any generated workload."
+    ],
+    [
+      "p",
+      "Report mean and high-priority response times, weighted objective, unserved incidents and patients, mismatch counts, hospital suitability, feasibility, recommendation runtime and any solver gap. Pair each time statistic with coverage, since dropping difficult calls can improve the mean. Busy-time utilization needs an observation horizon. Estimate uncertainty with paired repeated scenarios and held-out workloads. No such region-scale evaluation has been completed in this document-generation run."
+    ],
+    [
+      "page"
+    ],
+    [
+      "h1",
+      "5. Setup and operations"
+    ],
+    [
+      "h2",
+      "Prerequisites and configuration"
+    ],
+    [
+      "p",
+      "Compose expects Docker Engine/Desktop with Compose v2. Development uses Python 3.12+, PostgreSQL 16, Redis, and a Node version compatible with the checked-in frontend lockfile. Install backend dependencies from its own pyproject/lockfile; the root and api requirements serve different entry points. Frontend scripts are build, test and e2e. Use fresh local secrets and keep provider credentials in private configuration."
+    ],
+    [
+      "p",
+      "The current .env.example is production-oriented: ENVIRONMENT=production, HTTPS public URL, secure cookies and blank secrets. infrastructure/configure_local.py replaces legacy placeholder strings that are no longer present in several fields, so running it alone does not populate every required blank secret or replace <SECURE_PASSWORD> in DATABASE_URL. It also leaves production settings. The following instructions explicitly complete the local configuration; they were checked against source but not executed as a deployment."
+    ],
+    [
+      "code",
+      "python3 infrastructure/configure_local.py\n# Edit the private .env before starting services.\n# If .env already exists, the helper intentionally leaves it unchanged."
+    ],
+    [
+      "table",
+      [
+        "Setting",
+        "Local development value / action"
+      ],
+      [
+        [
+          "ENVIRONMENT / DEV_MODE",
+          "development / true (local development only)"
+        ],
+        [
+          "PUBLIC_URL / COOKIE_SECURE",
+          "http://localhost:8080 / false"
+        ],
+        [
+          "SECRET_KEY",
+          "Generate a unique random value of at least 32 characters."
+        ],
+        [
+          "POSTGRES_PASSWORD",
+          "Generate a unique database password."
+        ],
+        [
+          "DATABASE_URL",
+          "postgresql+psycopg://tera:<your-password>@postgres:5432/tera; match POSTGRES_PASSWORD; URL-encode reserved characters."
+        ],
+        [
+          "S3_ENDPOINT",
+          "Empty for persistent local recording/file storage; configure S3 only when intended."
+        ],
+        [
+          "SMTP_HOST / PORT / TLS",
+          "mailpit / 1025 / false for local inbox"
+        ],
+        [
+          "REDIS_URL",
+          "redis://redis:6379/0"
+        ],
+        [
+          "OSRM_URL",
+          "Provide a reachable prepared OSRM service, or expect unavailable provider directions / explicitly labeled research demonstration fallback."
+        ]
+      ]
+    ],
+    [
+      "code",
+      "docker compose up --build\n# App: http://localhost:8080\n# API docs: http://localhost:8080/api/docs\n# Mailpit inbox: http://localhost:8025"
+    ],
+    [
+      "p",
+      "backend/Dockerfile runs alembic upgrade head before Uvicorn. main.py also calls metadata.create_all and bootstrap_defaults unless TESTING is true. In this checkout bootstrap_defaults seeds accounts, hospitals and ambulances and resets matching user passwords. This differs from the README claim of an empty system and interactive-only bootstrap. Do not treat startup as read-only or use it against an operational database. Shared seeded credentials are intentionally not reproduced here. Inspect and remove or guard this bootstrap behavior before any real deployment."
+    ],
+    [
+      "p",
+      "The interactive command python -m app.bootstrap refuses when an administrator already exists, so the README’s first-admin flow can conflict with automatic startup seeding. This is an implementation discrepancy, not an action taken during this review. Existing user accounts and configuration were left untouched."
+    ],
+    [
+      "h2",
+      "Optional provider and routing setup"
+    ],
+    [
+      "p",
+      "For Google sign-in, configure the backend client ID/secret and a redirect URI matching PUBLIC_URL plus /api/v1/auth/google/callback. Do not place secrets in frontend VITE variables. Speech, companion and telephony require their own server-side provider credentials. Provider availability and consent flows were not tested here. The optional Compose routing profile only starts osrm-routed with /data/routing.osrm; it does not download, extract or partition a road dataset. Prepare compatible OSRM data separately or configure a suitable routing service."
+    ],
+    [
+      "p",
+      "The object-storage profile supplies MinIO and a private-bucket initializer; configure matching access settings before using it. Local persistent storage uses recordings_data mounted at /data/recordings. External deployment requires HTTPS, unique secrets, correct origin settings, private storage, tested backups and monitoring. Vercel’s api/index.py is an alternate application entry point; the static site alone does not provision a managed PostgreSQL/Redis stack."
+    ],
+    [
+      "h2",
+      "Tests and operational commands"
+    ],
+    [
+      "code",
+      "docker compose -f infrastructure/docker-compose.test.yml up -d --wait\ncd backend\nuv sync --frozen --extra test\nuv run pytest -q\n\n# In frontend/ in a separate shell:\nnpm ci\nnpm run build\nnpm test\nnpx playwright install chromium\nnpm run e2e"
+    ],
+    [
+      "p",
+      "These are repository commands for an isolated environment, not claimed execution results. Test fixtures truncate test data and enforce a database-name suffix; inspect conftest.py before running. Keep tests away from operational storage. The repository includes workflow, routing, persistence, auth, speech, companion, analytics and research-optimization test modules. The source-only checks in this run do not replace them."
+    ],
+    [
+      "p",
+      "Backup and restore entry points include scripts/db_backup.sh, scripts/db_restore.sh and infrastructure/backup.sh and restore.sh. Read each script’s connection settings and target before use; restore is a data-changing operation. The CI workflow runs project checks and security tooling, but its presence does not establish the current CI status. No deployment, migration, restore, seed endpoint or account operation was invoked while generating these documents."
+    ],
+    [
+      "page"
+    ],
+    [
+      "h1",
+      "6. Verification, limitations and source references"
+    ],
+    [
+      "p",
+      "The local code takes precedence over the older README, architecture notes and supplied guide where they disagree. This review found automatic seeding despite empty-startup documentation, development SQLite fallback despite PostgreSQL-only statements, partial clinical suitability despite hard-eligibility descriptions, and a missing aggregate capacity SQL check despite guide claims. The documentation records these facts without modifying application behavior."
+    ],
+    [
+      "p",
+      "The research priority endpoint commits calculated incident scores during a GET request. Its incident query includes reported and active lifecycle states, not only verified reports. Allocation includes reported, verified and active incidents. Research queries are broad across organizations. The comparison route loads up to 30 non-hoax incidents without a controlled workload definition and does not consistently restrict active or available resources. Priority weights live in a module global, so multiple workers or restarts can disagree."
+    ],
+    [
+      "p",
+      "The demonstration load endpoint writes persistent synthetic fixtures; the reset endpoint deletes DEMO-prefixed incidents and some related records but is not a general rollback of every created hospital, ambulance or dependency. Neither was called. Treat these routes as classroom/demo tools until their authorization, scope, cleanup and transaction behavior have been tested. Displayed sample hospitals, capacities, personnel and speed assumptions are fixture content, not verified live resources."
+    ],
+    [
+      "p",
+      "Source basis: the four supplied documents were read as reference material: OT_GROUP14.docx, TERA_Complete_Project_and_Optimization_Guide.pdf (18 pages), the IEEE Transactions Word template, and the NILES 2024 reference PDF (4 pages). The NILES article supplies a layout/tone comparison, not evidence of TERA performance. Its DOI is 10.1109/NILES63360.2024.10753153. Template instructions governed formatting where consistent with the user’s explicit requirements; publisher submission prompts inside the template were not treated as authorization to publish or contact anyone."
+    ],
+    [
+      "p",
+      "The IEEE paper retains the requested title and exact four author identities, affiliation wording and email addresses. It uses a full-width title/author block followed by two columns; the abstract contains no citations or equations. All 15 references appear in order of first citation. The original draft’s TFRE conclusion and unsupported implementation wording were replaced. The generator, content file and verification artifacts support reproduction of the two requested deliverables."
+    ]
+  ]
+}

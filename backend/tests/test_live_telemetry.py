@@ -1,7 +1,6 @@
-import pytest
 from datetime import datetime, timezone, timedelta
 from app.db import SessionLocal
-from app.models import Incident, Mission, Ambulance, Organization, User, AmbulanceTelemetryHistory
+from app.models import Incident, Mission, Ambulance, Organization, AmbulanceTelemetryHistory
 from app.telemetry import (
     TelemetryInput,
     ingest_mission_telemetry,
@@ -86,7 +85,7 @@ def test_telemetry_ingestion_and_downsampling(client, staff, authenticated):
             heading=120.0,
             accuracy=4.0,
         )
-        res2 = ingest_mission_telemetry(db, m, t2)
+        ingest_mission_telemetry(db, m, t2)
         hist2 = db.query(AmbulanceTelemetryHistory).filter_by(mission_id=m.id).all()
         assert len(hist2) == 1  # Downsampled, no new row
 
@@ -98,7 +97,7 @@ def test_telemetry_ingestion_and_downsampling(client, staff, authenticated):
             heading=125.0,
             accuracy=3.5,
         )
-        res3 = ingest_mission_telemetry(db, m, t3)
+        ingest_mission_telemetry(db, m, t3)
         hist3 = db.query(AmbulanceTelemetryHistory).filter_by(mission_id=m.id).all()
         assert len(hist3) == 2
 

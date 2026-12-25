@@ -1,4 +1,4 @@
-import hashlib, hmac, secrets, smtplib, time, base64
+import hashlib, hmac, secrets, smtplib, ssl, time, base64
 from threading import Lock
 from datetime import timedelta, timezone
 from email.message import EmailMessage
@@ -61,16 +61,18 @@ def limited(key, limit=10, seconds=60):
         raise HTTPException(429, "Too many requests; please try again later", headers={"Retry-After": str(seconds)})
 
 
-def send_email(email, subject, body):
+def send_email(email, subject, body, *, message_id=None):
     s = settings()
     msg = EmailMessage()
     msg["From"] = s.mail_from
     msg["To"] = email
     msg["Subject"] = subject
+    if message_id:
+        msg["Message-ID"] = message_id
     msg.set_content(body)
     with smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=10) as client:
         if s.smtp_tls:
-            client.starttls()
+            client.starttls(context=ssl.create_default_context())
         if s.smtp_user:
             client.login(s.smtp_user, s.smtp_password)
         client.send_message(msg)
@@ -138,54 +140,15 @@ def issue(db, user, request, response, family_id=None):
     audit(db, "session.created", sess.id, user)
 
 
-def identity(token, db):
+def identity(token, db, audience="tera"):
     try:
-        claims = jwt.decode(token or "", settings().secret_key, algorithms=["HS256"], issuer="tera", audience="tera")
+        claims = jwt.decode(token or "", settings().secret_key, algorithms=["HS256"], issuer="tera", audience=audience)
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Please sign in")
     user_id = claims.get("sub", "")
     sid = claims.get("sid", "")
     sess = db.get(Session, sid) if sid else None
     user = db.get(User, user_id) if user_id else None
-    if not user and "email" in claims:
-        user = db.scalar(select(User).where(User.email == claims["email"].lower()))
-        if not user:
-            from .bootstrap import bootstrap_defaults
-            try:
-                bootstrap_defaults(db)
-                user = db.scalar(select(User).where(User.email == claims["email"].lower()))
-            except Exception:
-                pass
-
-    # If session was not found in this container/replica DB, reconstruct it from valid token claims:
-    if not sess and user and not user.suspended and sid:
-        sess = Session(
-            id=sid,
-            user_id=user.id,
-            refresh_hash=digest(sid),
-            csrf_hash=claims.get("csrf_hash", digest(sid)),
-            expires_at=now() + timedelta(days=14),
-            revoked=False,
-        )
-        db.add(sess)
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-            sess = db.get(Session, sid)
-
-    # If session was rotated recently during concurrent requests, allow active sibling session:
-    if sess and sess.revoked:
-        active_sibling = db.scalar(
-            select(Session).where(
-                Session.family_id == sess.family_id,
-                Session.revoked.is_(False),
-                Session.created_at >= now() - timedelta(minutes=5),
-            )
-        )
-        if active_sibling:
-            sess = active_sibling
-
     expires_at = sess.expires_at if sess else None
     if expires_at and expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -201,12 +164,54 @@ def identity(token, db):
     return user, sess
 
 
+def issue_responder_access(db, user, request):
+    expires_at = now() + timedelta(minutes=15)
+    session = Session(
+        user_id=user.id,
+        refresh_hash=digest(secrets.token_urlsafe(48)),
+        csrf_hash=digest(secrets.token_urlsafe(32)),
+        expires_at=expires_at,
+        user_agent=request.headers.get("user-agent", "")[:256],
+    )
+    db.add(session)
+    db.flush()
+    token = jwt.encode({
+        "sub": user.id, "sid": session.id, "exp": expires_at,
+        "iat": now(), "iss": "tera", "aud": "tera-responder",
+    }, settings().secret_key, algorithm="HS256")
+    audit(db, "session.created", session.id, user, channel="responder_app")
+    return token, expires_at
+
+
 def current(request: Request, db=Depends(get_db)):
+    auth_scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if not request.cookies.get("tera_access") and auth_scheme.lower() == "bearer":
+        route = request.scope["route"].path
+        if route.startswith("/api/v1/"):
+            route = route[len("/api/v1"):]
+        elif route.startswith("/api/"):
+            route = route[len("/api"):]
+        if (request.method, route) not in {
+            ("GET", "/auth/me"), ("GET", "/missions"), ("GET", "/missions/{id}"),
+            ("POST", "/missions/{id}/progress"), ("POST", "/missions/{id}/telemetry"),
+            ("POST", "/missions/{id}/cancel"), ("POST", "/missions/{id}/complete-without-transport"),
+            ("GET", "/missions/{id}/support"), ("POST", "/missions/{id}/support"),
+            ("GET", "/responder/notifications"), ("GET", "/responder/notifications/device"), ("POST", "/responder/notifications/device"), ("POST", "/responder/notifications/{id}/read"),
+            ("GET", "/responder/shift"), ("POST", "/responder/shift/start"),
+            ("POST", "/responder/shift/readiness"), ("POST", "/responder/shift/end"),
+        }:
+            raise HTTPException(403, "Native responder sessions are limited to assigned mission operations")
+        user, native_session = identity(token, db, audience="tera-responder")
+        request.state.native_responder_session_id = native_session.id
+        if user.role != "responder":
+            raise HTTPException(403, "Responder access is required")
+        return user
     user, sess = identity(request.cookies.get("tera_access"), db)
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         csrf = request.headers.get("x-csrf-token", "")
         if not csrf or not hmac.compare_digest(digest(csrf), sess.csrf_hash):
             raise HTTPException(403, "Invalid CSRF token")
+    request.state.session_family_id = sess.family_id
     return user
 
 

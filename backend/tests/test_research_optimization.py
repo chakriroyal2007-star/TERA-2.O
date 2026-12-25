@@ -1,26 +1,18 @@
 """Tests for TERA 2.0 Research-Based Optimization Engine."""
 import pytest
 from datetime import datetime, timezone, timedelta
-from app.models import Incident, Ambulance, Hospital, Department, Capacity, Mission
+from app.models import Incident, Ambulance
 from app.optimization.priority import (
     calculate_incident_priority,
     PriorityWeights,
-    calculate_severity_score,
-    calculate_waiting_time_score,
-    calculate_patient_count_score,
 )
 from app.optimization.dijkstra import (
     RoadGraph,
-    haversine_distance_meters,
-    build_demonstration_road_graph,
-    calculate_shortest_road_route,
 )
 from app.optimization.allocation import (
     allocate_ambulances_to_incidents,
-    compute_assignment_cost,
 )
-from app.optimization.hospital_ranking import rank_hospitals_for_transfer
-from app.optimization.evaluation import run_baseline_vs_optimized_evaluation, compute_improvement_pct
+from app.optimization.evaluation import compute_improvement_pct
 
 
 def test_priority_scoring_formula():

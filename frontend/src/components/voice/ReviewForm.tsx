@@ -1,7 +1,6 @@
 import React from "react";
 import {
   ArrowUpRight,
-  LocateFixed,
   Upload,
   X,
   User,
@@ -12,12 +11,13 @@ import { ExtractedIncidentData } from "../../api";
 
 interface ReviewFormProps {
   detectedLanguage: string;
+  guidedSource?: "typed" | "browser_speech";
   transcript: string;
   setTranscript: (t: string) => void;
   followBusy: boolean;
-  updateVoiceDetails: (correct?: boolean) => void;
+  updateVoiceDetails: (correct?: boolean, correctedText?: string) => void;
   extraction: ExtractedIncidentData | null;
-  setExtraction: React.Dispatch<React.SetStateAction<ExtractedIncidentData | null>>;
+  setExtraction: (extraction: ExtractedIncidentData) => void;
   followUp: string;
   setFollowUp: (val: string) => void;
   englishTranslation: string;
@@ -31,8 +31,6 @@ interface ReviewFormProps {
   setAddress: (a: string) => void;
   latitude: string;
   longitude: string;
-  geoBusy: boolean;
-  locateGps: () => void;
   onLocationChange?: (lat: string, lng: string, address: string) => void;
   affectedPeople: string;
   setAffectedPeople: (p: string) => void;
@@ -42,6 +40,8 @@ interface ReviewFormProps {
   setVehicles: (v: string) => void;
   hazards: string;
   setHazards: (h: string) => void;
+  resources: string[];
+  setResources: (resources: string[]) => void;
   reporterName: string;
   setReporterName: (n: string) => void;
   reporterPhone: string;
@@ -57,6 +57,7 @@ interface ReviewFormProps {
 
 export function ReviewForm({
   detectedLanguage,
+  guidedSource,
   transcript,
   setTranscript,
   followBusy,
@@ -76,8 +77,6 @@ export function ReviewForm({
   setAddress,
   latitude,
   longitude,
-  geoBusy,
-  locateGps,
   onLocationChange,
   affectedPeople,
   setAffectedPeople,
@@ -87,6 +86,8 @@ export function ReviewForm({
   setVehicles,
   hazards,
   setHazards,
+  resources,
+  setResources,
   reporterName,
   setReporterName,
   reporterPhone,
@@ -102,15 +103,14 @@ export function ReviewForm({
   return (
     <div className="voice-review-section">
       <div className="review-header">
-        <h3>Review speech information</h3>
-        <span className="lang-pill">
-          🗣️ Detected: {detectedLanguage.toUpperCase()}
-        </span>
+        <h3>{guidedSource ? "Review emergency details" : "Review speech information"}</h3>
+        {detectedLanguage && <span className="lang-pill">Language {detectedLanguage.toUpperCase()}</span>}
       </div>
 
+      {guidedSource === "browser_speech" && <p role="status">The transcription service was unavailable. Review the words captured by your browser.</p>}
       <div className="transcript-box">
         <label className="section-label">
-          Original Spoken Transcript (Editable)
+          {guidedSource === "typed" ? "Typed report (editable)" : guidedSource === "browser_speech" ? "Browser speech text (editable)" : "Spoken transcript (editable)"}
         </label>
         <textarea
           className="transcript-textarea"
@@ -126,12 +126,28 @@ export function ReviewForm({
         disabled={followBusy}
         onClick={() => updateVoiceDetails(true)}
       >
-        Re-extract corrected transcript
+        {guidedSource === "typed" ? "Update fields from edited text" : "Re-extract corrected transcript"}
       </button>
 
       {extraction && (
         <section className="panel" aria-label="Report clarification">
           <p>Review all details before submitting. Optional questions do not prevent submission.</p>
+          {extraction.counts_unclear && <p role="status">Check the counts. The assistance total is left blank when the numbers conflict.</p>}
+          {extraction.safe_count_to_confirm != null && extraction.safe_people == null && (
+            <div>
+              <button
+                type="button"
+                className="secondary"
+                disabled={followBusy || submitting}
+                onClick={() => updateVoiceDetails(
+                  true,
+                  `${transcript}\nCorrection: ${extraction.safe_count_to_confirm} people are safe.`,
+                )}
+              >
+                Confirm {extraction.safe_count_to_confirm} {extraction.safe_count_to_confirm === 1 ? "person is" : "people are"} safe
+              </button>
+            </div>
+          )}
           {extraction.follow_up_questions?.map((q, i) => (
             <p key={i}>{q}</p>
           ))}
@@ -255,25 +271,7 @@ export function ReviewForm({
           }}
         >
           <label style={{ margin: 0, fontWeight: 600 }}>Address or Nearby Landmark</label>
-          <button
-            type="button"
-            className="secondary"
-            disabled={geoBusy}
-            onClick={locateGps}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.35rem",
-              fontSize: "0.8rem",
-              padding: "0.3rem 0.65rem",
-              borderRadius: "6px",
-              color: "#38bdf8",
-              cursor: "pointer",
-            }}
-          >
-            <LocateFixed size={14} />
-            {geoBusy ? "Detecting GPS…" : "Use My Current GPS"}
-          </button>
+          <a href="#incident-location-controls">Emergency location map</a>
         </div>
         <input
           type="text"
@@ -285,11 +283,18 @@ export function ReviewForm({
           }}
           required
         />
-        {latitude && longitude && (
-          <small style={{ color: "#34d399", display: "block", marginTop: "0.25rem" }}>
-            📍 GPS Coordinates Attached: {latitude}, {longitude}
-          </small>
-        )}
+        <div className="two-fields">
+          <label>
+            Latitude (optional)
+            <input type="number" min="-90" max="90" step="any" value={latitude}
+              onChange={(event) => onLocationChange?.(event.target.value, longitude, address)} />
+          </label>
+          <label>
+            Longitude (optional)
+            <input type="number" min="-180" max="180" step="any" value={longitude}
+              onChange={(event) => onLocationChange?.(latitude, event.target.value, address)} />
+          </label>
+        </div>
       </div>
 
       <div className="two-fields">
@@ -298,10 +303,18 @@ export function ReviewForm({
           <input
             type="number"
             min="0"
-            placeholder="e.g. 5"
+            max="100000"
+            step="1"
+            placeholder="Leave blank if unknown"
+            aria-label="People requiring assistance"
             value={affectedPeople}
             onChange={(e) => setAffectedPeople(e.target.value)}
           />
+          {extraction?.total_people != null && extraction.safe_people != null &&
+            !extraction.missing_people && !extraction.unknown_condition_people &&
+            affectedPeople === String(extraction.total_people - extraction.safe_people) && (
+              <small>{extraction.total_people} total − {extraction.safe_people} confirmed safe</small>
+            )}
         </label>
 
         <label>
@@ -314,6 +327,16 @@ export function ReviewForm({
           />
         </label>
       </div>
+
+      <label>
+        Requested assistance
+        <input
+          type="text"
+          key={resources.join(", ")}
+          defaultValue={resources.join(", ")}
+          onBlur={(event) => setResources(event.target.value.split(",").map((item) => item.trim()).filter(Boolean))}
+        />
+      </label>
 
       <div className="two-fields">
         <label>

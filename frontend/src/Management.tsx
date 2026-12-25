@@ -298,7 +298,167 @@ function Bars({ data }: { data: Record<string, number> }) {
     </div>
   );
 }
+type StaffedWindow = { weekday: number; start: string; end: string };
+type PilotArea = {
+  latitude: number; longitude: number; radius_km: number;
+  staffed_from: string; staffed_until: string; active: boolean; approval_reference: string;
+  supported_categories: string[] | null;
+  staffing_timezone: string | null;
+  weekly_staffing: StaffedWindow[] | null;
+  approval_revision: number;
+};
+
+function PilotAreaForm({ organization, savedArea }: { organization: string; savedArea?: PilotArea | null }) {
+  const [windows, setWindows] = useState<StaffedWindow[]>(savedArea?.weekly_staffing ?? []);
+  const [timezone, setTimezone] = useState(savedArea?.staffing_timezone ?? "Asia/Kolkata");
+  const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  function updateWindow(index: number, patch: Partial<StaffedWindow>) {
+    setWindows((previous) => previous.map((window, position) => position === index ? { ...window, ...patch } : window));
+  }
+
+  return (
+    <DataForm path={`/organizations/${organization}/pilot-area`} method="PUT" submit="Save staffed coverage"
+      transform={(data) => ({
+        ...data, active: data.active === "active", weekly_staffing: windows,
+        staffing_timezone: windows.length ? timezone.trim() : null,
+      })}
+      fields={[
+        { name: "latitude", value: savedArea?.latitude, label: "Center latitude", type: "number", min: -90, max: 90 },
+        { name: "longitude", value: savedArea?.longitude, label: "Center longitude", type: "number", min: -180, max: 180 },
+        { name: "radius_km", value: savedArea?.radius_km, label: "Coverage radius (km)", type: "number", min: 0.01, max: 100 },
+        { name: "staffed_from", value: savedArea?.staffed_from, label: "Approved date range starts (ISO timestamp with time zone)" },
+        { name: "staffed_until", value: savedArea?.staffed_until, label: "Approved date range ends (ISO timestamp with time zone)" },
+        { name: "approval_reference", value: savedArea?.approval_reference, label: "Operating approval reference" },
+        { name: "supported_categories", label: "Approved emergency categories (select all that apply)",
+          multiple: true, required: false, value: savedArea?.supported_categories ?? [], options: [
+          { value: "medical", label: "Medical emergency" },
+          { value: "road_collision", label: "Road collision" },
+          { value: "fire", label: "Fire" },
+          { value: "disaster", label: "Disaster or structural collapse" },
+          { value: "other", label: "Other emergency" },
+        ] },
+        { name: "active", value: savedArea?.active ? "active" : "inactive", label: "Public coverage status", options: [
+          { value: "inactive", label: "Inactive" }, { value: "active", label: "Active during staffed window" },
+        ] },
+      ]}
+    >
+      <fieldset>
+        <legend>Recurring staffed hours</legend>
+        <p>Add weekly shifts within the approved date range. With no shifts, the date range represents one continuous staffed window.</p>
+        {!!windows.length && <label>Staffing time zone
+          <input value={timezone} required maxLength={80} onChange={(event) => setTimezone(event.target.value)} />
+        </label>}
+        {windows.map((window, index) => (
+          <div key={index} className="two-fields">
+            <label>Shift day
+              <select value={window.weekday} onChange={(event) => updateWindow(index, { weekday: Number(event.target.value) })}>
+                {weekdays.map((day, value) => <option key={day} value={value}>{day}</option>)}
+              </select>
+            </label>
+            <label>Shift starts
+              <input type="time" required value={window.start} onChange={(event) => updateWindow(index, { start: event.target.value })} />
+            </label>
+            <label>Shift ends
+              <input type="time" required value={window.end} onChange={(event) => updateWindow(index, { end: event.target.value })} />
+            </label>
+            <button className="secondary" type="button" onClick={() => setWindows((previous) => previous.filter((_, position) => position !== index))}>
+              Remove shift
+            </button>
+          </div>
+        ))}
+        <button className="secondary" type="button" disabled={windows.length >= 28}
+          onClick={() => setWindows((previous) => [...previous, { weekday: 0, start: "09:00", end: "17:00" }])}>Add weekly shift</button>
+      </fieldset>
+    </DataForm>
+  );
+}
+
+function PilotApprovalForm({ organization, area }: { organization: string; area: PilotArea }) {
+  const path = `/organizations/${organization}/pilot-approval`;
+  const approval = useQuery({
+    queryKey: ["pilot-operating-approval", organization, area.approval_revision],
+    queryFn: () => api<{
+      status: "approved" | "needs_review" | "suspended";
+      policy_reference: string;
+      readiness_note: string;
+      escalation_contact: string;
+      fallback_procedure: string;
+      suspension_reason: string | null;
+    } | null>(path),
+  });
+  const saved = approval.data;
+  return (
+    <Panel title="Pilot operating approval">
+      {approval.isLoading && <Loading />}
+      <ErrorBox error={approval.error} />
+      {approval.isSuccess && (
+        <>
+          <p role="status">{saved ? label(saved.status) : "Awaiting operating approval"}</p>
+          {saved?.suspension_reason && <p>{saved.suspension_reason}</p>}
+          <p>Review the area, categories, staffing, escalation contact, and fallback procedure before approving. Changes to coverage settings require a new approval.</p>
+          {area.supported_categories?.length ? (
+            <DataForm key={area.approval_revision} path={path} method="PUT" submit="Approve pilot operation"
+              transform={(data) => ({ ...data, approval_revision: area.approval_revision })}
+              fields={[
+                { name: "policy_reference", label: "Approved operating policy reference", value: saved?.policy_reference },
+                { name: "readiness_note", label: "Documented readiness", type: "textarea", value: saved?.readiness_note },
+                { name: "escalation_contact", label: "Escalation contact", value: saved?.escalation_contact },
+                { name: "fallback_procedure", label: "Emergency fallback procedure", type: "textarea", value: saved?.fallback_procedure },
+              ]}
+            />
+          ) : <p>Save the approved emergency categories before submitting operating approval.</p>}
+          {saved?.status === "approved" && (
+            <DataForm path={path + "/suspend"} submit="Suspend pilot operation"
+              fields={[{ name: "reason", label: "Suspension reason" }]} />
+          )}
+        </>
+      )}
+    </Panel>
+  );
+}
+
+function PilotHospitalsForm({ organization }: { organization: string }) {
+  const path = `/organizations/${organization}/pilot-hospitals`;
+  const hospitals = useQuery({
+    queryKey: ["hospitals", "pilot-candidates"],
+    queryFn: () => apiList<{ id: string; name: string; verification_status: string; operating_status: string }>("/hospitals"),
+  });
+  const selected = useQuery({
+    queryKey: ["pilot-hospitals", organization],
+    queryFn: () => api<{ hospital_ids: string[]; approval_revision: number }>(path),
+  });
+  const current = selected.data;
+  return (
+    <Panel title="Pilot receiving hospitals">
+      <p>Choose approved hospital partners for this organization. Changes to the list require a new operating approval.</p>
+      {(hospitals.isLoading || selected.isLoading) && <Loading />}
+      <ErrorBox error={hospitals.error || selected.error} />
+      {current && hospitals.data && (
+        <DataForm key={current.approval_revision} path={path} method="PUT" submit="Save receiving hospitals"
+          transform={(data) => ({ ...data, approval_revision: current.approval_revision })}
+          fields={[{
+            name: "hospital_ids", label: "Receiving hospitals (select all that apply)", multiple: true,
+            required: false, value: current.hospital_ids,
+            options: hospitals.data.filter((hospital) => (
+              hospital.verification_status?.toLowerCase() === "approved" && hospital.operating_status?.toLowerCase() === "operational"
+            ) || current.hospital_ids.includes(hospital.id)).map((hospital) => ({
+              value: hospital.id, label: `${hospital.name} · ${hospital.operating_status}`,
+            })),
+          }]} />
+      )}
+    </Panel>
+  );
+}
+
 export function Resources() {
+  const [pilotOrganization, setPilotOrganization] = useState("");
+  const [hospitalPin, setHospitalPin] = useState<[number, number] | null>(null);
+  const pilotArea = useQuery({
+    queryKey: ["pilot-area", pilotOrganization],
+    queryFn: () => api<PilotArea | null>(`/organizations/${pilotOrganization}/pilot-area`),
+    enabled: !!pilotOrganization,
+  });
+  const savedArea = pilotArea.data;
   const org = useQuery({
     queryKey: ["organizations"],
     queryFn: () => apiList<any>("/organizations"),
@@ -335,6 +495,12 @@ export function Resources() {
           <DataForm
             path="/hospitals"
             submit="Register hospital"
+            transform={(data) => ({
+              ...data,
+              latitude: data.latitude ?? hospitalPin?.[0] ?? null,
+              longitude: data.longitude ?? hospitalPin?.[1] ?? null,
+            })}
+            onSuccess={() => setHospitalPin(null)}
             fields={[
               { name: "organization_id", label: "Organization", options: opts },
               { name: "name", label: "Hospital name" },
@@ -352,8 +518,38 @@ export function Resources() {
               },
             ]}
           />
+          <Map
+            points={hospitalPin ? [{ latitude: hospitalPin[0], longitude: hospitalPin[1], name: "Hospital entrance" }] : []}
+            onLocationSelect={(latitude, longitude) => setHospitalPin([latitude, longitude])}
+            showControls={false}
+          />
+          {hospitalPin && (
+            <p className="muted">
+              Selected pin: {hospitalPin[0].toFixed(6)}, {hospitalPin[1].toFixed(6)}{" "}
+              <button type="button" className="secondary" onClick={() => setHospitalPin(null)}>Clear pin</button>
+            </p>
+          )}
         </Panel>
       </div>
+      <Panel title="Pilot service area">
+        <label>
+          Control organization
+          <select value={pilotOrganization} onChange={(event) => setPilotOrganization(event.target.value)}>
+            <option value="">Select an organization</option>
+            {opts.map((organization) => <option key={organization.value} value={organization.value}>{organization.label}</option>)}
+          </select>
+        </label>
+        {pilotOrganization && pilotArea.isLoading && <Loading />}
+        {pilotOrganization && pilotArea.error && <ErrorBox error={pilotArea.error} />}
+        {savedArea && <p role="status">
+          {savedArea.active ? "Enabled for the scheduled window" : "Inactive"} · {date(savedArea.staffed_from)} to {date(savedArea.staffed_until)}
+        </p>}
+        {pilotOrganization && pilotArea.isSuccess && (
+          <PilotAreaForm key={pilotOrganization} organization={pilotOrganization} savedArea={savedArea} />
+        )}
+      </Panel>
+      {pilotOrganization && savedArea && <PilotHospitalsForm key={pilotOrganization} organization={pilotOrganization} />}
+      {pilotOrganization && savedArea && <PilotApprovalForm key={pilotOrganization} organization={pilotOrganization} area={savedArea} />}
       <Panel title="Ambulance registry">
         <DataForm
           path="/ambulances"
@@ -413,14 +609,12 @@ export function Resources() {
                       />
                     </td>
                     <td>
-                      <Action
-                        secondary
-                        method="PATCH"
-                        path={"/ambulances/" + a.id}
-                        body={{ active: !a.active }}
-                      >
-                        {a.active ? "Remove from service" : "Return to service"}
-                      </Action>
+                      <details key={String(a.active)}>
+                        <summary>{a.active ? "Remove from service" : "Return to service"}</summary>
+                        <DataForm path={"/ambulances/" + a.id} method="PATCH" submit="Confirm service status"
+                          fields={[{ name: "service_reason", label: "Service change reason" }]}
+                          transform={(values) => ({ ...values, active: !a.active })} />
+                      </details>
                     </td>
                   </tr>
                 ))}
@@ -692,8 +886,20 @@ export function Account({ user }: { user: User }) {
     </>
   );
 }
+function formatWorkerStatus(worker?: { status: string; observed_at: string | null }) {
+  const labels: Record<string, string> = {
+    running: "Running",
+    error: "Last processing cycle failed",
+    not_reporting: "No recent heartbeat",
+    monitor_unavailable: "Monitoring unavailable",
+    disabled: "Disabled",
+  };
+  const status = worker ? labels[worker.status] || "Unknown" : "Unavailable";
+  return worker?.observed_at ? `${status} · ${date(worker.observed_at)}` : status;
+}
+
 export function System() {
-  const q = useQuery({ queryKey: ["system"], queryFn: () => api("/system") });
+  const q = useQuery({ queryKey: ["system"], queryFn: () => api("/system"), refetchInterval: 15_000 });
   return (
     <>
       <PageHead eyebrow="TERA Admin / System" title="Deployment health.">
@@ -708,9 +914,25 @@ export function System() {
             <dl className="system-grid">
               {Object.entries({
                 Environment: q.data.environment,
+                Readiness: label(q.data.readiness?.status),
+                "Recording volume": label(q.data.readiness?.checks.storage),
+                "Object storage": label(q.data.readiness?.checks.object_storage),
+                "Database backup": label(q.data.backup?.status),
+                "Last successful backup": q.data.backup?.last_success_at ? date(q.data.backup.last_success_at) : "—",
                 Database: q.data.health.database || q.data.health.status,
                 Redis: q.data.health.rate_limiter || "unavailable",
                 "Email configured": q.data.email_host_configured ? "Yes" : "No",
+                "Reservation worker": formatWorkerStatus(q.data.workers?.reservation),
+                "Responder notification worker": formatWorkerStatus(q.data.workers?.responder_email),
+                "Responder email queue": q.data.responder_email_outbox?.enabled ? "Enabled" : "Disabled",
+                "Queued or retrying": (q.data.responder_email_outbox?.counts.queued || 0) +
+                  (q.data.responder_email_outbox?.counts.retrying || 0),
+                "Processing": q.data.responder_email_outbox?.counts.processing || 0,
+                "Accepted by SMTP": q.data.responder_email_outbox?.counts.submitted || 0,
+                "Failed": q.data.responder_email_outbox?.counts.failed || 0,
+                "Responder push queue": q.data.responder_push_outbox?.enabled ? "Enabled" : "Disabled",
+                "Push tickets accepted": q.data.responder_push_outbox?.counts.submitted || 0,
+                "Failed push attempts": q.data.responder_push_outbox?.counts.failed || 0,
                 "Google configured": q.data.google_configured ? "Yes" : "No",
                 "MFA required for staff": q.data.mfa_required_privileged
                   ? "Yes"

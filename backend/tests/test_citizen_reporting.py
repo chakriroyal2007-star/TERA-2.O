@@ -52,12 +52,14 @@ def test_2_telugu_voice_report(client):
 
     ext = res["extraction"]
     assert ext["category"] == "road_collision"
-    assert ext["affected_people"] == 5
+    assert ext["total_people"] == 5
+    assert ext["injured_people"] == 2
+    assert ext["affected_people"] is None
     assert ext["severity"] == "critical"
     assert "Annamayya Nagar" in ext["location_text"]
     assert "Ambulance" in ext["requested_assistance"]
-    assert ext["english_translation"] is not None
-    assert "accident" in ext["english_translation"].lower()
+    assert ext["english_translation"] is None
+    assert ext["source_transcript"] == telugu_text
 
 
 def test_3_other_indian_languages(client):
@@ -68,7 +70,8 @@ def test_3_other_indian_languages(client):
     assert r_hi.status_code == 200
     assert r_hi.json()["detected_language"] == "hi"
     assert r_hi.json()["extraction"]["category"] == "road_collision"
-    assert r_hi.json()["extraction"]["affected_people"] == 5
+    assert r_hi.json()["extraction"]["injured_people"] == 5
+    assert r_hi.json()["extraction"]["affected_people"] is None
 
     # Tamil
     tamil_text = "சென்னையில் பெரிய விபத்து ஐந்து பேர் படுகாயம் உடனடியாக ஆம்புலன்ஸ் தேவை"

@@ -115,7 +115,9 @@ def test_hospital_onboarding_and_referral_lifecycle(client, staff, authenticated
     v_res = operator.post(f"/api/v1/incidents/{inc_id}/verify", json={"priority": "critical", "note": "Verified highway collision"})
     assert v_res.status_code == 200, v_res.text
 
-    # Get patients on incident
+    # Register a patient explicitly before viewing the patient list.
+    patient = operator.post(f"/api/v1/incidents/{inc_id}/patients", json={"name": "Registered trauma patient"})
+    assert patient.status_code == 201, patient.text
     pts_res = operator.get(f"/api/v1/incidents/{inc_id}/patients")
     assert pts_res.status_code == 200
     patients = pts_res.json()

@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import (
     String,
     Text,
@@ -28,6 +28,10 @@ def now():
     return datetime.now(timezone.utc)
 
 
+def tracking_expiry():
+    return now() + timedelta(days=30)
+
+
 class Identity:
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -36,6 +40,47 @@ class Identity:
 class Organization(Identity, Base):
     __tablename__ = "organizations"
     name: Mapped[str] = mapped_column(String(160), unique=True)
+
+
+class PilotServiceArea(Base):
+    __tablename__ = "pilot_service_areas"
+    organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), primary_key=True)
+    latitude: Mapped[float] = mapped_column(Float)
+    longitude: Mapped[float] = mapped_column(Float)
+    radius_km: Mapped[float] = mapped_column(Float)
+    staffed_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    staffed_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    active: Mapped[bool] = mapped_column(Boolean)
+    approval_reference: Mapped[str] = mapped_column(String(200))
+    supported_categories: Mapped[list | None] = mapped_column(JSON)
+    staffing_timezone: Mapped[str | None] = mapped_column(String(80))
+    weekly_staffing: Mapped[list | None] = mapped_column(JSON)
+    approval_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    __table_args__ = (
+        CheckConstraint("staffed_until > staffed_from", name="pilot_staffed_window"),
+        CheckConstraint("radius_km > 0 AND radius_km <= 100", name="pilot_coverage_radius"),
+    )
+
+
+class PilotReceivingHospital(Base):
+    __tablename__ = "pilot_receiving_hospitals"
+
+    organization_id: Mapped[str] = mapped_column(ForeignKey("pilot_service_areas.organization_id", ondelete="CASCADE"), primary_key=True)
+    hospital_id: Mapped[str] = mapped_column(ForeignKey("hospitals.id"), primary_key=True)
+
+
+class PilotOperatingApproval(Base):
+    __tablename__ = "pilot_operating_approvals"
+
+    organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True)
+    approved_revision: Mapped[int] = mapped_column(Integer)
+    active: Mapped[bool] = mapped_column(Boolean)
+    policy_reference: Mapped[str] = mapped_column(String(200))
+    readiness_note: Mapped[str] = mapped_column(String(500))
+    escalation_contact: Mapped[str] = mapped_column(String(200))
+    fallback_procedure: Mapped[str] = mapped_column(String(500))
+    suspension_reason: Mapped[str | None] = mapped_column(String(500))
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class User(Identity, Base):
@@ -130,6 +175,15 @@ class Session(Identity, Base):
     user_agent: Mapped[str] = mapped_column(String(256), default="")
 
 
+class OperatorDeskDuty(Base):
+    __tablename__ = "operator_desk_duties"
+
+    session_family_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Challenge(Identity, Base):
     __tablename__ = "challenges"
     email: Mapped[str] = mapped_column(String(254), index=True)
@@ -153,8 +207,14 @@ class Invitation(Identity, Base):
 class Incident(Identity, Base):
     __tablename__ = "incidents"
     case_id: Mapped[str | None] = mapped_column(String(32), unique=True, index=True, nullable=True)
+    reporting_for: Mapped[str | None] = mapped_column(String(16))
+    intake_coverage: Mapped[str | None] = mapped_column(String(20))
     idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
     tracking_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    tracking_owner_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", name="incident_tracking_owner", ondelete="SET NULL"), index=True,
+    )
+    tracking_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=tracking_expiry)
     organization_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), index=True)
     hospital_id: Mapped[str | None] = mapped_column(ForeignKey("hospitals.id", ondelete="SET NULL"), nullable=True, index=True)
     category: Mapped[str] = mapped_column(String(32))
@@ -184,6 +244,7 @@ class Incident(Identity, Base):
     priority_breakdown: Mapped[dict | None] = mapped_column(JSON, default=dict)
 
     __table_args__ = (
+        CheckConstraint("reporting_for IN ('self', 'nearby', 'elsewhere')", name="incident_reporting_for_valid"),
         CheckConstraint("casualties_count >= 0", name="incident_casualties_nonnegative"),
         CheckConstraint("latitude BETWEEN -90 AND 90"),
         CheckConstraint("longitude BETWEEN -180 AND 180"),
@@ -229,6 +290,8 @@ class VoiceRecording(Identity, Base):
     duration: Mapped[float] = mapped_column(Float, default=0.0)
     checksum: Mapped[str] = mapped_column(String(64))
     recording_status: Mapped[str] = mapped_column(String(24), default="uploaded")
+    draft_access_hash: Mapped[str | None] = mapped_column(String(64))
+    draft_access_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class TranscriptionJob(Identity, Base):
@@ -290,7 +353,19 @@ class Hospital(Identity, Base):
     diversion_status: Mapped[bool] = mapped_column(Boolean, default=False)
     operating_hours: Mapped[str | None] = mapped_column(String(100), default="24/7 Emergency")
     last_capacity_update: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    __table_args__ = (CheckConstraint("latitude BETWEEN -90 AND 90"), CheckConstraint("longitude BETWEEN -180 AND 180"))
+    entrance_latitude: Mapped[float | None] = mapped_column(Float)
+    entrance_longitude: Mapped[float | None] = mapped_column(Float)
+    ambulance_access_instructions: Mapped[str | None] = mapped_column(Text)
+    emergency_access_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    emergency_access_verified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+
+    __table_args__ = (
+        CheckConstraint("latitude BETWEEN -90 AND 90"), CheckConstraint("longitude BETWEEN -180 AND 180"),
+        CheckConstraint("(entrance_latitude IS NULL) = (entrance_longitude IS NULL)",
+                        name="hospital_entrance_coordinate_pair"),
+        CheckConstraint("entrance_latitude BETWEEN -90 AND 90", name="hospital_entrance_latitude_range"),
+        CheckConstraint("entrance_longitude BETWEEN -180 AND 180", name="hospital_entrance_longitude_range"),
+    )
 
 
 class Department(Identity, Base):
@@ -313,8 +388,11 @@ class Capacity(Identity, Base):
     occupied: Mapped[int] = mapped_column(Integer, default=0)
     reserved: Mapped[int] = mapped_column(Integer, default=0)
     out_of_service: Mapped[int] = mapped_column(Integer, default=0)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirmed_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     __table_args__ = (
         UniqueConstraint("department_id", "kind"),
+        CheckConstraint("occupied + reserved + out_of_service <= total", name="capacity_within_total"),
         CheckConstraint("total >= 0 AND occupied >= 0 AND reserved >= 0 AND out_of_service >= 0"),
     )
 
@@ -336,6 +414,7 @@ class CapacityHistory(Identity, Base):
 class Patient(Identity, Base):
     __tablename__ = "patients"
     incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id"), index=True)
+    mission_id: Mapped[str | None] = mapped_column(ForeignKey("missions.id", name="fk_patients_mission_id"), index=True)
     name: Mapped[str] = mapped_column(String(120), default="Unidentified Patient")
     triage_priority: Mapped[str] = mapped_column(String(24), default="immediate")
     age: Mapped[int | None] = mapped_column(Integer)
@@ -346,6 +425,9 @@ class Patient(Identity, Base):
     assigned_hospital_id: Mapped[str | None] = mapped_column(ForeignKey("hospitals.id"))
     referral_id: Mapped[str | None] = mapped_column(ForeignKey("referrals.id"))
     arrival_status: Mapped[str] = mapped_column(String(40), default="pending")
+    non_transport_reason: Mapped[str | None] = mapped_column(Text)
+    non_transport_recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    non_transport_recorded_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     start_triage_color: Mapped[str | None] = mapped_column(String(20), default="red")
 
 
@@ -374,6 +456,7 @@ class Mission(Identity, Base):
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
     location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    location_accuracy_meters: Mapped[float | None] = mapped_column(Float)
     decision_eta_seconds: Mapped[int | None] = mapped_column(Integer)
     decision_distance_meters: Mapped[float | None] = mapped_column(Float)
     decision_route_polyline: Mapped[str | None] = mapped_column(Text)
@@ -438,7 +521,11 @@ class Referral(Identity, Base):
     referred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     arrived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
-        CheckConstraint("status IN ('pending','accepted','rejected','arrived','handed_over')"),
+        CheckConstraint("status IN ('pending','accepted','rejected','arrived','handed_over','expired','cancelled')"),
+        Index("one_open_patient_referral", "patient_id", unique=True,
+              postgresql_where=text("patient_id IS NOT NULL AND status IN ('pending','accepted','arrived')")),
+        Index("one_open_legacy_referral", "incident_id", unique=True,
+              postgresql_where=text("patient_id IS NULL AND status IN ('pending','accepted','arrived')")),
     )
 
 
@@ -467,7 +554,72 @@ class Reservation(Identity, Base):
     referral_id: Mapped[str] = mapped_column(ForeignKey("referrals.id"), unique=True)
     capacity_id: Mapped[str] = mapped_column(ForeignKey("capacities.id"))
     status: Mapped[str] = mapped_column(String(24), default="reserved")
-    __table_args__ = (CheckConstraint("status IN ('reserved','occupied')"),)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("status IN ('reserved','occupied','expired','cancelled')"),
+        Index("hospital_reservations_due", "expires_at",
+              postgresql_where=text("status = 'reserved' AND expires_at IS NOT NULL")),
+    )
+
+
+class IncidentContactShare(Base):
+    __tablename__ = "incident_contact_shares"
+
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), primary_key=True)
+    contacts: Mapped[list] = mapped_column(JSON)
+    shared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CitizenEmergencyProfile(Base):
+    __tablename__ = "citizen_emergency_profiles"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    contacts: Mapped[list] = mapped_column(JSON, default=list)
+    health: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class TrackingSummaryReceipt(Identity, Base):
+    __tablename__ = "tracking_summary_receipts"
+    __table_args__ = (
+        UniqueConstraint("incident_id", "sha256", name="tracking_summary_fingerprint"),
+    )
+
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
+class DispatchTrackingUpdate(Identity, Base):
+    __tablename__ = "dispatch_tracking_updates"
+    __table_args__ = (
+        UniqueConstraint("incident_id", "request_key", name="dispatch_tracking_update_request"),
+    )
+
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    request_key: Mapped[str] = mapped_column(String(36))
+    message: Mapped[str] = mapped_column(String(1000))
+
+
+class TrackingShare(Identity, Base):
+    __tablename__ = "tracking_shares"
+
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ReporterMeetingLocation(Base, Identity):
+    __tablename__ = "reporter_meeting_locations"
+    __table_args__ = (
+        UniqueConstraint("incident_id", "request_key", name="reporter_meeting_location_request"),
+    )
+
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    request_key: Mapped[str] = mapped_column(String(36))
+    landmark: Mapped[str] = mapped_column(String(240))
+    latitude: Mapped[float | None] = mapped_column(Float)
+    longitude: Mapped[float | None] = mapped_column(Float)
 
 
 class Event(Base):
@@ -541,6 +693,7 @@ class EmergencyProtocolVersion(Identity, Base):
     approved_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    offline_rights_reference: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("protocol_id", "version_number"),
@@ -746,3 +899,176 @@ class OptimizationExecution(Identity, Base):
     execution_time_ms: Mapped[float] = mapped_column(Float, default=0.0)
     created_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
+
+
+class ClinicalVideo(Identity, Base):
+    __tablename__ = "clinical_videos"
+    slug: Mapped[str] = mapped_column(String(100))
+    version: Mapped[int] = mapped_column(Integer)
+    language: Mapped[str] = mapped_column(String(8))
+    title: Mapped[str] = mapped_column(String(200))
+    summary: Mapped[str] = mapped_column(Text)
+    youtube_id: Mapped[str] = mapped_column(String(11))
+    source_url: Mapped[str] = mapped_column(Text)
+    author_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    reviewer_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    reviewer_qualification: Mapped[str | None] = mapped_column(String(200))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approval_state: Mapped[str] = mapped_column(String(12), default="draft")
+
+    __table_args__ = (
+        UniqueConstraint("slug", "language", "version", name="clinical_video_version_unique"),
+        CheckConstraint("version > 0", name="clinical_video_positive_version"),
+        CheckConstraint(
+            "approval_state IN ('draft', 'approved', 'rejected', 'retired')",
+            name="clinical_video_approval_state",
+        ),
+        CheckConstraint(
+            "approval_state != 'approved' OR (reviewer_id IS NOT NULL AND reviewer_id != author_id "
+            "AND reviewer_qualification IS NOT NULL AND reviewed_at IS NOT NULL AND review_due_at > reviewed_at "
+            "AND review_due_at IS NOT NULL)",
+            name="clinical_video_approval_record",
+        ),
+    )
+
+
+class MissionUpdateReceipt(Base):
+    __tablename__ = "mission_update_receipts"
+
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"), primary_key=True)
+    client_update_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    responder_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    expected_status: Mapped[str] = mapped_column(String(24))
+    applied_status: Mapped[str] = mapped_column(String(24))
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ResponderShift(Identity, Base):
+    __tablename__ = "responder_shifts"
+
+    responder_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    ambulance_id: Mapped[str] = mapped_column(ForeignKey("ambulances.id"))
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    available: Mapped[bool] = mapped_column(Boolean, default=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint("NOT available OR (ready_at IS NOT NULL AND ended_at IS NULL)",
+                        name="responder_shift_ready_when_available"),
+        Index("responder_shift_history", "responder_id", "created_at"),
+        Index("one_open_shift_responder_id", "responder_id", unique=True,
+              postgresql_where=text("ended_at IS NULL")),
+        Index("one_open_shift_ambulance_id", "ambulance_id", unique=True,
+              postgresql_where=text("ended_at IS NULL")),
+    )
+
+
+class MissionSupportRequest(Identity, Base):
+    __tablename__ = "mission_support_requests"
+
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"))
+    responder_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    client_request_id: Mapped[str] = mapped_column(String(36))
+    kind: Mapped[str] = mapped_column(String(24))
+    details: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    resolution: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint("mission_id", "client_request_id", name="mission_support_client_id"),
+        CheckConstraint("kind IN ('backup', 'delay', 'breakdown')", name="mission_support_kind"),
+        CheckConstraint("status IN ('pending', 'acknowledged', 'resolved')", name="mission_support_status"),
+        Index("mission_support_history", "mission_id", "created_at"),
+        Index("one_open_support_per_kind", "mission_id", "kind", unique=True,
+              postgresql_where=text("status != 'resolved'")),
+    )
+
+
+class ResponderNotification(Identity, Base):
+    __tablename__ = "responder_notifications"
+
+    responder_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"))
+    kind: Mapped[str] = mapped_column(String(32))
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('assignment', 'replacement_assignment', 'reassigned', 'cancelled')",
+                        name="responder_notification_kind"),
+        UniqueConstraint("mission_id", "kind", name="responder_notification_mission_kind"),
+        Index("responder_inbox_history", "responder_id", "created_at", "id"),
+    )
+
+
+class ResponderPushRegistration(Base):
+    __tablename__ = "responder_push_registrations"
+
+    responder_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
+    token: Mapped[str] = mapped_column(String(255), unique=True)
+
+
+class ResponderNotificationOutbox(Identity, Base):
+    __tablename__ = "responder_notification_outbox"
+
+    notification_id: Mapped[str] = mapped_column(ForeignKey("responder_notifications.id"))
+    channel: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    claim_token: Mapped[str | None] = mapped_column(String(36))
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_result: Mapped[str | None] = mapped_column(String(64))
+    provider_receipt_id: Mapped[str | None] = mapped_column(String(128))
+
+    __table_args__ = (
+        UniqueConstraint("notification_id", "channel", name="responder_outbox_once_per_channel"),
+        CheckConstraint("channel IN ('email', 'push')", name="responder_outbox_channel"),
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'retrying', 'submitted', 'failed', 'skipped')",
+            name="responder_outbox_status",
+        ),
+        Index("responder_outbox_ready", "channel", "status", "available_at", "claimed_until"),
+    )
+
+
+class TranscriptCorrection(Identity, Base):
+    __tablename__ = "transcript_corrections"
+
+    transcript_id: Mapped[str] = mapped_column(ForeignKey("transcripts.id"))
+    revision: Mapped[int] = mapped_column(Integer)
+    previous_text: Mapped[str] = mapped_column(Text)
+    corrected_text: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(16))
+
+    __table_args__ = (
+        UniqueConstraint("transcript_id", "revision", name="transcript_correction_revision"),
+        CheckConstraint("revision > 0", name="transcript_correction_positive_revision"),
+        CheckConstraint("source IN ('review', 'submission')", name="transcript_correction_source"),
+    )
+
+
+class ServiceComplaint(Identity, Base):
+    __tablename__ = "service_complaints"
+
+    citizen_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    incident_id: Mapped[str | None] = mapped_column(ForeignKey("incidents.id", ondelete="SET NULL"))
+    request_id: Mapped[str] = mapped_column(String(36))
+    category: Mapped[str] = mapped_column(String(32))
+    description: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="submitted")
+    reply: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+    __table_args__ = (
+        UniqueConstraint("citizen_id", "request_id", name="service_complaint_retry"),
+        CheckConstraint("status IN ('submitted', 'in_review', 'resolved')", name="service_complaint_status"),
+        Index("service_complaint_queue", "status", "created_at"),
+        Index("service_complaint_citizen", "citizen_id", "created_at"),
+    )

@@ -1,10 +1,9 @@
 import pytest
 from app.db import SessionLocal
-from app.models import Incident, Ambulance, Hospital, Department, Capacity, Mission, Organization, DispatchRankingWeights, User
+from app.models import Incident, Ambulance, Hospital, Department, Capacity, Mission, User
 from app.dispatch_intelligence import (
     rank_ambulances_for_incident,
     rank_hospitals_for_incident,
-    get_active_weights,
 )
 
 

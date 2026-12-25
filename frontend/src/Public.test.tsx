@@ -97,10 +97,11 @@ describe("Public workflows", () => {
         ok: true,
         status: 200,
         json: async () => ({
-          status: "dispatched",
+          status: "en_route",
           created_at: "2026-11-15T12:00:00Z",
           timeline: [{ kind: "incident.verified", at: "2026-11-15T12:01:00Z" }],
-          eta_label: "12 mins",
+          eta_label: "12 min from recent GPS",
+          eta_source: "live_road",
           eta_seconds: 720,
           distance_meters: 5400,
           route_polyline: [
@@ -121,7 +122,7 @@ describe("Public workflows", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    expect(await screen.findByText("12 mins")).toBeInTheDocument();
-    expect(screen.getByText(/Estimated distance: 5.4 km/)).toBeInTheDocument();
+    expect(await screen.findByText("12 min from recent GPS")).toBeInTheDocument();
+    expect(screen.getByText(/Road distance to incident: 5.4 km/)).toBeInTheDocument();
   });
 });

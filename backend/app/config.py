@@ -1,6 +1,14 @@
 import os
 from functools import lru_cache
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class CampusAccessPoint(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    ambulance_entrance: str = Field(min_length=1, max_length=100)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
 
 
 class Settings(BaseSettings):
@@ -13,6 +21,18 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:8080,http://localhost:5173,http://127.0.0.1:8080,http://127.0.0.1:5173,http://localhost:3000,https://tera-project-dbms.vercel.app,https://tera2-three.vercel.app,https://tera-2.vercel.app,https://tera-2-0.vercel.app,https://tera-2-o.vercel.app,https://tera2.vercel.app"
     cookie_secure: bool = False
     dev_mode: bool = False
+    demo_mode: bool = False
+    campus_access_points: list[CampusAccessPoint] = Field(default_factory=list, max_length=100)
+    pilot_dispatch_enforced: bool = False
+    crew_acknowledgement_minutes: int = Field(default=3, ge=1, le=60)
+    hospital_capacity_fresh_minutes: int = Field(default=30, ge=1, le=1440)
+    hospital_reservation_minutes: int = Field(default=60, ge=5, le=240)
+    referral_acknowledgement_minutes: int = Field(default=5, ge=1, le=120)
+    backup_status_dir: str = ""
+    backup_max_age_hours: int = Field(default=24, ge=1, le=720)
+    responder_email_notifications: bool = False
+    responder_push_notifications: bool = False
+    expo_push_access_token: str = ""
     smtp_host: str = "mailpit"
     smtp_port: int = 1025
     smtp_user: str = ""
@@ -26,7 +46,7 @@ class Settings(BaseSettings):
     def google_configured(self) -> bool:
         return bool(self.google_client_id.strip() and self.google_client_secret.strip())
 
-    s3_endpoint: str = "http://minio:9000"
+    s3_endpoint: str = ""
     s3_access_key: str = "tera-local"
     s3_secret_key: str = "tera-local-storage-secret"
     s3_bucket: str = "tera-evidence"
@@ -35,6 +55,7 @@ class Settings(BaseSettings):
     # Speech Engine Configuration
     speech_provider: str = "sarvam"  # sarvam, whisper, google, offline
     speech_provider_api_key: str = ""
+    speech_local_model_path: str = ""
     speech_provider_region: str = ""
     speech_provider_language: str = "en"
     speech_provider_endpoint: str = ""
@@ -49,11 +70,14 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_base_url: str = "https://openrouter.ai/api/v1"
     openai_model: str = "nvidia/nemotron-3.5-lightning:free"
-    sarvam_org_id: str = "org_tera_prod"
-    sarvam_workspace_id: str = "ws_tera_companion"
-    sarvam_agent_id: str = "agent_tera_firstaid"
-    sarvam_connection_id: str = "conn_tera_telephony"
-    sarvam_agent_phone_number: str = "+918000000000"
+    sarvam_live_callbacks_enabled: bool = False
+    sarvam_voice_agent_api_key: str = ""
+    sarvam_agent_version: int = 0
+    sarvam_org_id: str = ""
+    sarvam_workspace_id: str = ""
+    sarvam_agent_id: str = ""
+    sarvam_connection_id: str = ""
+    sarvam_agent_phone_number: str = ""
     sarvam_webhook_secret: str = ""
     emergency_escalation_phone: str = "112"
     companion_max_callback_retries: int = 3
@@ -81,7 +105,13 @@ def settings():
             s.public_url = "https://tera-2-0.vercel.app"
     if len(s.secret_key) < 32:
         raise RuntimeError("SECRET_KEY must contain at least 32 characters")
+    if s.demo_mode and (s.environment != "development" or not s.database_url.rsplit("/", 1)[-1].endswith("_demo")):
+        raise RuntimeError("Demo mode requires development and a dedicated *_demo database")
     if s.environment == "production":
+        if s.responder_email_notifications and (not s.smtp_host or not s.smtp_tls):
+            raise RuntimeError("Responder notification email requires an SMTP host and TLS in production")
+        if s.testing:
+            raise RuntimeError("Production mode refuses to start with TESTING=true")
         if not s.cookie_secure or not s.public_url.startswith("https://"):
             raise RuntimeError("Production requires HTTPS and secure cookies")
         if s.dev_mode:

@@ -4,6 +4,7 @@ from app.config import settings
 
 def test_production_refuses_placeholder_secret_key(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TESTING", "false")
     monkeypatch.setenv("COOKIE_SECURE", "true")
     monkeypatch.setenv("PUBLIC_URL", "https://tera.example.com")
     monkeypatch.setenv("SECRET_KEY", "local-development-change-this-to-a-random-64-character-secret")
@@ -14,6 +15,7 @@ def test_production_refuses_placeholder_secret_key(monkeypatch):
 
 def test_production_refuses_placeholder_s3_secret(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TESTING", "false")
     monkeypatch.setenv("COOKIE_SECURE", "true")
     monkeypatch.setenv("PUBLIC_URL", "https://tera.example.com")
     monkeypatch.setenv("SECRET_KEY", "valid-high-entropy-production-secret-key-64-chars-long-1234567890")
@@ -25,6 +27,7 @@ def test_production_refuses_placeholder_s3_secret(monkeypatch):
 
 def test_production_refuses_placeholder_db_password(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TESTING", "false")
     monkeypatch.setenv("COOKIE_SECURE", "true")
     monkeypatch.setenv("PUBLIC_URL", "https://tera.example.com")
     monkeypatch.setenv("SECRET_KEY", "valid-high-entropy-production-secret-key-64-chars-long-1234567890")
@@ -37,6 +40,7 @@ def test_production_refuses_placeholder_db_password(monkeypatch):
 
 def test_production_refuses_insecure_transport(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TESTING", "false")
     monkeypatch.setenv("COOKIE_SECURE", "false")
     monkeypatch.setenv("PUBLIC_URL", "http://tera.example.com")
     monkeypatch.setenv("SECRET_KEY", "valid-high-entropy-production-secret-key-64-chars-long-1234567890")
@@ -47,6 +51,7 @@ def test_production_refuses_insecure_transport(monkeypatch):
 
 def test_production_refuses_dev_mode_flag(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TESTING", "false")
     monkeypatch.setenv("COOKIE_SECURE", "true")
     monkeypatch.setenv("PUBLIC_URL", "https://tera.example.com")
     monkeypatch.setenv("SECRET_KEY", "valid-high-entropy-production-secret-key-64-chars-long-1234567890")
@@ -81,6 +86,17 @@ def test_correlation_id_middleware(client):
     assert res2.headers["X-Correlation-ID"] == custom_id
 
 
+def test_access_logs_exclude_private_tracking_codes(client, caplog):
+    import json
+
+    with caplog.at_level("INFO", logger="tera.access"):
+        response = client.get("/api/v1/public/track/TRK-private-test-code")
+    assert response.status_code == 404
+    entries = [json.loads(entry.message) for entry in caplog.records if entry.name == "tera.access"]
+    assert entries[-1]["path"].endswith("/public/track/{code}")
+    assert "TRK-private-test-code" not in caplog.text
+
+
 def test_readiness_probe(client):
     res = client.get("/ready")
     assert res.status_code == 200
@@ -105,3 +121,132 @@ def test_prometheus_metrics(client):
 
     res_v1 = client.get("/api/v1/metrics")
     assert res_v1.status_code == 200
+
+
+
+def test_production_refuses_testing_flag(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TESTING", "true")
+    settings.cache_clear()
+    with pytest.raises(RuntimeError, match="TESTING=true"):
+        settings()
+    settings.cache_clear()
+
+
+def test_worker_status_observes_success_error_and_expired_heartbeat(authenticated, monkeypatch):
+    from app import worker_status
+    from app.config import settings
+    from app.security import redis
+
+    monkeypatch.setattr(settings(), "responder_email_notifications", True)
+    monkeypatch.setattr(settings(), "demo_mode", False)
+    admin = authenticated("admin")
+    operator = authenticated("operator")
+    path = "/api/v1/system"
+    assert operator.get(path).status_code == 403
+    assert admin.get(path).json()["workers"]["reservation"]["status"] == "not_reporting"
+
+    heartbeat = worker_status.WorkerHeartbeat("reservation")
+    heartbeat.publish("running")
+    state = admin.get(path).json()["workers"]["reservation"]
+    assert state["status"] == "running"
+    assert state["observed_at"]
+    assert 0 < redis.ttl(heartbeat.key) <= worker_status.HEARTBEAT_TTL_SECONDS
+
+    heartbeat.publish("error")
+    assert admin.get(path).json()["workers"]["reservation"]["status"] == "error"
+    heartbeat.publish("running")
+    assert admin.get(path).json()["workers"]["reservation"]["status"] == "running"
+
+    redis.delete(heartbeat.key)
+    assert admin.get(path).json()["workers"]["reservation"]["status"] == "not_reporting"
+
+    def unavailable(_key):
+        raise ConnectionError("Simulated Redis failure")
+
+    monkeypatch.setattr(redis, "get", unavailable)
+    assert admin.get(path).json()["workers"]["reservation"]["status"] == "monitor_unavailable"
+    monkeypatch.setattr(settings(), "responder_email_notifications", False)
+    assert admin.get(path).json()["workers"]["responder_email"]["status"] == "disabled"
+
+
+def test_readiness_reports_required_dependencies_without_leaking_errors(client, monkeypatch, tmp_path):
+    from app import main
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("synthetic connection details that should stay private")
+
+    monkeypatch.setattr(settings(), "recordings_dir", str(tmp_path))
+    monkeypatch.setattr(settings(), "s3_endpoint", "")
+    assert client.get("/api/v1/ready").json()["checks"] == {
+        "database": "up", "redis": "up", "storage": "up", "object_storage": "disabled",
+    }
+    assert not list(tmp_path.iterdir())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main.redis, "ping", unavailable)
+        readiness = client.get("/api/v1/ready")
+        assert readiness.status_code == 503
+        assert readiness.json()["checks"]["redis"] == "in-memory-fallback"
+        assert client.get("/api/v1/health").status_code == 200
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main.engine, "connect", unavailable)
+        patch.setattr(main, "TemporaryFile", unavailable)
+        readiness = client.get("/api/v1/ready")
+        assert readiness.status_code == 503
+        assert readiness.json()["checks"]["database"] == "down"
+        assert readiness.json()["checks"]["storage"] == "down"
+        assert "synthetic connection details" not in readiness.text
+        metrics = client.get("/api/v1/metrics")
+        assert metrics.status_code == 503
+        assert "tera_service_health 0" in metrics.text
+        assert "tera_incidents_total" not in metrics.text
+
+
+def test_readiness_checks_configured_private_bucket(client, monkeypatch):
+    from app import main
+
+    class Storage:
+        def head_bucket(self, *, Bucket):
+            assert Bucket == "isolated-tera-bucket"
+
+    monkeypatch.setattr(settings(), "s3_endpoint", "http://bucket.invalid")
+    monkeypatch.setattr(settings(), "s3_bucket", "isolated-tera-bucket")
+    monkeypatch.setattr(main, "get_s3", Storage)
+    response = client.get("/api/v1/ready")
+    assert response.status_code == 200
+    assert response.json()["checks"]["object_storage"] == "up"
+
+    monkeypatch.setattr(main, "get_s3", lambda: None)
+    response = client.get("/api/v1/ready")
+    assert response.status_code == 503
+    assert response.json()["checks"]["object_storage"] == "down"
+
+
+def test_backup_health_reports_current_overdue_and_failed_states(tmp_path, monkeypatch, authenticated):
+    from datetime import timedelta
+    from app.models import now
+
+    config = settings()
+    monkeypatch.setattr(config, "backup_status_dir", str(tmp_path))
+    monkeypatch.setattr(config, "backup_max_age_hours", 24)
+    admin = authenticated("admin")
+
+    def health():
+        return admin.get("/api/v1/system").json()["backup"]
+
+    success = tmp_path / "latest-success"
+    attempt = tmp_path / "latest-attempt"
+    assert health()["status"] == "no_verified_backup"
+    previous = int((now() - timedelta(hours=25)).timestamp())
+    success.write_text(f"succeeded {previous}\n")
+    assert health()["status"] == "overdue"
+    recent = int((now() - timedelta(seconds=2)).timestamp())
+    success.write_text(f"succeeded {recent}\n")
+    attempt.write_text(f"succeeded {recent}\n")
+    assert health()["status"] == "current"
+    attempt.write_text(f"failed {recent + 1}\n")
+    failed = health()
+    assert failed["status"] == "last_attempt_failed"
+    assert failed["last_success_at"]

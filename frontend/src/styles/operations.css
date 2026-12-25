@@ -814,3 +814,37 @@
 
 
 
+
+
+.tera-map-basemap {
+  position: absolute;
+  z-index: 1000;
+  left: 8px;
+  bottom: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 12px;
+}
+
+.tera-map-basemap select { margin-left: 4px; }
+.tera-map-basemap a { color: #93c5fd; }
+.tera-map-notice {
+  position: absolute;
+  z-index: 1000;
+  top: 60px;
+  left: 8px;
+  right: 8px;
+  padding: 5px 8px;
+  background: #0f172a;
+  color: #fde68a;
+  font-size: 12px;
+}
+.tera-google-map { min-height: 420px; height: 100%; }
+.tera-map-container:has(.tera-google-map) .tera-map-basemap { top: 55px; bottom: auto; }
+.tera-map-container .leaflet-control-attribution { max-width: 100%; margin-bottom: 40px; }

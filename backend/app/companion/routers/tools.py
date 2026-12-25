@@ -12,6 +12,7 @@ from app.models import (
 )
 from ..sarvam import SarvamVoiceAgentService
 from ..engine import EmergencyRetrievalService, EmergencyConversationService
+from ..publication import published_versions
 from ..schemas import provider_auth
 
 router = APIRouter(prefix="/companion")
@@ -54,13 +55,12 @@ def tool_get_approved_protocol(payload: dict, db: Session = Depends(get_db)):
     if not protocol:
         return {
             "found": False,
-            "guidance": "Please stay with the patient, keep them safe, and wait for emergency services to arrive.",
+            "guidance": "No current approved protocol is available.",
         }
 
     ver = db.scalar(
-        select(EmergencyProtocolVersion).where(
+        published_versions().where(
             EmergencyProtocolVersion.protocol_id == protocol.id,
-            EmergencyProtocolVersion.medical_approval_status == "approved",
         ).order_by(desc(EmergencyProtocolVersion.version_number))
     )
     step1 = None
@@ -72,11 +72,10 @@ def tool_get_approved_protocol(payload: dict, db: Session = Depends(get_db)):
             )
         )
 
-    instruction = (
-        EmergencyConversationService.get_step_instruction(db, ver.id, step1.id, language)
-        if (ver and step1)
-        else "Keep patient still and calm."
-    )
+    if not ver or not step1:
+        return {"found": False, "guidance": "No current approved protocol is available."}
+
+    instruction = EmergencyConversationService.get_step_instruction(db, ver.id, step1.id, language)
 
     return {
         "found": True,

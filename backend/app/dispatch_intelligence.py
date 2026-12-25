@@ -8,7 +8,7 @@ import math
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
-from sqlalchemy import select, func, and_, or_
+from sqlalchemy import select, func
 from app.models import (
     Incident,
     Ambulance,
@@ -17,10 +17,10 @@ from app.models import (
     Capacity,
     Mission,
     Referral,
-    User,
     DispatchRankingWeights,
 )
 from app.routing.service import RoutingService
+from app.capacity_freshness import capacity_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,7 @@ async def rank_ambulances_for_incident(
     incident: Incident,
     available_ambulances: List[Ambulance],
     weights: Optional[DispatchRankingWeights] = None,
+    candidate_crews: dict[str, str | None] | None = None,
 ) -> List[Dict[str, Any]]:
     """Computes transparent advisory ranking for available ambulances."""
     if not weights:
@@ -80,8 +81,7 @@ async def rank_ambulances_for_incident(
     w_readiness = weights.readiness_weight
     w_fairness = weights.workload_fairness_weight
 
-    inc_lat = incident.latitude or 12.8828
-    inc_lng = incident.longitude or 77.6757
+    inc_lat, inc_lng = incident.latitude, incident.longitude
     is_high_acuity = incident.priority in ("critical", "high") or incident.category in ("cardiac", "stroke", "burns")
 
     routing_svc = RoutingService()
@@ -96,25 +96,32 @@ async def rank_ambulances_for_incident(
             .order_by(Mission.created_at.desc())
             .limit(1)
         )
-        amb_lat = last_m.latitude if (last_m and last_m.latitude is not None) else 12.9716
-        amb_lng = last_m.longitude if (last_m and last_m.longitude is not None) else 77.5946
+        has_recent_fix = (
+            last_m is not None
+            and last_m.location_at is not None
+            and now_dt - last_m.location_at <= timedelta(minutes=2)
+        )
+        amb_lat = last_m.latitude if has_recent_fix else None
+        amb_lng = last_m.longitude if has_recent_fix else None
 
-        # 2. ETA Calculation
-        try:
-            route_res = await routing_svc.get_directions((amb_lat, amb_lng), (inc_lat, inc_lng))
-            eta_seconds = route_res.duration_seconds
-            distance_meters = route_res.distance_meters
-            routing_provider = route_res.provider
-        except Exception:
-            dist_km = haversine_km(amb_lat, amb_lng, inc_lat, inc_lng)
-            eta_seconds = int((dist_km / 40.0) * 3600)  # estimated 40 km/h in urban India
-            distance_meters = dist_km * 1000.0
-            routing_provider = "fallback_estimate"
+        eta_minutes = None
+        distance_km = None
+        routing_provider = None
+        if None not in (amb_lat, amb_lng, inc_lat, inc_lng):
+            try:
+                route = await routing_svc.get_directions((amb_lat, amb_lng), (inc_lat, inc_lng))
+                routing_provider = route.provider
+                distance_km = round(route.distance_meters / 1000.0, 1)
+                if route.duration_seconds is not None:
+                    eta_minutes = round(route.duration_seconds / 60.0, 1)
+            except Exception:
+                logger.warning("Unable to obtain a route for dispatch recommendation")
 
-        eta_minutes = round(eta_seconds / 60.0, 1)
-
-        # ETA score: 0 to 100 (100 for immediate <2m, 0 for >35m)
-        eta_score = max(0.0, min(100.0, 100.0 - (eta_minutes * 2.8)))
+        eta_score = max(0.0, 100.0 - eta_minutes * 2.8) if eta_minutes is not None else 0.0
+        eta_reason = (
+            f"Estimated road travel: ~{eta_minutes} min"
+            if eta_minutes is not None else "ETA unavailable. Verify the current locations with the crew."
+        )
 
         # 3. Capability Match Score:
         # ALS ambulances preferred for high acuity; BLS fine for low/medium
@@ -132,6 +139,15 @@ async def rank_ambulances_for_incident(
 
         # 4. Readiness & Shift Status:
         readiness_score = 100.0 if amb.active else 40.0
+        readiness_reason = None
+        shift_responder_id = None
+        if candidate_crews is not None:
+            shift_responder_id = candidate_crews[amb.id]
+            if shift_responder_id:
+                readiness_reason = "Vehicle readiness and availability confirmed on an open shift"
+            else:
+                readiness_score = 0.0
+                readiness_reason = "An eligible responder is available. Confirm vehicle readiness before dispatch."
 
         # 5. Workload Fairness (time since last mission)
         fairness_score = 80.0
@@ -153,11 +169,12 @@ async def rank_ambulances_for_incident(
             "registration": amb.registration,
             "driver_name": amb.driver_name,
             "driver_phone": amb.driver_phone,
-            "vehicle_type": amb.vehicle_type or "Advanced Life Support (ALS)",
+            "vehicle_type": amb.vehicle_type or "Unspecified",
             "score": total_score,
             "eta_minutes": eta_minutes,
-            "distance_km": round(distance_meters / 1000.0, 1),
+            "distance_km": distance_km,
             "routing_provider": routing_provider,
+            "shift_responder_id": shift_responder_id,
             "breakdown": {
                 "eta_score": round(eta_score, 1),
                 "capability_score": cap_score,
@@ -165,13 +182,14 @@ async def rank_ambulances_for_incident(
                 "fairness_score": round(fairness_score, 1),
             },
             "reasons": [
-                f"Estimated arrival in ~{eta_minutes} min ({round(distance_meters / 1000.0, 1)} km)",
+                eta_reason,
                 cap_reason,
+                *([readiness_reason] if readiness_reason else []),
                 f"Fleet pilot: {amb.driver_name or 'Assigned Crew'}",
             ],
         })
 
-    results.sort(key=lambda x: x["score"], reverse=True)
+    results.sort(key=lambda x: (-x["score"], x["registration"], x["ambulance_id"]))
     for rank, item in enumerate(results, start=1):
         item["rank"] = rank
 
@@ -184,38 +202,33 @@ async def rank_hospitals_for_incident(
     limit: int = 10,
 ) -> List[Dict[str, Any]]:
     """Computes advisory ranking for destination hospitals matching specialty & beds."""
-    inc_lat = incident.latitude or 12.8828
-    inc_lng = incident.longitude or 77.6757
+    inc_lat, inc_lng = incident.latitude, incident.longitude
+    observed_at = datetime.now(timezone.utc)
     req_specialties = CATEGORY_SPECIALTY_MAP.get(incident.category or "", ["emergency", "trauma"])
-    routing_svc = RoutingService()
-
-    # Query hospitals with coordinates
-    hospitals = db.scalars(
-        select(Hospital)
-        .where(Hospital.latitude.is_not(None), Hospital.longitude.is_not(None))
-    ).all()
+    hospitals = db.scalars(select(Hospital).where(
+        func.lower(Hospital.verification_status) == "approved",
+        func.lower(Hospital.operating_status) == "operational",
+        Hospital.diversion_status.is_(False),
+    )).all()
 
     ranked = []
     for h in hospitals:
         # Check diversion status
-        if h.diversion_status:
-            continue
-
-        # 1. Total available emergency and ICU capacity
-        cap_records = db.execute(
-            select(Capacity.kind, Capacity.total, Capacity.occupied, Capacity.reserved)
-            .join(Department)
-            .where(Department.hospital_id == h.id)
-        ).all()
-
-        total_avail_icu = 0
-        total_avail_er = 0
-        total_avail_gen = 0
-        for kind, total, occ, res in cap_records:
-            free = max(0, total - occ - res)
-            if kind == "icu":
+        capacities = db.scalars(select(Capacity).join(Department).where(
+            Department.hospital_id == h.id, func.lower(Department.status) == "active",
+        )).all()
+        total_avail_icu = total_avail_er = total_avail_gen = fresh_beds = 0
+        needs_confirmation = not capacities
+        for capacity in capacities:
+            snapshot = capacity_snapshot(capacity, observed_at)
+            free = snapshot["available"]
+            if snapshot["freshness"] == "fresh":
+                fresh_beds += free
+            else:
+                needs_confirmation = True
+            if capacity.kind == "icu":
                 total_avail_icu += free
-            elif kind == "emergency":
+            elif capacity.kind == "emergency":
                 total_avail_er += free
             else:
                 total_avail_gen += free
@@ -231,13 +244,10 @@ async def rank_hospitals_for_incident(
         spec_match_ratio = len(matched_specs) / max(1, len(req_specialties))
         spec_score = spec_match_ratio * 100.0
 
-        # 3. Travel distance / ETA
-        dist_km = haversine_km(inc_lat, inc_lng, h.latitude, h.longitude)
-        eta_minutes = round((dist_km / 45.0) * 60.0, 1)  # urban transport avg
-        eta_score = max(0.0, min(100.0, 100.0 - (eta_minutes * 2.5)))
-
-        # 4. Bed capacity score
-        bed_score = min(100.0, total_free_beds * 15.0)
+        coordinates = inc_lat, inc_lng, h.latitude, h.longitude
+        dist_km = haversine_km(*coordinates) if None not in coordinates else None
+        proximity_score = max(0.0, 100.0 - dist_km * 4.0) if dist_km is not None else 0.0
+        bed_score = min(100.0, fresh_beds * 15.0)
 
         # 5. Historical acceptance rate
         total_refs = db.scalar(
@@ -250,23 +260,25 @@ async def rank_hospitals_for_incident(
             select(func.count(Referral.id))
             .join(Capacity)
             .join(Department)
-            .where(Department.hospital_id == h.id, Referral.status.in_(["accepted", "handed_over"]))
+            .where(Department.hospital_id == h.id, Referral.status.in_(["accepted", "arrived", "handed_over"]))
         ) or 0
-        acc_rate = (acc_refs / total_refs) if total_refs > 0 else 0.95
+        acc_rate = (acc_refs / total_refs) if total_refs > 0 else 0.0
         acceptance_score = acc_rate * 100.0
 
         # Composite Hospital Score
         final_score = round(
             (spec_score * 0.35)
-            + (eta_score * 0.35)
+            + (proximity_score * 0.35)
             + (bed_score * 0.20)
             + (acceptance_score * 0.10),
             1,
         )
 
         reasons = [
-            f"~{eta_minutes} min transport ({dist_km} km)",
-            f"{total_avail_icu} ICU / {total_avail_er} Emergency beds open",
+            f"{dist_km} km straight-line distance" if dist_km is not None else "Distance unavailable",
+            f"{total_avail_icu} ICU / {total_avail_er} emergency beds recorded",
+            "Capacity needs confirmation" if needs_confirmation else "Recent capacity confirmation",
+
         ]
         if matched_specs:
             reasons.append(f"Specialty capability: {', '.join(matched_specs)}")
@@ -281,7 +293,9 @@ async def rank_hospitals_for_incident(
             "latitude": h.latitude,
             "longitude": h.longitude,
             "score": final_score,
-            "eta_minutes": eta_minutes,
+            "eta_minutes": None,
+            "fresh_available_beds": fresh_beds,
+            "capacity_needs_confirmation": needs_confirmation,
             "distance_km": dist_km,
             "available_beds": {
                 "icu": total_avail_icu,

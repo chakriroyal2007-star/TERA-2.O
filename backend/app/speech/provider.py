@@ -4,6 +4,10 @@ import shutil
 import io
 import re
 import asyncio
+import importlib.util
+from pathlib import Path
+from functools import lru_cache
+from threading import Lock
 from typing import Literal
 import httpx
 from pydantic import BaseModel, Field
@@ -879,6 +883,68 @@ class SarvamSpeechProvider(SpeechProvider):
         raise RuntimeError("Sarvam AI transcription failed.")
 
 
+@lru_cache(maxsize=1)
+def load_local_whisper_model(model_path: str):
+    from pywhispercpp.model import Model
+
+    return Model(model_path, print_progress=False, print_realtime=False, print_timestamps=False)
+
+
+class LocalWhisperSpeechProvider(SpeechProvider):
+    provider = "local-whisper"
+    _model_lock = Lock()
+
+    async def get_health(self) -> ProviderHealth:
+        model_path = settings().speech_local_model_path
+        ffmpeg_available = bool(shutil.which("ffmpeg"))
+        ready = bool(
+            model_path and Path(model_path).is_file() and ffmpeg_available
+            and importlib.util.find_spec("pywhispercpp")
+        )
+        return ProviderHealth(
+            status="ONLINE" if ready else "NOT_CONFIGURED",
+            provider=self.provider,
+            message="Speech is processed on this machine." if ready else "Local speech needs Whisper, a model file, and FFmpeg.",
+            audio_processing_ready=ready,
+            ffmpeg_available=ffmpeg_available,
+            supported_languages=SUPPORTED_LANGUAGES,
+        )
+
+    async def transcribe(self, audio_bytes: bytes, mime_type: str, language: str | None = None) -> TranscriptionResult:
+        if len(audio_bytes) < MIN_AUDIO_BYTES or len(audio_bytes) > MAX_AUDIO_BYTES:
+            raise ValueError("Record a short, audible voice report and try again.")
+        if (await self.get_health()).status != "ONLINE":
+            raise RuntimeError("Local speech transcription is not configured.")
+        return await asyncio.to_thread(self._transcribe_audio, audio_bytes, language)
+
+    def _transcribe_audio(self, audio_bytes: bytes, language: str | None) -> TranscriptionResult:
+        import subprocess
+        import numpy as np
+
+        decoded = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-t", "180",
+             "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"],
+            input=audio_bytes, capture_output=True, timeout=20, check=False,
+        )
+        if decoded.returncode or len(decoded.stdout) < 16000:
+            raise ValueError("The recording is too short or could not be decoded.")
+        audio = np.frombuffer(decoded.stdout, dtype="<f4")
+        if not np.isfinite(audio).all() or np.max(np.abs(audio)) < 0.003:
+            raise ValueError("No audible speech was detected in your recording.")
+        with self._model_lock:
+            model = load_local_whisper_model(settings().speech_local_model_path)
+            if not language or language == "auto":
+                (language, _), _ = model.auto_detect_language(audio)
+            if language not in model.available_languages():
+                raise ValueError("Select a supported recording language and try again.")
+            segments = model.transcribe(audio, language=language, no_context=True, suppress_blank=True)
+        text = " ".join(segment.text.strip() for segment in segments if segment.text.strip())
+        return TranscriptionResult(
+            text=text, detected_language=language, provider=self.provider,
+            metadata={"duration": audio.size / 16000},
+        )
+
+
 class OfflineSpeechProvider(SpeechProvider):
     """
     Offline/Hermetic Speech Provider.
@@ -893,7 +959,7 @@ class OfflineSpeechProvider(SpeechProvider):
         ffmpeg_ready = bool(shutil.which("ffmpeg"))
         is_test = bool(settings().testing or os.environ.get("TESTING") == "true")
         return ProviderHealth(
-            status="ONLINE" if is_test else "NOT_CONFIGURED",
+            status="DEGRADED" if is_test else "NOT_CONFIGURED",
             provider="offline-test-speech",
             message="Offline test speech provider is active for automated testing."
             if is_test
@@ -918,20 +984,12 @@ class OfflineSpeechProvider(SpeechProvider):
         if len(audio_bytes) > MAX_AUDIO_BYTES:
             raise ValueError(f"Audio recording exceeds maximum allowed size ({MAX_AUDIO_BYTES // (1024*1024)} MB).")
 
-        # Deterministic text for hermetic testing
-        text = "Emergency report. Severe road collision with two cars on MG Road near Metro Station. Three people injured, one unconscious. Need immediate ambulance and rescue team."
-
-        # Support test audio payloads with embedded transcription fixtures
-        if b"TEST_PAYLOAD:" in audio_bytes:
-            try:
-                marker = b"TEST_PAYLOAD:"
-                idx = audio_bytes.index(marker) + len(marker)
-                end = audio_bytes.find(b"\n", idx)
-                if end == -1:
-                    end = len(audio_bytes)
-                text = audio_bytes[idx:end].decode("utf-8", errors="ignore").strip()
-            except Exception:
-                pass
+        marker = b"TEST_PAYLOAD:"
+        if marker not in audio_bytes:
+            raise ValueError("Real audio requires a configured speech provider.")
+        text = audio_bytes.split(marker, 1)[1].split(b"\n", 1)[0].decode("utf-8", errors="ignore").strip()
+        if not text:
+            raise ValueError("The explicit test speech fixture is empty.")
 
         detected = language if language and language != "auto" else None
         if not detected or detected == "en":
@@ -951,6 +1009,8 @@ class OfflineSpeechProvider(SpeechProvider):
 def get_speech_provider() -> SpeechProvider:
     """Returns the configured speech provider based on environment and settings."""
     prov = (settings().speech_provider or "").lower().strip()
+    if prov == "local-whisper":
+        return LocalWhisperSpeechProvider()
     if settings().testing or os.environ.get("TESTING") == "true":
         return OfflineSpeechProvider()
     if prov in ("sarvam", "sarvam-ai", "indic"):

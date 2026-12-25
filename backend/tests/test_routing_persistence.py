@@ -1,10 +1,8 @@
 import json
-from starlette.testclient import TestClient
-from app.main import app
 from app.db import SessionLocal
 from app.models import Mission, Referral, ETAPredictionRecord
 from sqlalchemy import select
-from conftest import report, verify, dispatch
+from conftest import report, verify
 
 
 def test_mission_and_referral_eta_persistence_and_accuracy(client, staff, authenticated):

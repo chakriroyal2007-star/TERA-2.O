@@ -8,7 +8,7 @@ from aiosmtpd.controller import Controller
 from sqlalchemy import select
 from app.config import settings
 from app.db import SessionLocal
-from app.models import User
+from app.models import Evidence, User, VoiceRecording
 from app.auth import oauth
 from conftest import report, verify
 
@@ -43,7 +43,8 @@ def test_actual_smtp_code_delivery_and_verification(client, staff, monkeypatch):
         server.stop()
 
 
-def test_private_s3_evidence_validation_and_authorization(client, staff, authenticated):
+def test_private_s3_evidence_validation_and_authorization(client, staff, authenticated, monkeypatch):
+    monkeypatch.setattr(settings(), "s3_endpoint", "http://storage.invalid")
     id, code = report(client)
     operator = authenticated("operator")
     verify(operator, id)
@@ -83,6 +84,26 @@ def test_private_s3_evidence_validation_and_authorization(client, staff, authent
             assert len(objects) == 1
             acl = s3.get_object_acl(Bucket=settings().s3_bucket, Key=objects[0]["Key"])
             assert not any(g["Grantee"].get("URI", "").endswith("AllUsers") for g in acl["Grants"])
+
+
+def test_configured_storage_failure_leaves_no_local_upload_or_database_record(client, monkeypatch, tmp_path):
+    class FailedStorage:
+        def put_object(self, **kwargs):
+            raise OSError("private storage failed")
+
+    monkeypatch.setattr(settings(), "s3_endpoint", "http://storage.invalid")
+    monkeypatch.setattr(settings(), "recordings_dir", str(tmp_path))
+    with patch("app.evidence.storage", return_value=FailedStorage()), patch(
+        "app.speech.storage.get_s3", return_value=FailedStorage()
+    ):
+        wav = b"RIFF\x00\x00\x00\x00WAVE" + b"\x00" * 500
+        files = {"file": ("fixture.wav", wav, "audio/wav")}
+        assert client.post("/api/v1/public/evidence", files=files).status_code == 503
+        assert client.post("/api/v1/speech/recordings", files=files).status_code == 503
+    assert not list(tmp_path.iterdir())
+    with SessionLocal() as db:
+        assert db.scalar(select(Evidence.id)) is None
+        assert db.scalar(select(VoiceRecording.id)) is None
 
 
 def test_google_verified_claims_create_citizen_never_privileged(client):

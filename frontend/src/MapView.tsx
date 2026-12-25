@@ -2,6 +2,7 @@ import { useEffect, useState, useMemo, useRef } from "react";
 import {
   MapContainer,
   TileLayer,
+  Circle,
   CircleMarker,
   Popup,
   useMapEvents,
@@ -10,15 +11,24 @@ import {
   Marker,
 } from "react-leaflet";
 import L from "leaflet";
+import markerIcon from "leaflet/dist/images/marker-icon.png";
+import markerRetinaIcon from "leaflet/dist/images/marker-icon-2x.png";
+import markerShadow from "leaflet/dist/images/marker-shadow.png";
+import { GoogleSatelliteMap, type GooglePin } from "./GoogleSatelliteMap";
 import "leaflet/dist/leaflet.css";
 
 // Fix Leaflet's default icon url issues in bundled environments
 delete (L.Icon.Default.prototype as any)._getIconUrl;
 L.Icon.Default.mergeOptions({
-  iconRetinaUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png",
-  iconUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png",
-  shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
+  iconRetinaUrl: markerRetinaIcon,
+  iconUrl: markerIcon,
+  shadowUrl: markerShadow,
 });
+
+const googleMapsKey = import.meta.env.VITE_GOOGLE_MAPS_BROWSER_KEY?.trim();
+const validCoordinate = (latitude: unknown, longitude: unknown) =>
+  typeof latitude === "number" && Number.isFinite(latitude) && Math.abs(latitude) <= 90
+  && typeof longitude === "number" && Number.isFinite(longitude) && Math.abs(longitude) <= 180;
 
 export interface Point {
   latitude: number | null;
@@ -93,6 +103,7 @@ export interface HospitalMarkerProps {
 }
 
 export interface MapProps {
+  pinAccuracy?: number | null;
   points?: Point[];
   routes?: RoutePolyline[];
   ambulance?: AmbulanceMarkerProps | null;
@@ -162,8 +173,8 @@ function createAmbulanceMarkerIcon(amb: AmbulanceMarkerProps, isSelected: boolea
   const isBusy = st === "transporting" || st === "on_scene";
   const isAssigned = st === "assigned" || st === "en_route" || st === "acknowledged";
 
-  const statusBadgeColor = isBusy ? "#f59e0b" : isAssigned ? "#0284c7" : "#10b981";
-  const pulseClass = isAssigned ? "marker-ambulance-active" : "";
+  const statusBadgeColor = amb.stale ? "#64748b" : isBusy ? "#f59e0b" : isAssigned ? "#0284c7" : "#10b981";
+  const pulseClass = isAssigned && !amb.stale ? "marker-ambulance-active" : "";
   const borderHighlight = isSelected ? "border: 2px solid #38bdf8;" : "border: 2px solid #334155;";
 
   const speedTag = amb.speed && amb.speed > 0
@@ -274,16 +285,24 @@ function ClickHandler({ onLocationSelect }: { onLocationSelect?: (lat: number, l
 function InvalidateSizeHandler() {
   const map = useMap();
   useEffect(() => {
-    const timer = setTimeout(() => {
-      map.invalidateSize();
-    }, 120);
-    const handleResize = () => map.invalidateSize();
-    window.addEventListener("resize", handleResize);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener("resize", handleResize);
-    };
+    const update = () => map.invalidateSize({ pan: false });
+    const observer = new ResizeObserver(update);
+    observer.observe(map.getContainer());
+    update();
+    return () => observer.disconnect();
   }, [map]);
+  return null;
+}
+
+function FocusSelectedPin({ pin }: { pin?: Point }) {
+  const map = useMap();
+  const latitude = pin?.latitude;
+  const longitude = pin?.longitude;
+  useEffect(() => {
+    if (latitude != null && longitude != null && !map.getBounds().contains([latitude, longitude])) {
+      map.setView([latitude, longitude], Math.max(map.getZoom(), 16));
+    }
+  }, [latitude, longitude, map]);
   return null;
 }
 
@@ -306,6 +325,7 @@ function SmoothPanAmbulance({ lat, lng }: { lat?: number; lng?: number }) {
 function FitBoundsHandler({ allCoords, triggerFit }: { allCoords: [number, number][]; triggerFit: number }) {
   const map = useMap();
   useEffect(() => {
+    if (allCoords.length === 1 && triggerFit > 0) map.setView(allCoords[0], 16);
     if (allCoords.length > 1) {
       try {
         const bounds = L.latLngBounds(allCoords);
@@ -323,6 +343,7 @@ function FitBoundsHandler({ allCoords, triggerFit }: { allCoords: [number, numbe
 // ============================================================================
 
 export function Map({
+  pinAccuracy,
   points = [],
   routes = [],
   ambulance = null,
@@ -349,37 +370,59 @@ export function Map({
   const [showRoutesLayer, setShowRoutesLayer] = useState(true);
   const [severityFilter, setSeverityFilter] = useState<string>("all");
   const [fitTrigger, setFitTrigger] = useState(0);
+  const [basemap, setBasemap] = useState<"satellite" | "street" | "google">(googleMapsKey ? "google" : "satellite");
+  const [mapNotice, setMapNotice] = useState("");
+  const [tileLoaded, setTileLoaded] = useState(false);
+  const [tileFailed, setTileFailed] = useState(false);
+
+  useEffect(() => {
+    if (tileLoaded || basemap === "google") return;
+    const timeout = window.setTimeout(() => {
+      if (basemap === "satellite") {
+        changeBasemap("street", "Satellite imagery could not load. Showing the street map.");
+      } else {
+        setMapNotice("Map imagery could not load. You can still enter coordinates or open Google Maps.");
+      }
+    }, tileFailed ? 1700 : 7000);
+    return () => window.clearTimeout(timeout);
+  }, [tileFailed, tileLoaded, basemap]);
+
+  function changeBasemap(next: typeof basemap, notice = "") {
+    setBasemap(next);
+    setMapNotice(notice);
+    setTileLoaded(false);
+    setTileFailed(false);
+  }
+
+  function pickLocation(lat: number, lng: number) {
+    if (validCoordinate(lat, lng)) onLocationSelect?.(Number(lat.toFixed(6)), Number(lng.toFixed(6)));
+  }
+
 
   // Normalize single and multi item props
   const allIncidents: IncidentMarkerProps[] = useMemo(() => {
     const list = [...incidents];
-    if (incident && incident.latitude && incident.longitude && !list.find((x) => x.id === incident.id)) {
+    if (incident && validCoordinate(incident.latitude, incident.longitude) && !list.find((x) => x.id === incident.id)) {
       list.push(incident);
     }
-    return list.filter((i) => !isNaN(Number(i.latitude)) && !isNaN(Number(i.longitude)));
+    return list.filter((i) => validCoordinate(i.latitude, i.longitude));
   }, [incidents, incident]);
 
   const allAmbulances: AmbulanceMarkerProps[] = useMemo(() => {
     const list = [...ambulances];
-    if (ambulance && ambulance.latitude && ambulance.longitude && !list.find((x) => x.id === ambulance.id)) {
+    if (ambulance && validCoordinate(ambulance.latitude, ambulance.longitude) && !list.find((x) => x.id === ambulance.id)) {
       list.push(ambulance);
     }
-    return list.filter((a) => !isNaN(Number(a.latitude)) && !isNaN(Number(a.longitude)));
+    return list.filter((a) => validCoordinate(a.latitude, a.longitude));
   }, [ambulances, ambulance]);
 
   const allHospitalsList: HospitalMarkerProps[] = useMemo(() => {
-    return hospitals.filter((h) => !isNaN(Number(h.latitude)) && !isNaN(Number(h.longitude)));
+    return hospitals.filter((h) => validCoordinate(h.latitude, h.longitude));
   }, [hospitals]);
 
   const validPoints = useMemo(() => {
-    return (points || [])
-      .map((p) => {
-        const lat = Number(p.latitude);
-        const lng = Number(p.longitude);
-        const isValid = !isNaN(lat) && !isNaN(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
-        return { ...p, lat, lng, isValid };
-      })
-      .filter((p) => p.isValid);
+    return points.filter((p) => validCoordinate(p.latitude, p.longitude))
+      .map((p) => ({ ...p, lat: p.latitude as number, lng: p.longitude as number }));
   }, [points]);
 
   // Compute bounding coordinates
@@ -392,7 +435,7 @@ export function Map({
     (routes || []).forEach((r) => {
       if (Array.isArray(r.coordinates)) {
         r.coordinates.forEach((c) => {
-          if (Array.isArray(c) && c.length >= 2 && !isNaN(c[0]) && !isNaN(c[1])) {
+          if (Array.isArray(c) && c.length >= 2 && validCoordinate(c[0], c[1])) {
             coords.push([c[0], c[1]]);
           }
         });
@@ -421,12 +464,12 @@ export function Map({
           coords = [];
         }
       } else if (Array.isArray(r.coordinates)) {
-        coords = r.coordinates.filter((c) => Array.isArray(c) && c.length >= 2 && !isNaN(c[0]) && !isNaN(c[1]));
+        coords = r.coordinates.filter((c) => Array.isArray(c) && c.length >= 2 && validCoordinate(c[0], c[1]));
       }
 
       let completed: [number, number][] = [];
       if (r.completedCoordinates && Array.isArray(r.completedCoordinates)) {
-        completed = r.completedCoordinates.filter((c) => Array.isArray(c) && c.length >= 2 && !isNaN(c[0]) && !isNaN(c[1]));
+        completed = r.completedCoordinates.filter((c) => Array.isArray(c) && c.length >= 2 && validCoordinate(c[0], c[1]));
       }
 
       return {
@@ -436,6 +479,39 @@ export function Map({
       };
     });
   }, [routes]);
+
+  const selectedPin = onLocationSelect ? validPoints[0] : undefined;
+  const accuracyRadius = selectedPin && pinAccuracy != null && pinAccuracy > 0 ? pinAccuracy : undefined;
+  const linkedPoint = selectedPin
+    ? [selectedPin.lat, selectedPin.lng]
+    : allCoords[0] ?? [centerLat, centerLng];
+  const googleLink = new URL("https://www.google.com/maps/@");
+  googleLink.search = new URLSearchParams({
+    api: "1", map_action: "map", basemap: "satellite", center: linkedPoint.join(","), zoom: "18",
+  }).toString();
+
+  const googlePins: GooglePin[] = useMemo(() => [
+    ...validPoints.map((p) => ({ position: [p.lat, p.lng] as [number, number], title: p.name, detail: p.detail, draggable: interactive && p === selectedPin })),
+    ...(showIncidentsLayer ? filteredIncidents : []).map((p) => ({
+      position: [p.latitude, p.longitude] as [number, number], title: p.case_id || "Incident",
+      detail: p.address, onClick: () => onSelectIncident?.(p),
+    })),
+    ...(showAmbulancesLayer ? allAmbulances : []).map((p) => ({
+      position: [p.latitude, p.longitude] as [number, number], title: p.registration || "Ambulance",
+      detail: [p.status, p.stale ? "Last known GPS" : null].filter(Boolean).join(" · "),
+      onClick: () => onSelectAmbulance?.(p),
+    })),
+    ...(showHospitalsLayer ? allHospitalsList : []).map((p) => ({
+      position: [p.latitude, p.longitude] as [number, number], title: p.name,
+      detail: p.diversion_status ? "Diversion active" : p.address,
+      onClick: () => onSelectHospital?.(p),
+    })),
+  ], [validPoints, interactive, selectedPin, filteredIncidents, allAmbulances, allHospitalsList, showIncidentsLayer,
+    showAmbulancesLayer, showHospitalsLayer, onSelectIncident, onSelectAmbulance, onSelectHospital]);
+  const googleRoutes = useMemo(() => [
+    ...(showRoutesLayer ? parsedRoutes : []),
+    { coordinates: trail.filter(([lat, lng]) => validCoordinate(lat, lng)), color: "#64748b", weight: 3 },
+  ], [parsedRoutes, showRoutesLayer, trail]);
 
   return (
     <div
@@ -546,27 +622,66 @@ export function Map({
         </div>
       )}
 
-      {/* Main Leaflet Map View */}
+      <div className="tera-map-basemap">
+        <label>
+          Map view
+          <select value={basemap} onChange={(event) => changeBasemap(event.target.value as typeof basemap)}>
+            <option value="satellite">Satellite</option>
+            <option value="street">Street</option>
+            {googleMapsKey && <option value="google">Google Satellite</option>}
+          </select>
+        </label>
+        <a href={googleLink.toString()} target="_blank" rel="noreferrer">Open Google Maps</a>
+      </div>
+      {mapNotice && <div className="tera-map-notice" role="status">{mapNotice}</div>}
+
+      {basemap === "google" && googleMapsKey ? (
+        <GoogleSatelliteMap
+          apiKey={googleMapsKey} center={[centerLat, centerLng]}
+          focus={selectedPin ? [selectedPin.lat, selectedPin.lng] : undefined}
+          accuracyRadius={accuracyRadius}
+          pins={googlePins} routes={googleRoutes} fitCoords={allCoords} fitTrigger={fitTrigger}
+          onPick={interactive && onLocationSelect ? pickLocation : undefined}
+          onFailure={() => {
+            changeBasemap("satellite", "Google Maps could not load. Showing the satellite fallback.");
+          }}
+        />
+      ) : (
       <MapContainer
         center={[centerLat, centerLng]}
-        zoom={13}
+        zoom={selectedPin ? 17 : 13}
         className="map"
         style={{ width: "100%", height: "100%", minHeight: "420px" }}
         scrollWheelZoom={true}
       >
         <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-          url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
+          key={basemap}
+          attribution={basemap === "satellite"
+            ? 'Imagery &copy; <a href="https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9">Esri, Maxar, Earthstar Geographics, and the GIS User Community</a>'
+            : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'}
+          url={basemap === "satellite"
+            ? "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+            : "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"}
           subdomains="abcd"
-          maxZoom={20}
+          maxNativeZoom={19}
+          maxZoom={22}
+          eventHandlers={{
+            tileload: () => setTileLoaded(true),
+            tileerror: () => setTileFailed(true),
+          }}
         />
 
         <InvalidateSizeHandler />
-        {interactive && <ClickHandler onLocationSelect={onLocationSelect} />}
+        {interactive && onLocationSelect && <ClickHandler onLocationSelect={pickLocation} />}
+        <FocusSelectedPin pin={selectedPin} />
+        {selectedPin && accuracyRadius !== undefined && (
+          <Circle center={[selectedPin.lat, selectedPin.lng]} radius={accuracyRadius}
+            pathOptions={{ color: "#38bdf8", fillOpacity: 0.16, interactive: false }} />
+        )}
         <FitBoundsHandler allCoords={allCoords} triggerFit={fitTrigger} />
 
         {/* Follow active ambulance smoothly when available */}
-        {ambulance && ambulance.latitude && ambulance.longitude && (
+        {ambulance && !ambulance.stale && validCoordinate(ambulance.latitude, ambulance.longitude) && (
           <SmoothPanAmbulance lat={ambulance.latitude} lng={ambulance.longitude} />
         )}
 
@@ -765,7 +880,7 @@ export function Map({
                         🚑 {amb.registration || "Ambulance Unit"}
                       </strong>
                       <span style={{ fontSize: "10px", fontWeight: 700, textTransform: "uppercase", color: "#10b981" }}>
-                        {amb.status || "Ready"}
+                        {amb.stale ? "Last known GPS" : amb.status || "Ambulance"}
                       </span>
                     </div>
                     <div style={{ fontSize: "11px", color: "#cbd5e1", marginBottom: "2px" }}>
@@ -808,7 +923,21 @@ export function Map({
           })}
 
         {/* 6. Legacy Generic Points (Backwards Compatibility) */}
-        {validPoints.map((p, i) => (
+        {selectedPin && (
+          <Marker
+            position={[selectedPin.lat, selectedPin.lng]}
+            draggable={interactive}
+            eventHandlers={{
+              dragend: (event) => {
+                const { lat, lng } = event.target.getLatLng();
+                pickLocation(lat, lng);
+              },
+            }}
+          >
+            <Popup>{selectedPin.name}</Popup>
+          </Marker>
+        )}
+        {!selectedPin && validPoints.map((p, i) => (
           <CircleMarker
             key={`point-${i}`}
             center={[p.lat, p.lng]}
@@ -827,13 +956,14 @@ export function Map({
           </CircleMarker>
         ))}
       </MapContainer>
+      )}
 
       {/* Map Hint Footer */}
       {interactive && onLocationSelect && (
         <div
           style={{
             position: "absolute",
-            bottom: "8px",
+            bottom: "34px",
             left: "8px",
             background: "rgba(15, 23, 42, 0.85)",
             color: "#f8fafc",
@@ -845,7 +975,7 @@ export function Map({
             border: "1px solid #334155",
           }}
         >
-          📍 Click anywhere on map to drop emergency pin
+          Tap the map or drag the pin to refine the location.
         </div>
       )}
     </div>

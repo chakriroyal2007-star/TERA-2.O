@@ -11,6 +11,7 @@ from app.models import (
     now,
 )
 from app.security import roles, audit
+from ..publication import published_versions
 from ..schemas import ProtocolReviewRequest
 
 router = APIRouter(prefix="/companion")
@@ -18,10 +19,11 @@ router = APIRouter(prefix="/companion")
 
 @router.get("/protocols")
 def list_protocols(db: Session = Depends(get_db)):
-    """Lists all emergency protocols in the knowledge base."""
-    protocols = db.scalars(
-        select(EmergencyProtocol).order_by(EmergencyProtocol.category)
-    ).all()
+    """Lists protocols with an approved version still within its review window."""
+    available = published_versions().where(EmergencyProtocolVersion.protocol_id == EmergencyProtocol.id)
+    protocols = db.scalars(select(EmergencyProtocol).where(
+        EmergencyProtocol.status == "approved", available.exists(),
+    ).order_by(EmergencyProtocol.category)).all()
     return [
         {
             "id": p.id,
@@ -40,16 +42,14 @@ def list_protocols(db: Session = Depends(get_db)):
 def get_protocol_detail(id: str, db: Session = Depends(get_db)):
     """Retrieves full protocol details, steps, and translations."""
     protocol = db.get(EmergencyProtocol, id)
-    if not protocol:
+    if not protocol or protocol.status != "approved":
         raise HTTPException(404, "Protocol not found")
 
-    versions = db.scalars(
-        select(EmergencyProtocolVersion).where(
-            EmergencyProtocolVersion.protocol_id == protocol.id
-        ).order_by(desc(EmergencyProtocolVersion.version_number))
-    ).all()
-
-    ver = versions[0] if versions else None
+    ver = db.scalar(published_versions().where(
+        EmergencyProtocolVersion.protocol_id == protocol.id
+    ).order_by(desc(EmergencyProtocolVersion.version_number)).limit(1))
+    if not ver:
+        raise HTTPException(404, "Protocol not found")
     steps = []
     if ver:
         steps_raw = db.scalars(
@@ -60,7 +60,9 @@ def get_protocol_detail(id: str, db: Session = Depends(get_db)):
         for s in steps_raw:
             translations = db.scalars(
                 select(EmergencyProtocolTranslation).where(
-                    EmergencyProtocolTranslation.step_id == s.id
+                    EmergencyProtocolTranslation.step_id == s.id,
+                    EmergencyProtocolTranslation.version_id == ver.id,
+                    EmergencyProtocolTranslation.medical_review_verified.is_(True),
                 )
             ).all()
             steps.append({
@@ -108,6 +110,15 @@ def review_protocol(
     if not ver:
         raise HTTPException(404, "Protocol version not found")
 
+    reviewed_at = now()
+    if data.review_due_date and data.review_due_date <= reviewed_at:
+        raise HTTPException(422, "The next review date must be in the future")
+    rights = (data.offline_rights_reference or "").strip()
+    if data.offline_rights_reference is not None and (
+        len(rights) < 3 or data.decision != "approved" or not data.review_due_date
+    ):
+        raise HTTPException(422, "Offline distribution requires a rights reference, approval and a future review date")
+
     review = EmergencyProtocolReview(
         version_id=ver.id,
         reviewer_id=user.id,
@@ -120,14 +131,17 @@ def review_protocol(
     if data.decision == "approved":
         ver.medical_approval_status = "approved"
         ver.approved_by_id = user.id
-        ver.approved_at = now()
+        ver.approved_at = reviewed_at
+        if data.review_due_date is not None:
+            ver.review_due_date = data.review_due_date
+        ver.offline_rights_reference = rights or None
         protocol.status = "approved"
     elif data.decision == "rejected":
         ver.medical_approval_status = "rejected"
         protocol.status = "draft"
 
+    audit(db, "companion.protocol_reviewed", protocol.id, user=user, decision=data.decision, reviewer=user.name, offline_distribution=bool(rights))
     db.commit()
-    audit(db, "companion.protocol_reviewed", protocol.id, user=user, decision=data.decision, reviewer=user.name)
 
     return {
         "status": "review_recorded",

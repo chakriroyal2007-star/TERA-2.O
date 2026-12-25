@@ -30,6 +30,8 @@ VALID_AUDIO_MIMES = {
 
 def get_s3():
     s = settings()
+    if not s.s3_endpoint:
+        return None
     try:
         return boto3.client(
             "s3",
@@ -55,7 +57,7 @@ def ensure_local_storage_dir() -> str:
 
 def save_audio(data: bytes, mime_type: str, recording_id: str | None = None) -> tuple[str, str, int, str]:
     """
-    Saves audio to persistent storage (S3 if available, or persistent local directory).
+    Save audio to the configured persistent storage backend.
     Returns (storage_reference, filename, size, checksum).
     """
     if len(data) < MIN_AUDIO_BYTES:
@@ -86,30 +88,28 @@ def save_audio(data: bytes, mime_type: str, recording_id: str | None = None) -> 
     filename = f"{rec_id}{ext}"
     checksum = calculate_sha256(data)
 
-    # Attempt S3 upload first
-    s3 = get_s3()
-    storage_ref = None
-    if s3:
+    config = settings()
+    if config.s3_endpoint:
+        s3 = get_s3()
+        if s3 is None:
+            raise HTTPException(503, "Recording storage is temporarily unavailable. Please retry.")
+        key = f"recordings/{filename}"
         try:
-            key = f"recordings/{filename}"
             s3.put_object(
-                Bucket=settings().s3_bucket,
+                Bucket=config.s3_bucket,
                 Key=key,
                 Body=data,
                 ContentType=clean_mime,
                 Metadata={"sha256": checksum},
             )
-            storage_ref = f"s3://{settings().s3_bucket}/{key}"
-        except Exception:
-            storage_ref = None
+        except Exception as exc:
+            raise HTTPException(503, "Recording storage is temporarily unavailable. Please retry.") from exc
+        return f"s3://{config.s3_bucket}/{key}", filename, len(data), checksum
 
-    # Persistent local storage fallback
-    if not storage_ref:
-        local_dir = ensure_local_storage_dir()
-        file_path = os.path.join(local_dir, filename)
-        with open(file_path, "wb") as f:
-            f.write(data)
-        storage_ref = f"file://{file_path}"
+    file_path = os.path.join(ensure_local_storage_dir(), filename)
+    with open(file_path, "wb") as f:
+        f.write(data)
+    storage_ref = f"file://{file_path}"
 
     return storage_ref, filename, len(data), checksum
 
@@ -121,14 +121,20 @@ def load_audio(storage_ref: str) -> tuple[bytes, str]:
         bucket, key = parts[0], parts[1]
         s3 = get_s3()
         if not s3:
-            raise HTTPException(500, "S3 storage service unavailable.")
+            raise HTTPException(503, "Recording storage is temporarily unavailable. Please retry.")
         try:
             res = s3.get_object(Bucket=bucket, Key=key)
-            data = res["Body"].read()
+            body = res["Body"]
+            with body:
+                data = body.read()
             mime = res.get("ContentType", "audio/webm")
             return data, mime
-        except ClientError:
-            raise HTTPException(404, "Recording file not found in storage.")
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                raise HTTPException(404, "Recording file not found in storage.") from exc
+            raise HTTPException(503, "Recording storage is temporarily unavailable. Please retry.") from exc
+        except Exception as exc:
+            raise HTTPException(503, "Recording storage is temporarily unavailable. Please retry.") from exc
     elif storage_ref.startswith("file://"):
         file_path = storage_ref[7:]
         if not os.path.exists(file_path):

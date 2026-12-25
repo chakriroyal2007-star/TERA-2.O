@@ -55,6 +55,22 @@ jobs:
         working-directory: backend
   frontend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: tera-test, POSTGRES_DB: tera_e2e_test}
+        ports: ['55432:5432']
+        options: --health-cmd="pg_isready -U postgres -d tera_e2e_test" --health-interval=5s --health-timeout=5s --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports: ['56379:6379']
+    env:
+      DATABASE_URL: postgresql+psycopg://postgres:tera-test@127.0.0.1:55432/tera_e2e_test
+      REDIS_URL: redis://127.0.0.1:56379/14
+      SECRET_KEY: isolated-test-secret-minimum-32-characters
+      PUBLIC_URL: http://localhost:5173
+      TESTING: 'true'
+      ROUTING_PROVIDER: straight_line
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -63,5 +79,57 @@ jobs:
         working-directory: frontend
       - run: npm run build && npm test
         working-directory: frontend
-      - run: npx playwright install --with-deps chromium && npm run e2e
+      - uses: astral-sh/setup-uv@v6
+        with: {version: '0.13.7', python-version: '3.12'}
+      - name: Start isolated API
+        working-directory: backend
+        run: |
+          uv sync --frozen --extra test
+          uv run alembic upgrade head
+          PYTHONPATH=. uv run python tests/seed_e2e.py --multi-unit
+          nohup uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/tera-api.log 2>&1 &
+          for attempt in {1..30}; do
+            if curl -fsS http://localhost:8000/api/ready; then exit 0; fi
+            sleep 1
+          done
+          cat /tmp/tera-api.log
+          exit 1
+      - name: Browser acceptance
         working-directory: frontend
+        env:
+          TERA_E2E_URL: http://localhost:5173
+          TERA_E2E_MULTI_UNIT: '1'
+        run: |
+          npx playwright install --with-deps chromium
+          npm run dev -- --port 5173 > /tmp/tera-web.log 2>&1 &
+          for attempt in {1..30}; do
+            if curl -fsS http://localhost:5173/api/v1/ready; then
+              npm run e2e
+              exit $?
+            fi
+            sleep 1
+          done
+          cat /tmp/tera-web.log
+          exit 1
+
+  mobile:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run bundle
+        env:
+          EXPO_OFFLINE: '1'
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify deployed stack and database recovery on isolated data
+        run: sh infrastructure/verify_compose.sh

@@ -16,6 +16,15 @@ export const apiUrl = (path: string) => {
   return `${API_BASE}${clean}`;
 };
 
+export function requestId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -51,9 +60,11 @@ export async function api<T = any>(
   method = "GET",
   body?: unknown,
   retry = true,
+  signal?: AbortSignal,
 ): Promise<T> {
   const res = await fetch(apiUrl(path), {
     method,
+    signal,
     credentials: "include",
     headers: {
       ...(body instanceof FormData
@@ -77,7 +88,7 @@ export async function api<T = any>(
       refreshing = null;
     });
     const refreshed = await refreshing;
-    if (refreshed) return api<T>(path, method, body, false);
+    if (refreshed) return api<T>(path, method, body, false, signal);
   }
   if (!res.ok) {
     const data = await res
@@ -102,7 +113,35 @@ export interface User {
   hospital_name?: string | null;
   mfa_enabled: boolean;
 }
+export interface ReporterMeetingLocation {
+  landmark: string;
+  latitude: number | null;
+  longitude: number | null;
+}
+
+export type ReportingFor = "self" | "nearby" | "elsewhere";
+
+export interface EmergencyContact {
+  name: string;
+  phone: string;
+  relationship: string;
+}
+export interface IncidentContactShare {
+  contacts: EmergencyContact[];
+  shared_at: string;
+}
+
+export interface DispatchTrackingUpdate {
+  id: string;
+  message: string;
+  created_at: string;
+}
+
 export interface Incident {
+  organization_id?: string | null;
+  tracking_updates?: DispatchTrackingUpdate[];
+  reporting_for?: ReportingFor | null;
+  intake_coverage?: "covered" | "outside" | "location_unknown" | null;
   id: string;
   case_id?: string;
   hospital_id?: string | null;
@@ -128,6 +167,17 @@ export interface Incident {
   created_at: string;
   events?: any[];
   reports?: any[];
+  shared_emergency_contacts?: IncidentContactShare | null;
+  reporter_meeting_location?: (ReporterMeetingLocation & { created_at: string }) | null;
+  dispatch_history?: {
+    id: string;
+    registration: string;
+    status: string;
+    dispatched_at: string;
+    cancelled_at: string | null;
+    cancel_reason: string | null;
+  }[];
+  active_missions?: Mission[];
   mission?: Mission | null;
   referral?: {
     id: string;
@@ -154,7 +204,16 @@ export interface VoiceRecordingData {
   created_at: string;
   audio_url: string;
 }
+export interface TranscriptRevision {
+  revision: number;
+  created_at: string;
+  previous_text: string;
+  corrected_text: string;
+  source: "review" | "submission";
+}
+
 export interface VoiceTranscriptData {
+  correction_history?: TranscriptRevision[];
   original: string;
   corrected: string | null;
   language: string;
@@ -170,6 +229,7 @@ export interface ExtractedIncidentData {
   affected_people?: number | string | null;
   total_people?: number | null;
   safe_people?: number | null;
+  safe_count_to_confirm?: number | null;
   injured_people?: number | null;
   assistance_needed?: number | null;
   missing_people?: number | null;
@@ -194,6 +254,10 @@ export interface ExtractedIncidentData {
 }
 export interface IncidentVoiceDetails {
   has_voice: boolean;
+  guided_intake?: {
+    source: "typed" | "browser_speech"; text: string;
+    total_people?: number | null; safe_people?: number | null; assistance_needed?: number | null;
+  };
   recording?: VoiceRecordingData;
   transcript?: VoiceTranscriptData;
   extraction?: ExtractedIncidentData;
@@ -210,9 +274,25 @@ export interface MissionHospital {
   longitude?: number | null;
   operating_status?: string;
   department_name?: string;
+  entrance_latitude?: number | null;
+  entrance_longitude?: number | null;
+  ambulance_access_instructions?: string | null;
+}
+
+export interface MissionDestination {
+  referral_id: string;
+  patient_id: string | null;
+  patient_name?: string | null;
+  referral_notes?: string | null;
+  reservation_deadline_passed?: boolean;
+  referral_status: string;
+  hospital_nav_url: string | null;
+  hospital: MissionHospital;
 }
 
 export interface Mission {
+  can_complete_without_transport?: boolean;
+  hospital_destinations?: MissionDestination[];
   id: string;
   incident_id: string;
   ambulance_id: string;
@@ -221,6 +301,7 @@ export interface Mission {
   latitude: number | null;
   longitude: number | null;
   location_at: string | null;
+  gps_status?: "unavailable" | "stale" | "recent";
   created_at?: string;
   // Enriched incident details
   case_id?: string;

@@ -77,10 +77,11 @@ async def test_osrm_provider_success():
 async def test_osrm_provider_failure_and_timeout():
     provider = OSRMRoutingProvider(base_url="http://mock-osrm:5000", timeout=1.0)
 
-    with patch("httpx.AsyncClient.get", side_effect=httpx.TimeoutException("Connection timed out")):
+    with patch("httpx.AsyncClient.get", side_effect=httpx.TimeoutException("Connection timed out")) as request:
         with pytest.raises(RoutingProviderError) as exc_info:
             await provider.get_route((13.6288, 79.4192), (13.6373, 79.4042))
         assert "connection failed" in str(exc_info.value).lower()
+        request.assert_awaited_once()
 
 
 def test_circuit_breaker_transitions():

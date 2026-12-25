@@ -1,14 +1,18 @@
+from hashlib import sha256
+import math
 import secrets
 from pathlib import Path
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request, Response
 from fastapi.responses import Response as FastApiResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select, text
 from app.config import settings
 from app.db import get_db
 from app.models import (
     Incident,
+    Ambulance,
+    Mission,
     Event,
     Report,
     VoiceRecording,
@@ -17,21 +21,31 @@ from app.models import (
     IncidentExtraction,
     Evidence,
     IncidentStatusHistory,
+    TrackingSummaryReceipt,
     now,
 )
-from app.security import roles, limited, digest
-from app.workflow import tracked, get_incident, record, generate_case_id
+from app.security import roles, limited, digest, identity
+from app.workflow import (
+    tracked, get_incident, record, generate_case_id, assess_intake_coverage, submission_tracking_code,
+    public_tracking_milestones, public_hospital_coordination, published_tracking_updates, incident_events,
+)
 from .provider import get_speech_provider, ProviderHealth
 from .storage import save_audio, load_audio, stream_audio
 from .extraction import ExtractedIncident
 from .report import generate_incident_pdf
+from .public_report import generate_tracking_summary
 from .intelligence import extract_context
+from .access import STAFF_ROLES, has_draft_access, issue_draft_access, require_draft
+
+from .corrections import check_transcript_revision, correction_history, save_transcript_correction, transcript_context, transcript_revision
 
 router = APIRouter(tags=["Speech and Voice Operations"])
 
 
 class CorrectTranscriptRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     corrected_transcript: str = Field(min_length=1, max_length=10000)
+    expected_revision: int | None = Field(default=None, ge=0)
 
 
 class TranscribeRequest(BaseModel):
@@ -51,9 +65,7 @@ class VoiceFollowUp(BaseModel):
 @router.post("/voice/recordings/{recording_id}/follow-up")
 async def voice_follow_up(recording_id: str, data: VoiceFollowUp, request: Request, db=Depends(get_db)):
     limited("voice-follow-up:" + request.client.host, 60, 3600)
-    rec = db.get(VoiceRecording, recording_id)
-    if not rec or rec.incident_id:
-        raise HTTPException(409, "This draft is unavailable or already submitted")
+    require_draft(db, recording_id, request, lock=True)
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == recording_id))
     ext = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == recording_id))
     if not tr or not ext:
@@ -62,7 +74,7 @@ async def voice_follow_up(recording_id: str, data: VoiceFollowUp, request: Reque
     if len(history) >= 40:
         raise HTTPException(422, "Please review and submit the report before adding more messages")
     history.append({"speaker": "citizen", "content": data.message, "created_at": now().isoformat()})
-    context = (tr.corrected_transcript or tr.original_transcript) + "\n" + "\n".join(m["content"] for m in history if m["speaker"] == "citizen")
+    context = transcript_context(tr.corrected_transcript or tr.original_transcript, history)
     result = await extract_context(context, tr.detected_language)
     reply = " ".join(result.follow_up_questions) or "The report has been updated. Review the fields and submit when ready."
     history.append({"speaker": "assistant", "content": reply, "created_at": now().isoformat()})
@@ -72,13 +84,15 @@ async def voice_follow_up(recording_id: str, data: VoiceFollowUp, request: Reque
 
 
 class VoiceIncidentSubmit(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     recording_id: str
     category: Literal["medical", "road_collision", "fire", "disaster", "other"]
     description: str = Field(min_length=10, max_length=5000)
     address: str = Field(min_length=3, max_length=500)
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
-    corrected_transcript: str | None = None
+    corrected_transcript: str | None = Field(default=None, max_length=10000)
+    expected_transcript_revision: int | None = Field(default=None, ge=0)
     confirmed_extraction: dict = Field(default_factory=dict)
     casualties_count: int | None = Field(default=None, ge=0, le=100000)
     injuries_description: str | None = None
@@ -108,30 +122,32 @@ async def speech_health():
 async def voice_extract(data: VoiceExtractRequest, request: Request, db=Depends(get_db)):
     """Extract structured emergency fields from spoken transcript."""
     limited("voice-extract:" + request.client.host, 60, 3600)
-    text = data.transcript or ""
+    text = (data.transcript or "").strip()
     rec_id = data.recording_id
     lang = data.language
-    if rec_id and not text:
+    existing = None
+    history = []
+    if rec_id:
+        require_draft(db, rec_id, request, lock=True)
         tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec_id))
-        if tr:
-            text = tr.corrected_transcript or tr.original_transcript
-            lang = lang or tr.detected_language
+        if not tr:
+            raise HTTPException(404, "Transcript not found")
+        if text and text != (tr.corrected_transcript or tr.original_transcript):
+            raise HTTPException(422, "Save text edits using the transcript correction action")
+        text = tr.corrected_transcript or tr.original_transcript
+        lang = lang or tr.detected_language
+        existing = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == rec_id))
+        history = existing.extracted_json.get("conversation", []) if existing else []
     if not text:
         raise HTTPException(422, "Please provide recording_id or transcript")
 
-    extracted = await extract_context(text, lang)
+    extracted = await extract_context(transcript_context(text, history), lang)
     if rec_id:
-        existing = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == rec_id))
+        data_with_history = {**extracted.model_dump(), "conversation": history}
         if existing:
-            existing.extracted_json = extracted.model_dump()
+            existing.extracted_json = data_with_history
         else:
-            db.add(
-                IncidentExtraction(
-                    recording_id=rec_id,
-                    extracted_json=extracted.model_dump(),
-                    extraction_status="extracted",
-                )
-            )
+            db.add(IncidentExtraction(recording_id=rec_id, transcript_id=tr.id, extracted_json=data_with_history))
         db.commit()
     return extracted
 
@@ -139,6 +155,7 @@ async def voice_extract(data: VoiceExtractRequest, request: Request, db=Depends(
 @router.post("/voice/transcribe")
 async def voice_transcribe(
     request: Request,
+    response: FastApiResponse,
     file: UploadFile = File(...),
     language: str = Form("auto"),
     db=Depends(get_db),
@@ -195,6 +212,10 @@ async def voice_transcribe(
             "No speech could be recognized. Speak closer to the microphone and try again.",
         )
 
+    audio_duration = trans_res.metadata.get("duration") or trans_res.metadata.get("duration_sec")
+    if isinstance(audio_duration, (int, float)) and math.isfinite(audio_duration) and 0 < audio_duration <= 3600:
+        rec.duration = audio_duration
+
     tr = Transcript(
         recording_id=rec.id,
         original_transcript=trans_res.text,
@@ -215,11 +236,13 @@ async def voice_transcribe(
     )
     db.add(ext)
     rec.recording_status = "transcribed"
+    issue_draft_access(rec, response)
     db.commit()
 
     return {
         "recording_id": rec.id,
         "transcript": tr.original_transcript,
+        "transcript_revision": 0,
         "detected_language": tr.detected_language,
         "confidence": tr.confidence,
         "provider": tr.provider,
@@ -230,6 +253,7 @@ async def voice_transcribe(
 @router.post("/speech/recordings", status_code=201)
 async def upload_recording(
     request: Request,
+    response: FastApiResponse,
     file: UploadFile = File(...),
     duration: float = Form(0.0),
     db=Depends(get_db),
@@ -254,6 +278,8 @@ async def upload_recording(
         recording_status="uploaded",
     )
     db.add(recording)
+    db.flush()
+    issue_draft_access(recording, response)
     db.commit()
 
     return {
@@ -267,11 +293,23 @@ async def upload_recording(
     }
 
 
+def readable_recording(db, recording_id, request, *, allow_submitted_metadata=False):
+    recording = db.get(VoiceRecording, recording_id)
+    if recording:
+        if has_draft_access(recording, request) and (not recording.incident_id or allow_submitted_metadata):
+            return recording
+        if recording.incident_id and request.cookies.get("tera_access"):
+            user, _ = identity(request.cookies["tera_access"], db)
+            if user.role in STAFF_ROLES:
+                get_incident(db, recording.incident_id, user)
+                return recording
+    raise HTTPException(404, "Voice recording not found")
+
+
 @router.get("/speech/recordings/{recording_id}")
-def get_recording_metadata(recording_id: str, db=Depends(get_db)):
-    rec = db.get(VoiceRecording, recording_id)
-    if not rec:
-        raise HTTPException(404, "Recording not found")
+def get_recording_metadata(recording_id: str, request: Request, response: FastApiResponse, db=Depends(get_db)):
+    rec = readable_recording(db, recording_id, request, allow_submitted_metadata=True)
+    response.headers["Cache-Control"] = "no-store"
     return {
         "id": rec.id,
         "incident_id": rec.incident_id,
@@ -287,16 +325,17 @@ def get_recording_metadata(recording_id: str, db=Depends(get_db)):
 @router.get("/speech/recordings/{recording_id}/audio")
 def stream_recording_audio(recording_id: str, request: Request, db=Depends(get_db)):
     """Streams the recorded audio for HTML5 audio playback with Range request support."""
-    rec = db.get(VoiceRecording, recording_id)
-    if not rec:
-        raise HTTPException(404, "Recording not found")
+    rec = readable_recording(db, recording_id, request)
     range_header = request.headers.get("range")
-    return stream_audio(rec.storage_reference, rec.mime_type, range_header)
+    response = stream_audio(rec.storage_reference, rec.mime_type, range_header)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.post("/speech/recordings/{recording_id}/transcribe")
 async def transcribe_recording(
     recording_id: str,
+    request: Request,
     payload: TranscribeRequest | None = None,
     db=Depends(get_db),
 ):
@@ -304,9 +343,22 @@ async def transcribe_recording(
     Executes speech-to-text transcription via the configured SpeechProvider,
     persists original transcript, and triggers structured incident extraction.
     """
-    rec = db.get(VoiceRecording, recording_id)
-    if not rec:
-        raise HTTPException(404, "Recording not found")
+    rec = require_draft(db, recording_id, request, lock=True)
+    existing_transcript = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id))
+    existing_extraction = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == rec.id))
+    if existing_transcript and existing_extraction:
+        previous_job = db.scalar(select(TranscriptionJob).where(
+            TranscriptionJob.recording_id == rec.id, TranscriptionJob.status == "completed",
+        ).order_by(TranscriptionJob.created_at.desc()).limit(1))
+        return {
+            "recording_id": rec.id, "job_id": previous_job.id if previous_job else None,
+            "status": "completed", "original_transcript": existing_transcript.original_transcript,
+            "transcript_revision": transcript_revision(db, existing_transcript),
+            "correction_history": correction_history(db, existing_transcript),
+            "corrected_transcript": existing_transcript.corrected_transcript,
+            "detected_language": existing_transcript.detected_language, "confidence": existing_transcript.confidence,
+            "provider": existing_transcript.provider, "extraction": existing_extraction.extracted_json,
+        }
 
     provider = get_speech_provider()
     lang = payload.language if payload else None
@@ -319,26 +371,14 @@ async def transcribe_recording(
         status="processing",
     )
     db.add(job)
-    db.commit()
+    db.flush()
 
     try:
-        audio_bytes, mime = load_audio(rec.storage_reference)
-        res = await provider.transcribe(audio_bytes, mime, lang)
-
-        rec.recording_status = "transcribed"
-        job.status = "completed"
-        job.completed_at = now()
-
-        # Persist or update transcript
-        existing_transcript = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id))
         if existing_transcript:
-            existing_transcript.original_transcript = res.text
-            existing_transcript.detected_language = res.detected_language
-            existing_transcript.confidence = res.confidence
-            existing_transcript.provider = res.provider
-            existing_transcript.provider_metadata = res.metadata
             tr = existing_transcript
         else:
+            audio_bytes, mime = load_audio(rec.storage_reference)
+            res = await provider.transcribe(audio_bytes, mime, lang)
             tr = Transcript(
                 recording_id=rec.id,
                 original_transcript=res.text,
@@ -348,10 +388,11 @@ async def transcribe_recording(
                 provider_metadata=res.metadata,
             )
             db.add(tr)
-        db.flush()
-
-        # Run extraction pipeline
-        extraction_data = await extract_context(res.text, res.detected_language)
+            db.flush()
+        rec.recording_status = "transcribed"
+        job.status = "completed"
+        job.completed_at = now()
+        extraction_data = await extract_context(tr.corrected_transcript or tr.original_transcript, tr.detected_language)
         existing_extraction = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == rec.id))
         if existing_extraction:
             existing_extraction.extracted_json = extraction_data.model_dump()
@@ -373,6 +414,8 @@ async def transcribe_recording(
             "job_id": job.id,
             "status": "completed",
             "original_transcript": tr.original_transcript,
+            "transcript_revision": transcript_revision(db, tr),
+            "correction_history": correction_history(db, tr),
             "corrected_transcript": tr.corrected_transcript,
             "detected_language": tr.detected_language,
             "confidence": tr.confidence,
@@ -381,17 +424,22 @@ async def transcribe_recording(
         }
     except Exception as exc:
         job.status = "failed"
-        job.error_message = str(exc)
-        rec.recording_status = "failed"
+        db.rollback()
+        failed_recording = require_draft(db, recording_id, request, lock=True)
+        failed_recording.recording_status = "failed"
+        db.add(TranscriptionJob(recording_id=recording_id, provider=getattr(provider, "provider", settings().speech_provider),
+                                language=lang or "en", status="failed", error_message="Speech provider failure"))
         db.commit()
-        raise HTTPException(502, f"Speech transcription failed: {str(exc)}")
+        raise HTTPException(502, "Speech transcription failed. Retry or continue with a text report.") from exc
 
 
 @router.get("/speech/jobs/{job_id}")
-def get_transcription_job(job_id: str, db=Depends(get_db)):
+def get_transcription_job(job_id: str, request: Request, response: FastApiResponse, db=Depends(get_db)):
     job = db.get(TranscriptionJob, job_id)
     if not job:
         raise HTTPException(404, "Transcription job not found")
+    readable_recording(db, job.recording_id, request)
+    response.headers["Cache-Control"] = "no-store"
     return {
         "id": job.id,
         "recording_id": job.recording_id,
@@ -404,7 +452,9 @@ def get_transcription_job(job_id: str, db=Depends(get_db)):
 
 
 @router.get("/speech/transcripts/{recording_id}")
-def get_transcript(recording_id: str, db=Depends(get_db)):
+def get_transcript(recording_id: str, request: Request, response: FastApiResponse, db=Depends(get_db)):
+    readable_recording(db, recording_id, request)
+    response.headers["Cache-Control"] = "no-store"
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == recording_id))
     if not tr:
         raise HTTPException(404, "Transcript not found for this recording")
@@ -413,6 +463,8 @@ def get_transcript(recording_id: str, db=Depends(get_db)):
         "id": tr.id,
         "recording_id": tr.recording_id,
         "original_transcript": tr.original_transcript,
+        "transcript_revision": transcript_revision(db, tr),
+        "correction_history": correction_history(db, tr),
         "corrected_transcript": tr.corrected_transcript,
         "detected_language": tr.detected_language,
         "confidence": tr.confidence,
@@ -424,40 +476,48 @@ def get_transcript(recording_id: str, db=Depends(get_db)):
 
 
 @router.post("/speech/transcripts/{recording_id}/correct")
-async def correct_transcript(recording_id: str, data: CorrectTranscriptRequest, db=Depends(get_db)):
+async def correct_transcript(recording_id: str, data: CorrectTranscriptRequest, request: Request, db=Depends(get_db)):
     """Allows user to correct errors in the transcript before final submission."""
+    require_draft(db, recording_id, request, lock=True)
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == recording_id))
     if not tr:
         raise HTTPException(404, "Transcript not found")
-    tr.corrected_transcript = data.corrected_transcript.strip()
+    revision = save_transcript_correction(db, tr, data.corrected_transcript, source="review",
+                                          expected_revision=data.expected_revision)
 
     # Re-extract the corrected original together with later citizen clarifications.
     ext = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == recording_id))
     history = ext.extracted_json.get("conversation", []) if ext else []
-    context = tr.corrected_transcript + "\n" + "\n".join(m["content"] for m in history if m["speaker"] == "citizen")
+    context = transcript_context(tr.corrected_transcript or tr.original_transcript, history)
     ext_data = await extract_context(context, tr.detected_language)
+    payload = {**ext_data.model_dump(), "conversation": history}
     if ext:
-        ext.extracted_json = {**ext_data.model_dump(), "conversation": history}
+        ext.extracted_json = payload
+    else:
+        db.add(IncidentExtraction(recording_id=recording_id, transcript_id=tr.id, extracted_json=payload))
 
     db.commit()
     return {
         "recording_id": recording_id,
         "original_transcript": tr.original_transcript,
         "corrected_transcript": tr.corrected_transcript,
-        "extraction": ext.extracted_json if ext else ext_data.model_dump(),
+        "transcript_revision": revision,
+        "correction_history": correction_history(db, tr),
+        "extraction": payload,
     }
 
 
 @router.post("/speech/transcripts/{recording_id}/extract")
-async def extract_from_transcript(recording_id: str, db=Depends(get_db)):
+async def extract_from_transcript(recording_id: str, request: Request, db=Depends(get_db)):
     """Re-runs incident field extraction."""
+    require_draft(db, recording_id, request, lock=True)
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == recording_id))
     if not tr:
         raise HTTPException(404, "Transcript not found")
     text = tr.corrected_transcript or tr.original_transcript
     ext = db.scalar(select(IncidentExtraction).where(IncidentExtraction.recording_id == recording_id))
     history = ext.extracted_json.get("conversation", []) if ext else []
-    text += "\n" + "\n".join(m["content"] for m in history if m["speaker"] == "citizen")
+    text = transcript_context(text, history)
     ext_data = await extract_context(text, tr.detected_language)
     if ext:
         ext.extracted_json = {**ext_data.model_dump(), "conversation": history}
@@ -480,9 +540,7 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
     records timeline event, and issues private tracking code.
     """
     limited("incident:" + request.client.host, 300, 3600)
-    rec = db.get(VoiceRecording, data.recording_id)
-    if not rec:
-        raise HTTPException(404, "Voice recording not found")
+    rec = require_draft(db, data.recording_id, request, lock=True, allow_submitted=True)
 
     # Idempotency check
     if data.idempotency_key:
@@ -493,14 +551,19 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
             pass
         existing = db.scalar(select(Incident).where(Incident.idempotency_key == data.idempotency_key))
         if existing:
+            if rec.incident_id != existing.id:
+                raise HTTPException(409, "This submission key belongs to a different report")
             return {
                 "id": existing.id,
                 "case_id": existing.case_id,
-                "tracking_code": "TRK-" + digest("tracking:" + data.idempotency_key),
+                "tracking_code": submission_tracking_code(existing, data.idempotency_key),
                 "status": existing.status,
                 "category": existing.category,
                 "duplicate": True,
             }
+
+    if rec.incident_id:
+        raise HTTPException(409, "This voice draft has already been submitted")
 
     tracking_code = "TRK-" + (digest("tracking:" + data.idempotency_key) if data.idempotency_key else secrets.token_urlsafe(24))
     case_id = generate_case_id(db)
@@ -515,6 +578,7 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
         latitude=data.latitude,
         longitude=data.longitude,
         status="reported",
+        intake_coverage=assess_intake_coverage(db, data.latitude, data.longitude, data.category),
         priority=data.severity or "unassessed",
         detected_language=data.detected_language or "en",
         english_translation=data.english_translation,
@@ -535,8 +599,9 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
     # Link transcript
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id))
     if tr:
+        check_transcript_revision(db, tr, data.expected_transcript_revision)
         if data.corrected_transcript:
-            tr.corrected_transcript = data.corrected_transcript.strip()
+            save_transcript_correction(db, tr, data.corrected_transcript, source="submission")
         if data.detected_language:
             tr.detected_language = data.detected_language
 
@@ -546,7 +611,13 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
         ext.incident_id = incident.id
         ext.user_confirmed = True
         if data.confirmed_extraction:
-            ext.extracted_json = {**ext.extracted_json, **data.confirmed_extraction}
+            try:
+                confirmed = ExtractedIncident.model_validate({**ext.extracted_json, **data.confirmed_extraction})
+            except ValidationError as exc:
+                raise HTTPException(422, "Please check the confirmed extraction fields") from exc
+            ext.extracted_json = {**ext.extracted_json, **confirmed.model_dump(
+                exclude={"source_transcript", "extraction_provider"},
+            )}
 
     # Link any evidence uploaded
     if data.evidence_ids:
@@ -572,7 +643,6 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
         "incident.voice_reported",
         incident,
         case_id=case_id,
-        tracking_code=tracking_code,
         has_voice=True,
         recording_id=rec.id,
         duration=rec.duration,
@@ -604,7 +674,7 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
         "status": incident.status,
         "category": incident.category,
         "recording_id": rec.id,
-        "pdf_url": f"/api/v1/incidents/{incident.id}/report",
+        "pdf_url": f"/api/v1/public/track/{tracking_code}/report",
         "message": "Emergency voice report successfully created and queued for dispatch.",
     }
 
@@ -619,6 +689,17 @@ def get_incident_voice(
     get_incident(db, id, user)
     rec = db.scalar(select(VoiceRecording).where(VoiceRecording.incident_id == id))
     if not rec:
+        extraction = db.scalar(select(IncidentExtraction).where(
+            IncidentExtraction.incident_id == id, IncidentExtraction.recording_id.is_(None),
+            IncidentExtraction.user_confirmed.is_(True),
+        ).order_by(IncidentExtraction.created_at.desc()).limit(1))
+        if extraction and extraction.extracted_json.get("intake_source") in ("typed", "browser_speech"):
+            fields = extraction.extracted_json
+            return {"has_voice": False, "guided_intake": {
+                "source": fields["intake_source"], "text": fields.get("source_transcript"),
+                "total_people": fields.get("total_people"), "safe_people": fields.get("safe_people"),
+                "assistance_needed": fields.get("assistance_needed"),
+            }}
         return {"has_voice": False}
 
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id))
@@ -678,7 +759,7 @@ def get_incident_pdf_report(
     rec = db.scalar(select(VoiceRecording).where(VoiceRecording.incident_id == inc.id))
     tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id)) if rec else None
     ext = db.scalar(select(IncidentExtraction).where(IncidentExtraction.incident_id == inc.id))
-    events = list(db.scalars(select(Event).where(Event.incident_id == inc.id).order_by(Event.created_at.asc())))
+    events = incident_events(db, inc.id, user)
     reports = list(db.scalars(select(Report).where(Report.incident_id == inc.id).order_by(Report.created_at.asc())))
 
     pdf_bytes = generate_incident_pdf(
@@ -703,25 +784,32 @@ def get_incident_pdf_report(
 
 
 @router.get("/public/track/{code}/report")
-def get_public_tracking_pdf_report(code: str, db=Depends(get_db)):
-    """Allows a citizen to download their official PDF report using their tracking code or case ID."""
-    inc = tracked(db, code)
-    rec = db.scalar(select(VoiceRecording).where(VoiceRecording.incident_id == inc.id))
-    tr = db.scalar(select(Transcript).where(Transcript.recording_id == rec.id)) if rec else None
-    ext = db.scalar(select(IncidentExtraction).where(IncidentExtraction.incident_id == inc.id))
-    events = list(db.scalars(select(Event).where(Event.incident_id == inc.id).order_by(Event.created_at.asc())))
-    reports = list(db.scalars(select(Report).where(Report.incident_id == inc.id).order_by(Report.created_at.asc())))
-
-    pdf_bytes = generate_incident_pdf(
-        incident=inc,
-        voice_recording=rec,
-        transcript=tr,
-        extraction=ext,
-        events=events,
-        reports=reports,
+def get_public_tracking_pdf_report(code: str, request: Request, detail: Literal["summary", "reported"] = "summary", db=Depends(get_db)):
+    """Download the limited incident summary authorized by private tracking."""
+    limited("tracking-pdf:" + (request.client.host if request.client else "unknown"), 15, 60)
+    incident = tracked(db, code)
+    departed_missions = select(Event.payload["mission_id"].as_string()).where(
+        Event.incident_id == incident.id, Event.kind == "mission.en_route",
+    )
+    ambulances = db.scalars(
+        select(Ambulance.registration).join(Mission, Mission.ambulance_id == Ambulance.id)
+        .where(Mission.incident_id == incident.id, Mission.id.in_(departed_missions))
+        .distinct().order_by(Ambulance.registration)
+    ).all()
+    pdf_bytes = generate_tracking_summary(
+        incident, public_tracking_milestones(db, incident.id),
+        public_hospital_coordination(db, incident), published_tracking_updates(db, incident.id), ambulances,
+        include_report=detail == "reported",
     )
 
-    filename = f"{inc.case_id or inc.id[:8].upper()}.pdf"
+    # Recheck authorization before recording the exact bytes issued to the caller.
+    tracked(db, code, lock=True)
+    checksum = sha256(pdf_bytes).hexdigest()
+    if not find_summary_receipt(db, incident.id, checksum):
+        db.add(TrackingSummaryReceipt(incident_id=incident.id, sha256=checksum))
+    db.commit()
+
+    filename = f"{incident.case_id or incident.id[:8].upper()}-{'report' if detail == 'reported' else 'summary'}.pdf"
     return FastApiResponse(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -732,3 +820,25 @@ def get_public_tracking_pdf_report(code: str, db=Depends(get_db)):
         },
     )
 
+
+
+class TrackingSummaryVerification(BaseModel):
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def find_summary_receipt(db, incident_id: str, checksum: str):
+    return db.scalar(select(TrackingSummaryReceipt).where(
+        TrackingSummaryReceipt.incident_id == incident_id,
+        TrackingSummaryReceipt.sha256 == checksum,
+    ))
+
+
+@router.post("/public/track/{code}/report/verify")
+def verify_tracking_summary(
+    code: str, data: TrackingSummaryVerification, request: Request, response: Response, db=Depends(get_db),
+):
+    limited("tracking-pdf-verify:" + (request.client.host if request.client else "unknown"), 30, 60)
+    response.headers["Cache-Control"] = "no-store"
+    incident = tracked(db, code)
+    receipt = find_summary_receipt(db, incident.id, data.sha256)
+    return {"matches": receipt is not None, "issued_at": receipt.created_at if receipt else None}

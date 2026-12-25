@@ -7,6 +7,8 @@ Core Responsibilities:
 4. Structured professional handover compilation for arriving EMS responders.
 """
 
+from .publication import current_session_version, published_versions
+
 from typing import Literal
 from sqlalchemy.orm import Session
 from sqlalchemy import select, desc
@@ -153,9 +155,8 @@ class EmergencyConversationService:
         if protocol:
             protocol_id = protocol.id
             version = db.scalar(
-                select(EmergencyProtocolVersion).where(
+                published_versions().where(
                     EmergencyProtocolVersion.protocol_id == protocol.id,
-                    EmergencyProtocolVersion.medical_approval_status == "approved",
                 ).order_by(desc(EmergencyProtocolVersion.version_number))
             )
             if version:
@@ -230,8 +231,8 @@ class EmergencyConversationService:
     ) -> str:
         """Fetches the approved translation for a protocol step in the target language."""
         step = db.get(EmergencyProtocolStep, step_id)
-        if not step:
-            return "Please keep the person still, safe, and warm until emergency services arrive."
+        if not step or step.version_id != version_id:
+            return "No current approved instruction is available. Follow instructions from emergency services."
 
         if language != "en":
             trans = db.scalar(
@@ -239,6 +240,7 @@ class EmergencyConversationService:
                     EmergencyProtocolTranslation.version_id == version_id,
                     EmergencyProtocolTranslation.step_id == step_id,
                     EmergencyProtocolTranslation.language == language,
+                    EmergencyProtocolTranslation.medical_review_verified.is_(True),
                 )
             )
             if trans and trans.translated_instruction:
@@ -323,7 +325,7 @@ class EmergencyConversationService:
                 )
             )
             session.status = "escalation_required"
-            escalate_reply = "I have immediately alerted emergency dispatch to your worsening condition. Stay on the line. Ensure the airway is clear."
+            escalate_reply = "Your update was recorded as urgent. Contact emergency services and tell the dispatcher what changed."
             db.add(
                 EmergencyConversationMessage(
                     session_id=session.id,
@@ -341,7 +343,11 @@ class EmergencyConversationService:
             }
 
         # 3. Action confirmation check
-        is_confirmed = any(k in lower for k in ("done", "completed", "pressed", "yes", "did it", "ok", "సరే", "చేశాను", "అయింది", "हो गया", "कर दिया", "செய்தேன்", "ಆಗಿದೆ", "ಮಾಡಿದೆ", "ചെയ്തു"))
+        is_confirmed = lower.strip().rstrip(".!") in {
+            "done", "completed", "did it", "yes", "చేశాను", "అయింది",
+            "हो गया", "कर दिया", "செய்தேன்", "ಮಾಡಿದೆ", "ചെയ്തു",
+        }
+        current_version = current_session_version(db, session)
 
         # Find latest action in this session
         action = db.scalar(
@@ -351,7 +357,7 @@ class EmergencyConversationService:
             ).order_by(desc(EmergencyAssistanceAction.created_at))
         )
 
-        if action and is_confirmed:
+        if current_version and action and is_confirmed:
             action.status = "completed_by_citizen"
             action.citizen_confirmation_text = user_message
             action.responded_at = now()
@@ -359,7 +365,7 @@ class EmergencyConversationService:
         # Advance to next protocol step
         next_step_num = session.current_step_number + 1
         next_step = None
-        if session.current_version_id:
+        if current_version and is_confirmed:
             next_step = db.scalar(
                 select(EmergencyProtocolStep).where(
                     EmergencyProtocolStep.version_id == session.current_version_id,
@@ -394,9 +400,13 @@ class EmergencyConversationService:
                 )
             )
         else:
-            # Protocol complete; maintain continuous reassuring monitoring
             session.status = "awaiting_citizen_response"
-            ai_reply = "You have completed all immediate first-aid steps. Continue monitoring the person's breathing. Keep them warm and stay by their side. I am staying right here with you until the ambulance arrives. Tell me if anything changes."
+            if not current_version:
+                ai_reply = "No current approved protocol is available. Follow instructions from emergency services."
+            elif not is_confirmed:
+                ai_reply = "Please confirm whether you completed the current step."
+            else:
+                ai_reply = "There are no further steps in this protocol. Follow instructions from emergency services."
             db.add(
                 EmergencyConversationMessage(
                     session_id=session.id,

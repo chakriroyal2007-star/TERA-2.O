@@ -1,15 +1,7 @@
-"""Sarvam AI Voice Agent Integration Service.
+"""Sarvam outbound callback transport and provider event parsing."""
 
-Handles:
-1. Browser Web Voice Session token creation (short-lived, secure, credentials never exposed to client).
-2. Outbound telephone callbacks via Sarvam Instant Outbound Call API.
-3. Mid-call webhook processing and telephony state transitions.
-4. Truthful health checks and connectivity verification.
-"""
+import re
 
-import hmac
-import hashlib
-import time
 import httpx
 from pydantic import BaseModel, Field
 from app.config import settings
@@ -37,99 +29,32 @@ class SarvamVoiceAgentService:
 
     def __init__(self, api_key: str | None = None):
         s = settings()
-        self.api_key = api_key or s.sarvam_api_key
-        self.org_id = s.sarvam_org_id or "org_tera_prod"
-        self.workspace_id = s.sarvam_workspace_id or "ws_tera_companion"
-        self.agent_id = s.sarvam_agent_id or "agent_tera_firstaid"
-        self.connection_id = s.sarvam_connection_id or "conn_tera_telephony"
-        self.agent_phone_number = s.sarvam_agent_phone_number or "+918000000000"
-        self.webhook_secret = s.sarvam_webhook_secret
+        self.api_key = api_key or s.sarvam_voice_agent_api_key
+        self.org_id = s.sarvam_org_id
+        self.workspace_id = s.sarvam_workspace_id
+        self.agent_id = s.sarvam_agent_id
+        self.agent_version = s.sarvam_agent_version
+        self.connection_id = s.sarvam_connection_id
+        self.agent_phone_number = s.sarvam_agent_phone_number
 
     def validate_configuration(self) -> tuple[bool, str]:
-        if not self.api_key:
-            return False, "Sarvam API key (SARVAM_API_KEY) is not configured."
-        if not self.org_id or not self.workspace_id:
-            return False, "Sarvam Organization or Workspace ID is not configured."
-        return True, "Sarvam Voice Agent configuration is valid."
+        if not settings().sarvam_live_callbacks_enabled:
+            return False, "Live Sarvam callbacks are disabled."
+        if not all((self.api_key, self.org_id, self.workspace_id, self.agent_id,
+                    self.connection_id, self.agent_phone_number)) or self.agent_version < 1:
+            return False, "Sarvam workspace, approved agent version and telephony settings are required."
+        return True, "Sarvam outbound settings are present."
 
     async def get_health(self) -> SarvamHealth:
-        """Verifies actual connectivity and authentication with Sarvam AI API."""
-        valid, msg = self.validate_configuration()
-        if not valid:
-            return SarvamHealth(
-                status="NOT_CONFIGURED",
-                message=msg,
-                outbound_ready=False,
-                web_voice_ready=False,
-            )
-
-        try:
-            # Probe Sarvam API endpoint
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                res = await client.get(
-                    "https://api.sarvam.ai/speech-to-text",
-                    headers={"api-subscription-key": self.api_key},
-                )
-                # 405 Method Not Allowed on GET confirms endpoint is reachable and authenticated
-                if res.status_code in (200, 405):
-                    return SarvamHealth(
-                        status="ONLINE",
-                        message="Sarvam AI Voice Agent service is reachable and responsive.",
-                        outbound_ready=True,
-                        web_voice_ready=True,
-                    )
-                elif res.status_code in (401, 403):
-                    return SarvamHealth(
-                        status="DEGRADED",
-                        message="Sarvam AI authentication failed. Invalid API key or unauthorized.",
-                        outbound_ready=False,
-                        web_voice_ready=False,
-                    )
-                else:
-                    return SarvamHealth(
-                        status="DEGRADED",
-                        message=f"Sarvam API returned unexpected status {res.status_code}.",
-                        outbound_ready=False,
-                        web_voice_ready=False,
-                    )
-        except Exception as exc:
-            clean = redact_key(str(exc), self.api_key)
-            return SarvamHealth(
-                status="OFFLINE",
-                message=f"Cannot connect to Sarvam AI service: {clean[:120]}",
-                outbound_ready=False,
-                web_voice_ready=False,
-            )
-
-    async def create_web_session(
-        self, session_id: str, incident_id: str, language: str = "en"
-    ) -> dict:
-        """
-        Creates a short-lived browser session token.
-        Never exposes the master SARVAM_API_KEY to the client bundle.
-        """
-        valid, msg = self.validate_configuration()
-        if not valid:
-            raise RuntimeError(msg)
-
-        # Generate a cryptographic short-lived session HMAC token
-        ts = int(time.time())
-        expiry = ts + 3600  # 1 hour
-        token_data = f"{session_id}:{incident_id}:{language}:{expiry}"
-        signature = hmac.new(
-            self.api_key.encode("utf-8"), token_data.encode("utf-8"), hashlib.sha256
-        ).hexdigest()
-
-        return {
-            "session_id": session_id,
-            "incident_id": incident_id,
-            "session_token": f"{token_data}:{signature}",
-            "expires_at": expiry,
-            "language": language,
-            "agent_id": self.agent_id,
-            "provider": "sarvam-ai",
-            "voice_supported": True,
-        }
+        configured, message = self.validate_configuration()
+        if configured:
+            message = "Outbound settings are present. Provider readiness has not been verified."
+        return SarvamHealth(
+            status="DEGRADED" if configured else "NOT_CONFIGURED",
+            message=message,
+            outbound_ready=False,
+            web_voice_ready=False,
+        )
 
     async def start_outbound_call(
         self,
@@ -137,7 +62,6 @@ class SarvamVoiceAgentService:
         session_id: str,
         incident_id: str,
         language: str = "en",
-        callback_url: str | None = None,
     ) -> dict:
         """
         Initiates an outbound emergency call via Sarvam Instant Outbound Call API:
@@ -155,11 +79,14 @@ class SarvamVoiceAgentService:
             else:
                 clean_phone = f"+{clean_phone}"
 
+        if not re.fullmatch(r"\+[1-9][0-9]{7,14}", clean_phone):
+            return {"status": "failed", "error": "Use a valid international phone number."}
+
         url = f"https://apps.sarvam.ai/api/outbounds/v1/orgs/{self.org_id}/workspaces/{self.workspace_id}/outbounds"
         payload = {
             "app_config": {
                 "app_id": self.agent_id,
-                "app_version": 1,
+                "app_version": self.agent_version,
                 "connection_config": {
                     "connection_id": self.connection_id,
                     "agent_phone_number": self.agent_phone_number,
@@ -168,12 +95,6 @@ class SarvamVoiceAgentService:
             "user_config": {
                 "user_phone_number": clean_phone,
             },
-            "webhook_config": {
-                "url": callback_url
-                or f"{settings().public_url}/api/v1/companion/webhooks/sarvam",
-            }
-            if callback_url or settings().public_url.startswith("https://")
-            else None,
         }
 
         headers = {
@@ -186,7 +107,9 @@ class SarvamVoiceAgentService:
                 res = await client.post(url, json=payload, headers=headers)
                 if res.status_code in (200, 201, 202):
                     data = res.json()
-                    attempt_id = data.get("attempt_id") or data.get("id") or f"att_{int(time.time())}"
+                    attempt_id = data.get("attempt_id") if isinstance(data, dict) else None
+                    if not isinstance(attempt_id, str) or not attempt_id.strip():
+                        return {"status": "failed", "error": "Provider did not confirm the callback outcome."}
                     return {
                         "status": "initiated",
                         "provider_attempt_id": attempt_id,
@@ -194,11 +117,9 @@ class SarvamVoiceAgentService:
                         "session_id": session_id,
                     }
                 else:
-                    clean_err = redact_key(res.text, self.api_key)
-                    # If provider sandbox/org is simulated or returns 400/404 during testing, report cleanly
                     return {
                         "status": "failed",
-                        "error": f"Sarvam Outbound API HTTP {res.status_code}: {clean_err[:160]}",
+                        "error": f"Sarvam Outbound API returned HTTP {res.status_code}.",
                         "phone_number": clean_phone,
                         "session_id": session_id,
                     }
@@ -210,14 +131,6 @@ class SarvamVoiceAgentService:
                 "phone_number": clean_phone,
                 "session_id": session_id,
             }
-
-    async def get_call_status(self, attempt_id: str) -> dict:
-        """Retrieves status of an active or completed outbound call attempt."""
-        return {
-            "attempt_id": attempt_id,
-            "status": "connected",
-            "provider": "sarvam-ai",
-        }
 
     async def process_webhook(self, payload: dict, signature: str | None = None) -> dict:
         """Validates and parses incoming Sarvam telephony event webhooks."""
@@ -231,8 +144,3 @@ class SarvamVoiceAgentService:
             "transcript": transcript,
             "payload": payload,
         }
-
-    async def terminate_session(self, session_id: str) -> bool:
-        """Safely requests termination of a live voice session."""
-        return True
-

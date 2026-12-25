@@ -43,6 +43,11 @@ def bootstrap_defaults(db):
 
     hospitals, and ambulances with consistent deterministic IDs across all environments.
     """
+    from .config import settings
+
+    if not settings().demo_mode:
+        raise RuntimeError("Default accounts require a dedicated demonstration database")
+
     try:
         # 1. Seed Roles
         for role_id in ["citizen", "operator", "hospital", "responder", "analyst", "admin"]:

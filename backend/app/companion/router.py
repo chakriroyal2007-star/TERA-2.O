@@ -9,7 +9,7 @@ Modularly decomposed into domain-specific sub-routers:
 """
 
 from fastapi import APIRouter
-from .routers import media, chat, sessions, protocols, tools
+from .routers import media, chat, sessions, protocols, tools, video_reviews, offline
 
 router = APIRouter(tags=["AI Emergency First-Aid Companion"])
 
@@ -19,3 +19,5 @@ router.include_router(chat.router)
 router.include_router(sessions.router)
 router.include_router(protocols.router)
 router.include_router(tools.router)
+router.include_router(video_reviews.router)
+router.include_router(offline.router)

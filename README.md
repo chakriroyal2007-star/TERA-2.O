@@ -17,7 +17,7 @@ python3 infrastructure/configure_local.py
 docker compose up --build
 ```
 
-For a disposable local evaluation, `docker compose up --build` also works without `.env` using the explicitly development-only defaults. Production mode rejects the shipped secrets.
+Run the setup helper before starting Compose so the database URL and application secret are configured. Production mode requires HTTPS, secure cookies and deployment-specific secrets.
 
 Open:
 
@@ -60,6 +60,40 @@ The platform requires a configured, staffed response organization. Starting the 
 
 The exact boundaries and deliberate simplifications are in [architecture.md](docs/architecture.md) and the [verification report](docs/verification.md). This is not a claim of certification or readiness for unsupervised emergency-service deployment.
 
+### Satellite maps
+
+TERA includes an Esri satellite layer and a CARTO street layer. Use **Open Google
+Maps** to open the map position in Google’s satellite view. The report and hospital
+registration maps accept a click and let you refine the pin before saving.
+
+To enable embedded Google Satellite, put a website-restricted Maps JavaScript API
+browser key in `frontend/.env.local` as `VITE_GOOGLE_MAPS_BROWSER_KEY` and restart
+Vite. For Compose builds, set the same variable in the root `.env` and rebuild the
+frontend. Restrict the key to the Maps JavaScript API and the actual web origin.
+
+## Campus and hospital pilot
+
+Reporters can add building, floor, and ambulance entrance details. To offer a
+verified pickup-point list, set `CAMPUS_ACCESS_POINTS` in the backend environment
+to a JSON array. Each entry has `name`, `ambulance_entrance`, `latitude`, and
+`longitude`. The coordinates identify the pickup point. The list defaults to
+empty. Callers can send a follow-up landmark or GPS fix through their private
+tracking page for operator review.
+
+The Incident Register and Control Room show overdue crew and hospital
+acknowledgements. Set `CREW_ACKNOWLEDGEMENT_MINUTES` and
+`REFERRAL_ACKNOWLEDGEMENT_MINUTES` with the partner team. Defaults are three and
+five minutes. Crew progress updates can retry after reconnecting while the
+mission page stays open. Dispatch receives a progress update once the API
+accepts it. During an outage, urgent updates go through the partner's existing
+phone or radio process.
+
+Research simulation requires `DEMO_MODE=true`, `ENVIRONMENT=development`, and a
+dedicated PostgreSQL database with a name ending in `_demo`. Set
+`VITE_DEMO_MODE=true` for a standalone demo frontend build. Compose derives the
+build setting from `DEMO_MODE`. Run migrations and create staff explicitly in
+each environment.
+
 ## TERA DBMS Studio (Academic Mini-Project Evaluation)
 
 TERA includes a dedicated **DBMS Studio** (`/app/dbms`) for academic database evaluation and live technical viva:
@@ -95,6 +129,15 @@ The evaluation environment uses the guarded `tests/seed_e2e.py` fixture describe
 
 The default SMTP service is Mailpit: messages are actually sent and captured locally at port 8025. They do not arrive in external inboxes. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_TLS` and a verified `MAIL_FROM` for external delivery. There is no code-printing or fake verification path in the application.
 
+### Local voice transcription
+
+For an on-device preview, install `pywhispercpp` in the backend environment and make
+FFmpeg available on its PATH. Set `SPEECH_PROVIDER=local-whisper` and
+`SPEECH_LOCAL_MODEL_PATH` to the absolute path of a multilingual Whisper model.
+Leave `TESTING=false` for interactive use. Without an extraction provider key, TERA
+keeps the spoken transcript and suggests only fields its local rules can identify.
+Review the transcript and address before sending the report.
+
 ### Google Sign-In
 
 Create a Google OAuth web client and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register this exact redirect URI for local Compose:
@@ -111,7 +154,9 @@ For production, use `${PUBLIC_URL}/api/v1/auth/google/callback` with HTTPS. Unti
 
 Compose stores files in a persistent local volume by default. MinIO is an optional `object-storage` profile. For an existing S3-compatible service, set `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` and `S3_BUCKET`; the deployment operator must create the private bucket and least-privilege credentials. Evidence downloads go through the authorized API rather than public URLs.
 
-Leaflet uses OpenStreetMap tiles with attribution. Map pins use recorded coordinates only. Select an appropriate tile provider and comply with its usage policy for production traffic. Maps are not a route-time or medical suitability service.
+Compose gates backend readiness on PostgreSQL, Redis, the writable recordings volume, and the configured object store. The bucket probe uses `HeadBucket` (requires permission for `s3:ListBucket` on the configured bucket). Set `S3_ENDPOINT` to an empty value for local-volume mode. `/api/v1/health` still reports whether the API can reach PostgreSQL and use Redis; `/api/v1/ready` returns 503 when any required dependency is unavailable. The System page shows the readiness checks for administrators.
+
+Leaflet uses OpenStreetMap tiles with attribution. Map pins use recorded coordinates only. Select an appropriate tile provider and comply with its usage policy for production traffic. Road travel estimates require a configured routing provider and available coordinates. If the configured routing service fails, TERA displays straight-line distance and marks the travel ETA unavailable.
 
 ## Development and tests
 
@@ -139,7 +184,7 @@ npx playwright install chromium
 npm run e2e
 ```
 
-The standalone browser run executes the public UI check and explicitly skips backend-dependent tests. To run the full browser lifecycle, create a separate PostgreSQL database named `tera_e2e_test`, set the backend environment as shown below, migrate and load the guarded test fixture:
+The standalone browser run executes the public UI check and explicitly skips backend-dependent tests. CI starts an isolated migrated and seeded API to run the authenticated browser lifecycle. To run the full browser lifecycle, create a separate PostgreSQL database named `tera_e2e_test`, set the backend environment as shown below, migrate and load the guarded test fixture:
 
 ```sh
 cd backend
@@ -236,10 +281,16 @@ See [local audit evidence](docs/LOCAL_AUDIT.md) for implemented fixes, verificat
 
 For a frontend running in a container, set `TERA_API_PROXY=http://host.containers.internal:8000`; on the host the default is `http://localhost:8000`. Use `http://localhost:5173` consistently with `PUBLIC_URL` so WebSocket Origin checks succeed.
 
-Local evidence/audio fallback requires a persistent `RECORDINGS_DIR`. Compose mounts `/data/recordings` in a named volume. The audited Podman run uses the ignored `backend/.local/recordings` directory. SMTP is captured by Mailpit at http://localhost:8025. Google OAuth and speech/telephony require separately configured provider credentials; unavailable providers must not report fabricated success.
+Local evidence and audio storage requires a persistent `RECORDINGS_DIR`. Compose mounts `/data/recordings` in a named volume. With `S3_ENDPOINT` configured, new uploads use the private bucket and return a retryable error if the bucket is unavailable. Keep earlier local recordings and evidence in the recovery plan. SMTP is captured by Mailpit at http://localhost:8025 in the local Compose setup. Google OAuth and speech/telephony require separately configured provider credentials.
 
 A provider key was present in the original source and has been removed from tracked code. Its owner should revoke that previously exposed key; deleting it from this checkout does not remove it from Git history.
 
 ### Voice agent configuration and verification
 
 The local voice agent uses backend-only Sarvam speech credentials and an OpenRouter-compatible LLM (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`). See [the implementation and live verification record](docs/VOICE_AGENT_IMPLEMENTATION.md) for configuration, test evidence and acceptance limits. Source-based medical guidance remains English pending clinical review and reviewed translations.
+
+### Backup monitoring
+
+Run `TERA_BACKUP_STATUS_DIR=./backup-status sh infrastructure/backup.sh ./backups` from the repository root. The backups directory holds the private database archives. The separate status directory holds only the last successful validation time and the most recent attempt result. Compose mounts only the status directory into the API, read-only. Use the same status directory for the scheduled backup job and Compose. The admin System page reports a failed or overdue backup using `BACKUP_MAX_AGE_HOURS` as the freshness window. A current status means the archive passed the dump listing check. Run a restore drill to verify recovery.
+
+`sh infrastructure/verify_compose.sh` exercises a disposable Compose stack using synthetic data. It checks HTTP intake through Nginx, reads back a private recording from MinIO, checks both worker heartbeats, verifies readiness during a Redis outage and after recovery, and restores a database archive into a second database in the same disposable stack. For a separate recovery drill, create an empty database and run `TERA_RESTORE_DATABASE=tera_recovery_test sh infrastructure/restore.sh /path/to/backup.dump`. See the [staging and pilot acceptance record](docs/PRODUCTION_READINESS.md#staging-and-pilot-acceptance).

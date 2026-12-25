@@ -1,21 +1,26 @@
 import { useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Activity, ArrowUpRight, ShieldCheck } from "lucide-react";
 import { api, apiUrl, queryClient, User } from "./api";
 import { Brand } from "./Public";
 import { ErrorBox } from "./components";
-export function Login() {
+type AccountMode = "password" | "register" | "verify" | "forgot" | "reset" | "otp";
+type AccountFlowState = { email?: string; codeRequested?: boolean; message?: string };
+
+export function Login({ initialMode = "password" }: { initialMode?: AccountMode } = {}) {
   const [params] = useSearchParams();
   const invitation = params.get("invitation") || "";
-  const [mode, setMode] = useState(invitation ? "register" : "password");
-  const [sent, setSent] = useState(false);
-  const [email, setEmail] = useState("");
+  const location = useLocation();
+  const flow = location.state as AccountFlowState | null;
+  const [mode, setMode] = useState<AccountMode>(invitation ? "register" : initialMode);
+  const [sent, setSent] = useState(mode === "reset" || (mode === "verify" && !!flow?.codeRequested));
+  const [email, setEmail] = useState(flow?.email ?? "");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
   const [mfa, setMfa] = useState("");
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState(flow?.message ?? "");
   const nav = useNavigate();
   const providers = useQuery({
     queryKey: ["providers"],
@@ -36,14 +41,17 @@ export function Login() {
           name,
           invitation: invitation || null,
         });
-      const purpose =
-        mode === "otp" ? "login" : mode === "reset" ? "reset" : "verify";
+      if (mode === "forgot") return api("/auth/forgot-password", "POST", { email });
+      if (mode === "reset") return api("/auth/reset-password", "POST", {
+        email, code, password, mfa_code: mfa || null,
+      });
+      const purpose = mode === "otp" ? "login" : "verify";
       return sent
         ? api("/auth/otp/verify", "POST", {
             email,
             purpose,
             code,
-            password: mode === "reset" ? password : null,
+            password: null,
             mfa_code: mfa || null,
           })
         : api("/auth/otp/request", "POST", { email, purpose });
@@ -56,20 +64,12 @@ export function Login() {
       ) {
         if (data && data.id && data.role) {
           queryClient.setQueryData(["me"], data);
-          const r = String(data.role).toLowerCase();
-          if (r === "hospital") nav("/app/hospitals");
-          else if (r === "responder") nav("/app/missions");
-          else if (r === "analyst") nav("/app/analytics");
-          else nav("/app");
+          nav("/app");
         } else {
           api<User>("/auth/me")
             .then((me) => {
               queryClient.setQueryData(["me"], me);
-              const r = String(me.role).toLowerCase();
-              if (r === "hospital") nav("/app/hospitals");
-              else if (r === "responder") nav("/app/missions");
-              else if (r === "analyst") nav("/app/analytics");
-              else nav("/app");
+              nav("/app");
             })
             .catch(() => {
               queryClient.invalidateQueries({ queryKey: ["me"] });
@@ -78,26 +78,27 @@ export function Login() {
         }
         return;
       }
-      setMessage(data.message);
       if (mode === "register") {
-        setMode("verify");
-        setSent(true);
-      } else if (!sent) {
-        setSent(true);
+        nav("/verify", { state: { email, codeRequested: data.verification_email_sent, message: data.message } });
+      } else if (mode === "forgot") {
+        nav("/reset-password", { state: { email, codeRequested: true, message: data.message } });
+      } else if (mode === "reset") {
+        queryClient.removeQueries({ queryKey: ["me"] });
+        nav("/login", { replace: true, state: { email, message: "Password changed. Sign in with your new password." } });
       } else {
-        setMode("password");
-        setSent(false);
+        setMessage(data.message);
+        setSent(true);
       }
     },
   });
-  const title =
-    mode === "register"
-      ? "Join the response."
-      : mode === "reset"
-        ? "Recover your account."
-        : mode === "verify"
-          ? "Verify your email."
-          : "Welcome back.";
+  const title = {
+    register: "Join the response.",
+    forgot: "Recover your account.",
+    reset: "Set a new password.",
+    verify: "Verify your email.",
+    password: "Welcome back.",
+    otp: "Welcome back.",
+  }[mode];
   const [directRole, setDirectRole] = useState<string | null>(null);
   const [directError, setDirectError] = useState<unknown>(null);
 
@@ -115,23 +116,14 @@ export function Login() {
       // Synchronously populate user in cache to eliminate 401 redirect race condition
       queryClient.setQueryData(["me"], user);
       
-      const r = (user.role || roleName).toLowerCase();
-      if (r === "hospital") {
-        nav("/app/hospitals");
-      } else if (r === "responder") {
-        nav("/app/missions");
-      } else if (r === "analyst") {
-        nav("/app/analytics");
-      } else {
-        nav("/app");
-      }
+      nav("/app");
     } catch (err) {
       setDirectError(err);
       setDirectRole(null);
     }
   };
 
-  function change(next: string) {
+  function change(next: AccountMode) {
     setMode(next);
     setSent(false);
     setMessage("");
@@ -178,7 +170,7 @@ export function Login() {
           ← Back to TERA
         </Link>
         <div className="auth-form">
-          <div
+          {import.meta.env.VITE_DEMO_MODE === "true" && (<div
             style={{
               background: "rgba(16, 185, 129, 0.12)",
               border: "1px solid rgba(16, 185, 129, 0.35)",
@@ -214,7 +206,7 @@ export function Login() {
             >
               Open Studio →
             </Link>
-          </div>
+          </div>)}
           <div className="eyebrow">Secure team access</div>
           <h2>{title}</h2>
           <p>Use your verified account to continue.</p>
@@ -269,11 +261,11 @@ export function Login() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
-                readOnly={sent}
+                readOnly={sent && (mode === "otp" || !!flow?.email)}
               />
             </label>
             {["password", "register"].includes(mode) ||
-            (mode === "reset" && sent) ? (
+            mode === "reset" ? (
               <label>
                 {mode === "reset" ? "New password" : "Password"}
                 <input
@@ -323,15 +315,17 @@ export function Login() {
                 {message}
               </div>
             )}
-            <button className="primary" disabled={m.isPending}>
+            <button type="submit" className="primary" disabled={m.isPending}>
               {m.isPending
                 ? "Please wait…"
                 : mode === "password"
                   ? "Sign in"
                   : mode === "register"
                     ? "Create account"
-                    : sent
-                      ? "Verify code"
+                    : mode === "reset"
+                      ? "Reset password"
+                      : sent
+                        ? "Verify code"
                       : "Send email code"}
               <ArrowUpRight size={17} />
             </button>
@@ -339,7 +333,7 @@ export function Login() {
 
           {directError ? <ErrorBox error={directError} /> : null}
 
-          {import.meta.env.VITE_EVALUATION_LOGIN === "true" && <div
+          {import.meta.env.VITE_DEMO_MODE === "true" && import.meta.env.VITE_EVALUATION_LOGIN === "true" && <div
             style={{
               marginTop: "1.25rem",
               padding: "1rem",
@@ -467,38 +461,35 @@ export function Login() {
           <div className="auth-links">
             {mode === "password" ? (
               <>
-                <button onClick={() => change("reset")}>
-                  Forgot password?
-                </button>
-                <button onClick={() => change("verify")}>Verify email</button>
+                <Link to="/forgot-password" state={{ email }}>Forgot password?</Link>
+                <Link to="/verify" state={{ email }}>Verify email</Link>
               </>
+            ) : mode === "otp" ? (
+              <button type="button" onClick={() => change("password")}>Back to password sign in</button>
             ) : (
-              <button onClick={() => change("password")}>
-                Back to password sign in
+              <Link to="/login">Back to password sign in</Link>
+            )}
+            {mode === "forgot" && <Link to="/reset-password" state={{ email }}>I already have a reset code</Link>}
+            {mode === "reset" && <Link to="/forgot-password" state={{ email }}>Request another reset code</Link>}
+            {mode === "verify" && !sent && (
+              <button type="button" disabled={m.isPending} onClick={() => { m.reset(); setSent(true); }}>
+                I already have a verification code
               </button>
             )}
-            {sent && (
-              <button
-                onClick={() => {
-                  setSent(false);
-                  setMessage(
-                    "You can request a new code after the 60-second cooldown.",
-                  );
-                }}
-              >
-                Request another code
-              </button>
+            {sent && mode !== "reset" && (
+              <button type="button" disabled={m.isPending} onClick={() => {
+                m.reset();
+                setCode("");
+                setSent(false);
+                setMessage("You can request a new code after the 60-second cooldown.");
+              }}>Request another code</button>
             )}
           </div>
           <div className="auth-bottom">
             {mode === "register" ? "Already have an account?" : "New to TERA?"}{" "}
-            <button
-              onClick={() =>
-                change(mode === "register" ? "password" : "register")
-              }
-            >
+            <Link to={mode === "register" ? "/login" : "/register"}>
               {mode === "register" ? "Sign in" : "Create an account"}
-            </button>
+            </Link>
           </div>
           <div className="privacy-note">
             <ShieldCheck size={16} />
@@ -527,7 +518,7 @@ export function GoogleOnboarding() {
       <option value="citizen">Citizen</option><option value="operator">Operator</option><option value="responder">Field Responder</option><option value="hospital">Hospital Coordinator</option><option value="admin">Admin</option><option value="analyst">Analyst</option>
     </select></label><p>Staff roles require administrator approval. Your current access ({profile.data.role}) stays unchanged until approval.</p>
     <button disabled={save.isPending} onClick={()=>save.mutate()}>Save profile</button></>}
-    {saved && <><p role="status">{saved.request_status === "pending" ? "Role request saved for administrator review. You can continue with your current access." : "Profile saved."}</p><button onClick={()=>nav(saved.role === "hospital" ? "/app/hospitals" : saved.role === "responder" ? "/app/missions" : saved.role === "analyst" ? "/app/analytics" : "/app")}>Continue to dashboard</button></>}
+    {saved && <><p role="status">{saved.request_status === "pending" ? "Role request saved for administrator review. You can continue with your current access." : "Profile saved."}</p><button onClick={()=>nav("/app")}>Continue to dashboard</button></>}
     {profile.error && <Link to="/login">Sign in to continue</Link>}
   </section></main>;
 }

@@ -1,13 +1,18 @@
 import secrets, io, csv
 from datetime import timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, EmailStr
-from sqlalchemy import select, func, Numeric, or_
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, EmailStr, model_validator
+from sqlalchemy import select, func, Numeric
 from .db import get_db
 from .models import (
+    ResponderShift,
     Organization,
+    PilotServiceArea,
+    PilotOperatingApproval,
+    PilotReceivingHospital,
     User,
     Invitation,
     Hospital,
@@ -23,7 +28,7 @@ from .models import (
     now,
 )
 from .security import roles, scope, digest, audit, send_email
-from .workflow import Location, serial, record
+from .workflow import IncidentCategory, Location, serial, record
 
 router = APIRouter(tags=["Resources and administration"])
 
@@ -66,7 +71,9 @@ class UserUpdate(BaseModel):
 
 
 class FleetUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     active: bool | None = None
+    service_reason: str | None = Field(default=None, min_length=5, max_length=500)
     driver_name: str | None = None
     driver_phone: str | None = None
     vehicle_type: str | None = None
@@ -90,6 +97,189 @@ def organization(data: Named, user=Depends(roles("admin")), db=Depends(get_db)):
     audit(db, "organization.created", o.id, user)
     db.commit()
     return serial(o)
+
+
+class WeeklyStaffedWindow(BaseModel):
+    weekday: int = Field(ge=0, le=6)
+    start: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    end: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+    @model_validator(mode="after")
+    def valid_duration(self):
+        if self.start == self.end:
+            raise ValueError("Weekly shifts must have different start and end times")
+        return self
+
+
+class PilotServiceAreaUpdate(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    radius_km: float = Field(gt=0, le=100)
+    staffed_from: AwareDatetime
+    staffed_until: AwareDatetime
+    active: bool
+    approval_reference: str = Field(min_length=3, max_length=200)
+    supported_categories: list[IncidentCategory] | None = Field(default=None, max_length=5)
+    staffing_timezone: str | None = Field(default=None, min_length=1, max_length=80)
+    weekly_staffing: list[WeeklyStaffedWindow] | None = Field(default=None, max_length=28)
+
+
+@router.get("/organizations/{id}/pilot-area")
+def get_pilot_area(id: str, user=Depends(roles("admin")), db=Depends(get_db)):
+    if not db.get(Organization, id):
+        raise HTTPException(404, "Organization not found")
+    area = db.get(PilotServiceArea, id)
+    return serial(area) if area else None
+
+
+@router.put("/organizations/{id}/pilot-area")
+def update_pilot_area(id: str, data: PilotServiceAreaUpdate, user=Depends(roles("admin")), db=Depends(get_db)):
+    if not db.scalar(select(Organization.id).where(Organization.id == id).with_for_update()):
+        raise HTTPException(404, "Organization not found")
+    if data.staffed_until <= data.staffed_from or not data.approval_reference.strip():
+        raise HTTPException(422, "Enter an approval reference and a valid staffed window")
+    area = db.get(PilotServiceArea, id)
+    changes = data.model_dump(exclude_unset=True)
+    weekly_staffing = changes.get("weekly_staffing", area.weekly_staffing if area else None)
+    staffing_timezone = changes.get("staffing_timezone", area.staffing_timezone if area else None)
+    if weekly_staffing and not staffing_timezone:
+        raise HTTPException(422, "Enter a time zone for recurring staffed hours")
+    if staffing_timezone:
+        try:
+            ZoneInfo(staffing_timezone)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise HTTPException(422, "Enter a valid IANA time zone") from exc
+    if area is None:
+        area = PilotServiceArea(organization_id=id)
+        db.add(area)
+    elif any(getattr(area, field) != value for field, value in changes.items() if field != "active"):
+        area.approval_revision += 1
+    for field, value in changes.items():
+        setattr(area, field, value)
+    audit(db, "organization.pilot_area_updated", id, user, active=data.active)
+    db.commit()
+    return serial(area)
+
+
+class PilotReadinessApproval(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    approval_revision: int = Field(ge=1)
+    policy_reference: str = Field(min_length=3, max_length=200)
+    readiness_note: str = Field(min_length=10, max_length=500)
+    escalation_contact: str = Field(min_length=3, max_length=200)
+    fallback_procedure: str = Field(min_length=10, max_length=500)
+
+
+class PilotSuspension(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def operating_approval_view(approval, area):
+    if approval is None:
+        return None
+    return {
+        **serial(approval),
+        "status": "suspended" if not approval.active else (
+            "approved" if area and area.approval_revision == approval.approved_revision else "needs_review"
+        ),
+    }
+
+
+@router.get("/organizations/{id}/pilot-approval")
+def read_pilot_approval(id: str, user=Depends(roles("admin")), db=Depends(get_db)):
+    if not db.get(Organization, id):
+        raise HTTPException(404, "Organization not found")
+    return operating_approval_view(db.get(PilotOperatingApproval, id), db.get(PilotServiceArea, id))
+
+
+@router.put("/organizations/{id}/pilot-approval")
+def approve_pilot_operation(id: str, data: PilotReadinessApproval, user=Depends(roles("admin")), db=Depends(get_db)):
+    if not db.scalar(select(Organization.id).where(Organization.id == id).with_for_update()):
+        raise HTTPException(404, "Organization not found")
+    area = db.get(PilotServiceArea, id)
+    if not area or not area.supported_categories:
+        raise HTTPException(409, "Configure the pilot area and supported categories before approval")
+    if data.approval_revision != area.approval_revision:
+        raise HTTPException(409, "The pilot settings have changed. Refresh and review them before approving.")
+    approval = db.get(PilotOperatingApproval, id)
+    if approval is None:
+        approval = PilotOperatingApproval(organization_id=id)
+        db.add(approval)
+    approval.active = True
+    approval.approved_revision = area.approval_revision
+    approval.policy_reference = data.policy_reference
+    approval.readiness_note = data.readiness_note
+    approval.escalation_contact = data.escalation_contact
+    approval.fallback_procedure = data.fallback_procedure
+    approval.suspension_reason = None
+    approval.reviewed_at = now()
+    audit(db, "organization.pilot_approved", id, user, revision=area.approval_revision)
+    db.commit()
+    return operating_approval_view(approval, area)
+
+
+@router.post("/organizations/{id}/pilot-approval/suspend")
+def suspend_pilot_operation(id: str, data: PilotSuspension, user=Depends(roles("admin")), db=Depends(get_db)):
+    if not db.scalar(select(Organization.id).where(Organization.id == id).with_for_update()):
+        raise HTTPException(404, "Organization not found")
+    approval = db.get(PilotOperatingApproval, id)
+    if approval is None:
+        raise HTTPException(404, "Pilot approval not found")
+    approval.active = False
+    approval.suspension_reason = data.reason
+    approval.reviewed_at = now()
+    audit(db, "organization.pilot_suspended", id, user)
+    db.commit()
+    return operating_approval_view(approval, db.get(PilotServiceArea, id))
+
+
+class PilotHospitalSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approval_revision: int = Field(ge=1)
+    hospital_ids: list[str] = Field(max_length=50)
+
+
+@router.get("/organizations/{id}/pilot-hospitals")
+def read_pilot_hospitals(id: str, user=Depends(roles("admin")), db=Depends(get_db)):
+    area = db.get(PilotServiceArea, id)
+    if area is None:
+        raise HTTPException(404, "Pilot service area not found")
+    ids = db.scalars(select(PilotReceivingHospital.hospital_id).where(
+        PilotReceivingHospital.organization_id == id,
+    ).order_by(PilotReceivingHospital.hospital_id)).all()
+    return {"hospital_ids": ids, "approval_revision": area.approval_revision}
+
+
+@router.put("/organizations/{id}/pilot-hospitals")
+def update_pilot_hospitals(id: str, data: PilotHospitalSelection, user=Depends(roles("admin")), db=Depends(get_db)):
+    if not db.scalar(select(Organization.id).where(Organization.id == id).with_for_update()):
+        raise HTTPException(404, "Organization not found")
+    area = db.get(PilotServiceArea, id)
+    if area is None:
+        raise HTTPException(409, "Configure the pilot service area first")
+    if data.approval_revision != area.approval_revision:
+        raise HTTPException(409, "Pilot settings changed. Refresh before saving hospitals.")
+    selected = set(data.hospital_ids)
+    if selected:
+        valid = set(db.scalars(select(Hospital.id).where(
+            Hospital.id.in_(selected), func.lower(Hospital.verification_status) == "approved",
+            func.lower(Hospital.operating_status) == "operational",
+        )))
+        if valid != selected:
+            raise HTTPException(422, "Select only approved, operational hospitals")
+    current = {entry.hospital_id: entry for entry in db.scalars(
+        select(PilotReceivingHospital).where(PilotReceivingHospital.organization_id == id)
+    )}
+    if selected != current.keys():
+        for hospital_id in current.keys() - selected:
+            db.delete(current[hospital_id])
+        for hospital_id in selected - current.keys():
+            db.add(PilotReceivingHospital(organization_id=id, hospital_id=hospital_id))
+        area.approval_revision += 1
+        audit(db, "organization.pilot_hospitals_updated", id, user, revision=area.approval_revision)
+        db.commit()
+    return {"hospital_ids": sorted(selected), "approval_revision": area.approval_revision}
 
 
 @router.get("/users")
@@ -235,7 +425,7 @@ def fleet(
     limit: int = Query(100, ge=1, le=100),
 ):
     q = select(Ambulance)
-    if user.role not in ("admin", "operator", "analyst") and user.organization_id:
+    if user.role != "admin":
         q = q.where(Ambulance.organization_id == user.organization_id)
     busy = set(db.scalars(select(Mission.ambulance_id).where(~Mission.status.in_(["completed", "cancelled"]))))
     result = []
@@ -263,21 +453,29 @@ def ambulance(data: AmbulanceCreate, user=Depends(roles("admin")), db=Depends(ge
 
 
 @router.patch("/ambulances/{id}")
-def update_ambulance(id: str, data: FleetUpdate, user=Depends(roles("admin", "operator", "responder")), db=Depends(get_db)):
+def update_ambulance(id: str, data: FleetUpdate, user=Depends(roles("admin")), db=Depends(get_db)):
     a = db.scalar(select(Ambulance).where(Ambulance.id == id).with_for_update())
     if not a:
         raise HTTPException(404, "Ambulance not found")
-    if data.active is not None:
-        if not data.active and db.scalar(select(Mission).where(Mission.ambulance_id == id, Mission.status != "completed")):
+    if data.active is not None and a.active != data.active:
+        if not data.active and db.scalar(select(Mission.id).where(
+            Mission.ambulance_id == id, Mission.status.not_in(("completed", "cancelled")),
+        ).limit(1)):
             raise HTTPException(409, "Complete active mission before removing ambulance from service")
         a.active = data.active
+        shift = db.scalar(select(ResponderShift).where(
+            ResponderShift.ambulance_id == id, ResponderShift.ended_at.is_(None),
+        ).with_for_update())
+        if shift:
+            shift.available = False
+            shift.ready_at = None
     if data.driver_name is not None:
         a.driver_name = data.driver_name
     if data.driver_phone is not None:
         a.driver_phone = data.driver_phone
     if data.vehicle_type is not None:
         a.vehicle_type = data.vehicle_type
-    audit(db, "ambulance.updated", id, user, active=a.active, driver_name=a.driver_name)
+    audit(db, "ambulance.updated", id, user, active=a.active, service_reason=data.service_reason)
     db.commit()
     return serial(a)
 
@@ -294,7 +492,14 @@ def responders(
         q = q.where(User.organization_id == user.organization_id)
     busy = set(db.scalars(select(Mission.responder_id).where(~Mission.status.in_(["completed", "cancelled"]))))
     res = []
-    for u in db.scalars(q.order_by(User.id).offset(offset).limit(limit)):
+    users = db.scalars(q.order_by(User.id).offset(offset).limit(limit)).all()
+    shifts = {shift.responder_id: shift for shift in db.scalars(select(ResponderShift)
+              .where(ResponderShift.responder_id.in_([u.id for u in users]))
+              .distinct(ResponderShift.responder_id)
+              .order_by(ResponderShift.responder_id, ResponderShift.created_at.desc()))}
+    for u in users:
+        shift = shifts.get(u.id)
+        vehicle = db.get(Ambulance, shift.ambulance_id) if shift and shift.ended_at is None else None
         hosp = db.get(Hospital, u.hospital_id) if u.hospital_id else None
         res.append({
             "id": u.id,
@@ -303,7 +508,9 @@ def responders(
             "organization_id": u.organization_id,
             "hospital_id": u.hospital_id,
             "hospital_name": hosp.name if hosp else None,
-            "available": u.id not in busy,
+            "available": u.id not in busy and (shift is None or bool(shift.available and vehicle and vehicle.active)),
+            "shift_vehicle_id": vehicle.id if vehicle else None,
+            "shift_vehicle_registration": vehicle.registration if vehicle else None,
         })
     return res
 

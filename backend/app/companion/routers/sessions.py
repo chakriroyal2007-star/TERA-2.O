@@ -2,10 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import select, desc
 from app.db import get_db
-from app.workflow import get_incident
+from app.workflow import get_incident, tracked
 from app.models import (
     Incident,
     EmergencyProtocol,
+    EmergencyProtocolStep,
     EmergencyAssistanceSession,
     EmergencyConversationMessage,
     EmergencyAssistanceAction,
@@ -17,6 +18,7 @@ from app.models import (
     now,
 )
 from app.security import roles, audit
+from ..publication import current_session_version, requires_clinical_publication
 from ..sarvam import SarvamVoiceAgentService
 from ..engine import EmergencyConversationService, EmergencyHandoverService
 from ..schemas import (
@@ -44,17 +46,6 @@ async def create_companion_session(
         language=data.language,
     )
 
-    sarvam = SarvamVoiceAgentService()
-    web_session = None
-    try:
-        web_session = await sarvam.create_web_session(
-            session_id=session.id,
-            incident_id=data.incident_id,
-            language=data.language,
-        )
-    except Exception:
-        pass
-
     messages = db.scalars(
         select(EmergencyConversationMessage).where(
             EmergencyConversationMessage.session_id == session.id
@@ -75,7 +66,7 @@ async def create_companion_session(
         "channel": session.channel,
         "language": session.selected_language,
         "current_step_number": session.current_step_number,
-        "web_voice_session": web_session,
+        "web_voice_session": None,
         "messages": [
             {
                 "id": m.id,
@@ -133,11 +124,34 @@ def get_companion_session(id: str, db: Session = Depends(get_db)):
         select(EmergencyHandover).where(EmergencyHandover.session_id == session.id)
     )
 
-    protocol_title = None
-    if session.current_protocol_id:
-        p = db.get(EmergencyProtocol, session.current_protocol_id)
-        if p:
-            protocol_title = p.title
+    version = current_session_version(db, session)
+    protocol = db.get(EmergencyProtocol, version.protocol_id) if version else None
+    if version:
+        steps = {step.id: step for step in db.scalars(
+            select(EmergencyProtocolStep).where(EmergencyProtocolStep.version_id == version.id)
+        )}
+        published_actions = []
+        published_messages = set()
+        for action in actions:
+            step = steps.get(action.step_id)
+            if not step:
+                continue
+            instruction = EmergencyConversationService.get_step_instruction(
+                db, version.id, step.id, action.language,
+            )
+            if action.instruction_delivered == instruction:
+                published_actions.append(action)
+                published_messages.add((action.step_number, action.language, f"Step {action.step_number}: {instruction}"))
+        actions = published_actions
+    else:
+        actions = []
+        published_messages = set()
+
+    messages = [
+        message for message in messages
+        if message.speaker in {"citizen", "operator"}
+        or (message.step_number, message.language, message.content) in published_messages
+    ]
 
     return {
         "id": session.id,
@@ -148,8 +162,9 @@ def get_companion_session(id: str, db: Session = Depends(get_db)):
         "status": session.status,
         "channel": session.channel,
         "selected_language": session.selected_language,
-        "protocol_id": session.current_protocol_id,
-        "protocol_title": protocol_title,
+        "protocol_id": protocol.id if protocol else None,
+        "protocol_title": protocol.title if protocol else None,
+        "clinical_guidance_available": version is not None,
         "current_step_number": session.current_step_number,
         "human_operator_id": session.human_operator_id,
         "created_at": session.created_at.isoformat(),
@@ -200,7 +215,7 @@ def get_companion_session(id: str, db: Session = Depends(get_db)):
         ],
         "handover": {
             "id": handover.id,
-            "summary_markdown": handover.summary_markdown,
+            "summary_markdown": None if requires_clinical_publication() else handover.summary_markdown,
             "actions_completed_count": handover.actions_completed_count,
             "actions_uncompleted_count": handover.actions_uncompleted_count,
             "condition_at_handover": handover.condition_at_handover,
@@ -394,14 +409,24 @@ async def request_outbound_callback(
 ):
     """
     Initiates an automatic outbound AI phone callback via Sarvam Voice Agents.
-    Enforces explicit citizen consent and idempotency safeguards.
+    Enforces explicit citizen consent and private tracking access.
     """
-    incident = db.get(Incident, data.incident_id)
-    if not incident:
-        raise HTTPException(404, "Incident not found")
-
     if not data.callback_consented:
         raise HTTPException(400, "Explicit citizen consent is mandatory before initiating an outbound phone call.")
+
+    if not data.ai_disclosure_acknowledged:
+        raise HTTPException(400, "Acknowledge the AI disclosure before requesting a callback")
+    if not data.recording_consented:
+        raise HTTPException(400, "Recording consent is required for this callback channel")
+    sarvam = SarvamVoiceAgentService()
+    configured, message = sarvam.validate_configuration()
+    if not configured:
+        raise HTTPException(503, message)
+    if not data.tracking_code:
+        raise HTTPException(403, "Use the private tracking link to request a callback")
+    incident = tracked(db, data.tracking_code)
+    if incident.id != data.incident_id:
+        raise HTTPException(404, "Incident not found")
 
     consent = AIAssistanceConsent(
         incident_id=incident.id,
@@ -422,7 +447,6 @@ async def request_outbound_callback(
         language=data.language,
     )
 
-    sarvam = SarvamVoiceAgentService()
     try:
         call_res = await sarvam.start_outbound_call(
             phone_number=data.phone_number,

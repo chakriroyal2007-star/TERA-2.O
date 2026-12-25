@@ -7,8 +7,8 @@ The repository contains the application, migrations, tests and documentation. Gi
 Install Git and Docker Desktop (Windows/macOS) or Docker Engine with Compose v2 (Linux). Start Docker. Podman also works when a Compose provider is installed; use `podman compose` in place of `docker compose`.
 
 ```sh
-git clone https://github.com/chakriroyal2007-star/TERA.git
-cd TERA
+git clone https://github.com/chakriroyal2007-star/TERA-2.O.git
+cd TERA-2.O
 ```
 
 If already cloned, use `git pull --ff-only` after saving any local changes. Ports 8080 and 8025 must be available. Local Python/Node installations are not required for the containerized application.
@@ -35,7 +35,7 @@ Windows PowerShell:
 docker run --rm -v "${PWD}:/workspace" -w /workspace python:3.12-slim python infrastructure/configure_local.py
 ```
 
-The helper generates `.env` with random application/database secrets and refuses to overwrite an existing file. The database URL and password are generated together. Edit this **root `.env`** for Compose (the existing host-run development backend instead uses `backend/.env`). Add your provider credentials locally:
+The helper generates `.env` with matching database credentials, a random application secret, local HTTP and Mailpit settings. It refuses to overwrite an existing file. Edit this **root `.env`** for Compose. You can add provider credentials locally:
 
 ```dotenv
 GOOGLE_CLIENT_ID=your-google-web-client-id
@@ -62,7 +62,7 @@ docker compose logs --tail=50 backend
 
 Open **http://localhost:8080**. Local email codes/invitations arrive at **http://localhost:8025**; this inbox does not deliver to external email addresses.
 
-Startup applies database migrations automatically. The default five services are PostgreSQL, Redis, Mailpit, backend and frontend. Recordings and evidence use the persistent `recordings_data` volume. MinIO is optional, so its historical image is not required for normal startup.
+Startup applies database migrations automatically. PostgreSQL, Redis, Mailpit, the API, the web app, and the hospital reservation worker start by default. Recordings and evidence use the persistent `recordings_data` volume. MinIO is optional.
 
 Create the first administrator:
 

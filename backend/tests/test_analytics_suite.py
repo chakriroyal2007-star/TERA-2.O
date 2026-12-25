@@ -1,13 +1,12 @@
-import pytest
 from datetime import timedelta
 from app.db import SessionLocal
-from app.models import Incident, Ambulance, Mission, Hospital, User, Organization, uid, now
+from app.models import Incident, Ambulance, Mission, User, uid, now
 
 
 def test_analytics_and_government_value(staff, authenticated):
     with SessionLocal() as db:
         analyst_user = db.get(User, staff["analyst"])
-        org_id = analyst_user.organization_id if analyst_user else db.scalar(select(Organization.id))
+        org_id = analyst_user.organization_id
 
         # Create two incidents: one in Bangalore central, one nearby
         t0 = now() - timedelta(minutes=45)

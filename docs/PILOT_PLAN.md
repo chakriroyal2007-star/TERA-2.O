@@ -2,7 +2,7 @@
 
 **District Target:** Tirupati / Chittoor Emergency Command Zone (or Bangalore Urban Sub-District)  
 **Lead Authority:** District Emergency Management Authority & Directorate of Medical Services  
-**Operational Scope:** 15 Ambulances (10 ALS, 5 BLS), 4 Network Hospitals (Trauma & District General), 1 Integrated Control Room
+**Initial Scope:** 1 staffed desk, 1–2 ambulances, 1 receiving emergency department. The district staffing figures below are expansion estimates.
 
 ---
 
@@ -26,13 +26,13 @@
 ## 2. 30-Day Phased Rollout Schedule
 
 ```
-Week 1: Infrastructure & Training ──► Week 2: Shadow Dispatch ──► Week 3: Active Live Pilot ──► Week 4: Evaluation & Audit
+Week 1: Infrastructure & Training ──► Week 2: Shadow Dispatch ──► Week 3: Supervised Trial if Approved ──► Week 4: Evaluation & Audit
 ```
 
 ### Week 1: Infrastructure Provisioning & Training Drills (Days 1–7)
 - **Day 1–2:** Cloud/on-premise deployment of TERA cluster (PostgreSQL with read replica, Redis, MinIO/S3, Nginx proxy, SSL certificates).
-- **Day 3–4:** Hospital onboarding: 4 target hospitals register departments (Emergency, Trauma, ICU, Burn Ward, CCU) and designate bed triage officers.
-- **Day 5–6:** Fleet configuration: 15 ambulances registered with driver credentials, phone contacts, ALS/BLS capabilities, and GPS tablets.
+- **Day 3–4:** Onboard one receiving emergency department and identify the clinician responsible for referral acknowledgement.
+- **Day 5–6:** Register one or two ambulances and verify each crew’s phone, actual equipment, and GPS device.
 - **Day 7:** Simulated disaster drill: Mock mass-casualty pileup (10 casualties) to test START triage, live GPS streaming, and hospital bypass (diversion).
 
 ### Week 2: Shadow Dispatch Operations (Days 8–14)
@@ -41,8 +41,8 @@ Week 1: Infrastructure & Training ──► Week 2: Shadow Dispatch ──► We
 - Real-time road routing and advisory dispatch recommendations compared against actual manual dispatch times.
 - Speech-to-text accuracy benchmarked across local dialects and background siren noise.
 
-### Week 3: Active Live Pilot (Days 15–21)
-- TERA promoted to primary Computer-Aided Dispatch (CAD) engine for designated district sectors.
+### Week 3: Supervised Trial if Approved (Days 15–21)
+- Continue shadow dispatch until the partner signs off on drills, access controls, handover, connectivity loss, and recovery. Keep dispatch authority with the partner’s existing control desk.
 - Responders stream live GPS telemetry (`/missions/{id}/telemetry`) to citizens and control room.
 - Hospitals receive real-time pre-arrival notifications and electronic patient handovers (`/hospitals/arrivals`).
 - On-scene responders execute START mass-casualty triage tagging directly from mobile web PWA.

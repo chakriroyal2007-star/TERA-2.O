@@ -10,16 +10,23 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 from sqlalchemy import select, delete
-from app.db import get_db, SessionLocal
 from app.models import Mission, Ambulance, Incident, AmbulanceTelemetryHistory
 from app.security import redis
-from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 STALE_TELEMETRY_THRESHOLD_SECONDS = 30
 DOWNSAMPLE_INTERVAL_SECONDS = 5.0
 TELEMETRY_REDIS_TTL = 3600  # 1 hour
+
+
+def location_age_seconds(location_at: datetime | None) -> float | None:
+    if location_at is None:
+        return None
+    if location_at.tzinfo is None:
+        location_at = location_at.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - location_at).total_seconds()
+    return age if age >= 0 else None
 
 
 class TelemetryInput(BaseModel):
@@ -75,6 +82,7 @@ def ingest_mission_telemetry(
     mission.latitude = data.latitude
     mission.longitude = data.longitude
     mission.location_at = now_dt
+    mission.location_accuracy_meters = data.accuracy
 
     # Recalculate remaining distance if incident coordinates exist
     rem_dist = None
@@ -87,12 +95,6 @@ def ingest_mission_telemetry(
         c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
         rem_dist = round(6371000.0 * c, 1)
         mission.decision_distance_meters = rem_dist
-
-        # Auto arrival detection within 100 meters
-        if rem_dist < 100 and mission.status in ("assigned", "acknowledged", "en_route"):
-            mission.status = "on_scene"
-            mission.arrived_at = now_dt
-            inc.status = "active"
 
     amb = db.get(Ambulance, mission.ambulance_id)
     if amb:
@@ -212,6 +214,7 @@ def get_latest_mission_telemetry(db, mission_id: str) -> Optional[Dict[str, Any]
         "incident_id": m.incident_id,
         "latitude": m.latitude,
         "longitude": m.longitude,
+        "accuracy": m.location_accuracy_meters,
         "recorded_at": m.location_at.isoformat() if m.location_at else None,
         "stale": stale,
         "age_seconds": round(age_seconds, 1) if age_seconds is not None else None,
