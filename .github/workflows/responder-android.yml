@@ -1,7 +1,12 @@
-name: Build and publish TERA Responder APK
+name: Build TERA Responder APK
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a public prerelease using the maintained Android signing key"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,17 +64,26 @@ jobs:
         run: ./gradlew --no-daemon :app:assembleRelease
       - name: Sign and verify APK
         env:
-          KEYSTORE_BASE64: ${{ secrets.TERA_ANDROID_KEYSTORE_B64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.TERA_ANDROID_KEYSTORE_PASSWORD }}
+          PUBLISH_RELEASE: ${{ inputs.publish }}
+          KEYSTORE_BASE64: ${{ inputs.publish && secrets.TERA_ANDROID_KEYSTORE_B64 || '' }}
+          KEYSTORE_PASSWORD: ${{ inputs.publish && secrets.TERA_ANDROID_KEYSTORE_PASSWORD || '' }}
         run: |
           set -euo pipefail
-          : "${KEYSTORE_BASE64:?Configure the Android signing key in GitHub Actions secrets}"
-          : "${KEYSTORE_PASSWORD:?Configure the Android signing password in GitHub Actions secrets}"
           umask 077
-          keystore=$(mktemp)
-          aligned=$(mktemp)
-          trap 'rm -f "$keystore" "$aligned"' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          signing=$(mktemp -d)
+          keystore="$signing/preview.p12"
+          aligned="$signing/aligned.apk"
+          trap 'rm -rf "$signing"' EXIT
+          if [ "$PUBLISH_RELEASE" = true ]; then
+            : "${KEYSTORE_BASE64:?Configure the Android signing key in GitHub Actions secrets}"
+            : "${KEYSTORE_PASSWORD:?Configure the Android signing password in GitHub Actions secrets}"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          else
+            export KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+            keytool -genkeypair -storetype PKCS12 -keystore "$keystore" -alias tera-responder \
+              -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=TERA Responder One-Time Preview' \
+              -storepass:env KEYSTORE_PASSWORD -keypass:env KEYSTORE_PASSWORD
+          fi
           tools=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           test -n "$tools"
           tools=$(dirname "$tools")
@@ -88,6 +102,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: inputs.publish
     needs: build
     runs-on: ubuntu-latest
     permissions:

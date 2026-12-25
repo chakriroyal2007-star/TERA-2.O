@@ -6,7 +6,7 @@ The Expo React Native app uses the existing TERA responder accounts, assigned mi
 
 ### Android
 
-Download `TERA-Responder-Android.apk` from the latest Android preview in [GitHub Releases](https://github.com/chakriroyal2007-star/TERA-2.O/releases). Open the file on an Android device and follow the system's install prompt. The release includes a SHA-256 checksum for the APK.
+Open `TERA-Responder-Android.apk` shared by your project maintainer. Published builds appear in [GitHub Releases](https://github.com/chakriroyal2007-star/TERA-2.O/releases). Open the file on an Android device and follow the system's install prompt. The release includes a SHA-256 checksum for the APK.
 
 Open **TERA Responder**, enter the HTTPS server supplied by your dispatch team, and sign in with your assigned responder account. An installed app cannot reach a backend at another computer's `localhost`. Use an authorized, reachable HTTPS environment with a responder account and synthetic incidents for the preview.
 
@@ -30,7 +30,7 @@ Open the deployed HTTPS TERA web address. In Safari on iPhone, use **Share → A
 
 ### Publish a new Android preview
 
-Run **Build and publish TERA Responder APK** under GitHub Actions on `main`. The workflow builds a standalone APK, signs it, verifies it, and attaches it to a GitHub prerelease. Repository maintainers configure `TERA_ANDROID_KEYSTORE_B64` and `TERA_ANDROID_KEYSTORE_PASSWORD` as Actions secrets. Use a PKCS#12 signing key with alias `tera-responder` and matching store and key password. Retain the signing key for future updates.
+Run **Build TERA Responder APK** under GitHub Actions on `main`. By default the workflow builds and verifies a signed APK and leaves it in the run artifacts. This preview uses a fresh signing key, so installing a differently signed build requires uninstalling the previous preview. Choose **publish** to create a public prerelease signed by the maintained project key. Repository maintainers configure `TERA_ANDROID_KEYSTORE_B64` and `TERA_ANDROID_KEYSTORE_PASSWORD` as Actions secrets. Use a PKCS#12 signing key with alias `tera-responder` and matching store and key password. Retain the signing key for future updates.
 
 ## Run locally
 
