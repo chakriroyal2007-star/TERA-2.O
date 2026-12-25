@@ -4,6 +4,10 @@ A new PostgreSQL-backed emergency coordination application with six role-specifi
 
 ![TERA desktop interface](docs/landing-desktop.png)
 
+## Mobile responder app
+
+See [phone installation](mobile/README.md#install-on-a-phone) for the Android APK, iPhone TestFlight, and the TERA server connection. The app uses assigned responder accounts. Citizen reporting and the operator and hospital portals are available through the web app.
+
 ## Run locally
 
 For another laptop, follow [the second-laptop setup guide](docs/SECOND_LAPTOP_SETUP.md). It covers fresh secrets, Google callback ports, initial administrator creation and persistent data.

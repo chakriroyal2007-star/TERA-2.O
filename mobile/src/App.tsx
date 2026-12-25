@@ -8,7 +8,7 @@ import { backgroundMission, startBackgroundLocation, stopBackgroundLocation } fr
 import { PushPreferences } from "./PushPreferences";
 import { ResponderInbox } from "./ResponderInbox";
 import { MissionSupport } from "./MissionSupport";
-import { ApiError, type Mission, request, type Session } from "./api";
+import { ApiError, configuredServer, type Mission, request, saveServer, type Session } from "./api";
 import {
   createQueuedProgress, nextOfflineStatus, type QueuedProgress, readQueue, saveQueue,
 } from "./queue";
@@ -27,7 +27,9 @@ const actions: Record<string, string> = {
 const errorText = (error: unknown) => error instanceof Error ? error.message : "The request could not be completed.";
 const terminal = new Set(["completed", "cancelled"]);
 
-function SignIn({ onSignIn }: { onSignIn: (session: Session) => void }) {
+function SignIn({ origin, onSignIn, onChangeServer }: {
+  origin: string; onSignIn: (session: Session) => void; onChangeServer: () => void;
+}) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -53,6 +55,8 @@ function SignIn({ onSignIn }: { onSignIn: (session: Session) => void }) {
   return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.page}>
     <Text accessibilityRole="header" style={styles.title}>TERA Responder</Text>
     <Text style={styles.text}>Sign in with your assigned responder account.</Text>
+    <Text style={styles.text}>{origin}</Text>
+    <Button title="Change TERA server" disabled={busy} onPress={onChangeServer} />
     <TextInput style={styles.input} accessibilityLabel="Work email" placeholder="Work email"
       keyboardType="email-address" autoCapitalize="none" autoComplete="email" value={email} onChangeText={setEmail} />
     <TextInput style={styles.input} accessibilityLabel="Password" placeholder="Password"
@@ -337,11 +341,61 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   </ScrollView>;
 }
 
+function ServerSetup({ previous, onSave, onCancel }: {
+  previous?: string; onSave: (origin: string) => void; onCancel: () => void;
+}) {
+  const [address, setAddress] = useState(previous ?? "");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function connect() {
+    setBusy(true);
+    setStatus("");
+    try {
+      await stopBackgroundLocation();
+      onSave(await saveServer(address));
+    } catch (error) {
+      setStatus(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.page}>
+    <Text accessibilityRole="header" style={styles.title}>Connect to TERA</Text>
+    <Text style={styles.text}>Enter the HTTPS server link provided by your dispatch team.</Text>
+    <TextInput style={styles.input} accessibilityLabel="TERA server address" placeholder="https://"
+      autoCapitalize="none" autoCorrect={false} keyboardType="url"
+      value={address} onChangeText={setAddress} editable={!busy} />
+    <Button title={busy ? "Connecting…" : "Connect"} disabled={busy || !address.trim()} onPress={connect} />
+    {previous && <Button title="Cancel" disabled={busy} onPress={onCancel} />}
+    {!!status && <Text accessibilityRole="alert" style={styles.text}>{status}</Text>}
+  </ScrollView>;
+}
+
 export default function App() {
   const [session, setSession] = useState<Session>();
-  useEffect(() => { void stopBackgroundLocation().catch(() => {}); }, []);
+  const [origin, setOrigin] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  const [editingServer, setEditingServer] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    void stopBackgroundLocation().catch(() => {});
+    void configuredServer().then((value) => {
+      if (mounted) setOrigin(value);
+    }).catch(() => {}).finally(() => {
+      if (mounted) setLoading(false);
+    });
+    return () => { mounted = false; };
+  }, []);
+
   return <SafeAreaProvider><SafeAreaView style={styles.screen}>
-    {session ? <Workspace session={session} onSignOut={() => setSession(undefined)} /> : <SignIn onSignIn={setSession} />}
+    {loading ? <View style={styles.page}><Text style={styles.text}>Loading TERA…</Text></View>
+      : session ? <Workspace session={session} onSignOut={() => setSession(undefined)} />
+      : !origin || editingServer ? <ServerSetup previous={origin} onCancel={() => setEditingServer(false)}
+        onSave={(value) => { setOrigin(value); setEditingServer(false); }} />
+      : <SignIn origin={origin} onSignIn={setSession} onChangeServer={() => setEditingServer(true)} />}
   </SafeAreaView></SafeAreaProvider>;
 }
 

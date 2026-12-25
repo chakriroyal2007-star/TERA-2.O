@@ -1,18 +1,18 @@
 import * as Location from "expo-location";
 import * as SecureStore from "expo-secure-store";
 import * as TaskManager from "expo-task-manager";
-import { ApiError, request, type Session } from "./api";
+import { ApiError, configuredServer, request, type Session } from "./api";
 
 const taskName = "tera-mission-location";
 const grantKey = "tera.mission-location-grant";
 const storageOptions = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY };
-type Grant = { missionId: string; accessToken: string; expiresAt: string };
+type Grant = { missionId: string; accessToken: string; expiresAt: string; origin: string };
 
 async function readGrant(): Promise<Grant | null> {
   const value = await SecureStore.getItemAsync(grantKey, storageOptions);
   if (!value) return null;
   const grant: Grant = JSON.parse(value);
-  return Date.parse(grant.expiresAt) > Date.now() ? grant : null;
+  return grant.origin && Date.parse(grant.expiresAt) > Date.now() ? grant : null;
 }
 
 export async function stopBackgroundLocation(): Promise<void> {
@@ -34,9 +34,11 @@ export async function startBackgroundLocation(missionId: string, session: Sessio
   if (!foreground.granted) throw new Error("Allow location access before starting mission sharing.");
   const background = await Location.requestBackgroundPermissionsAsync();
   if (!background.granted) throw new Error("Allow background location to share during this mission.");
+  const origin = await configuredServer();
+  if (!origin) throw new Error("Connect to your TERA server first.");
   await stopBackgroundLocation();
   await SecureStore.setItemAsync(grantKey, JSON.stringify({
-    missionId, accessToken: session.access_token, expiresAt: session.expires_at,
+    missionId, accessToken: session.access_token, expiresAt: session.expires_at, origin,
   } satisfies Grant), storageOptions);
   try {
     await Location.startLocationUpdatesAsync(taskName, {
@@ -74,7 +76,7 @@ TaskManager.defineTask<{ locations: Location.LocationObject[] }>(taskName, async
       latitude, longitude, accuracy, consent: true,
       heading: heading !== null && heading >= 0 ? heading : null,
       speed: speed !== null && speed >= 0 ? speed : null,
-    });
+    }, grant.origin);
   } catch (failure) {
     if (failure instanceof ApiError && [401, 403, 404, 409].includes(failure.status)) {
       await stopBackgroundLocation();

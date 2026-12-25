@@ -4,18 +4,26 @@
     "slug": "tera-responder",
     "version": "3.0.0",
     "orientation": "portrait",
-    "ios": { "bundleIdentifier": "org.tera.responder" },
-    "android": { "package": "org.tera.responder" },
+    "ios": {
+      "bundleIdentifier": "org.tera.responder"
+    },
+    "android": {
+      "package": "org.tera.responder"
+    },
     "plugins": [
       "expo-secure-store",
       "expo-notifications",
-      ["expo-location", {
-        "locationWhenInUsePermission": "TERA uses your current position when you choose to share it on an assigned mission.",
-        "locationAlwaysAndWhenInUsePermission": "TERA shares your position with dispatch in the background only after you turn on location sharing for a mission.",
-        "isIosBackgroundLocationEnabled": true,
-        "isAndroidBackgroundLocationEnabled": true,
-        "isAndroidForegroundServiceEnabled": true
-      }]
-    ]
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "TERA uses your current position when you choose to share it on an assigned mission.",
+          "locationAlwaysAndWhenInUsePermission": "TERA shares your position with dispatch in the background only after you turn on location sharing for a mission.",
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ]
+    ],
+    "icon": "./assets/icon.png"
   }
 }

@@ -1,0 +1,107 @@
+name: Build and publish TERA Responder APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: responder-android-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Generate Android project
+        env:
+          EXPO_NO_DOTENV: '1'
+        run: |
+          node --input-type=commonjs <<'JS'
+          const fs = require('node:fs');
+          const config = JSON.parse(fs.readFileSync('app.json', 'utf8'));
+          config.expo.android.versionCode = Number(process.env.GITHUB_RUN_NUMBER);
+          fs.writeFileSync('app.json', JSON.stringify(config, null, 2));
+          JS
+          npx --no-install expo prebuild --platform android --no-install
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("android/app/build.gradle")
+          content = path.read_text()
+          start = content.index("        release {", content.index("    buildTypes {"))
+          end = content.index("\n    packagingOptions", start)
+          release = content[start:end]
+          assert release.count("signingConfig signingConfigs.debug") == 1
+          path.write_text(content[:start] + release.replace("signingConfig signingConfigs.debug", "signingConfig null") + content[end:])
+          PY
+      - name: Build standalone release
+        working-directory: mobile/android
+        env:
+          EXPO_NO_DOTENV: '1'
+        run: ./gradlew --no-daemon :app:assembleRelease
+      - name: Sign and verify APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.TERA_ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.TERA_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?Configure the Android signing key in GitHub Actions secrets}"
+          : "${KEYSTORE_PASSWORD:?Configure the Android signing password in GitHub Actions secrets}"
+          umask 077
+          keystore=$(mktemp)
+          aligned=$(mktemp)
+          trap 'rm -f "$keystore" "$aligned"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -n "$tools"
+          tools=$(dirname "$tools")
+          mkdir -p release
+          "$tools/zipalign" -P 16 -f 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "$aligned"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias tera-responder \
+            --ks-pass env:KEYSTORE_PASSWORD --out release/TERA-Responder-Android.apk "$aligned"
+          "$tools/apksigner" verify --verbose release/TERA-Responder-Android.apk
+          unzip -Z1 release/TERA-Responder-Android.apk | grep -Fx 'assets/index.android.bundle'
+          cd release
+          sha256sum TERA-Responder-Android.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tera-responder-android
+          path: mobile/release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tera-responder-android
+      - name: Publish testing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "responder-preview-${GITHUB_RUN_NUMBER}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "TERA Responder Android preview ${GITHUB_RUN_NUMBER}" \
+            --notes 'Install the APK on Android, then connect to the HTTPS TERA server supplied by your dispatch team and sign in with an assigned responder account. This preview is for testing with synthetic cases. See mobile/README.md for iPhone and server setup.' \
+            TERA-Responder-Android.apk SHA256SUMS

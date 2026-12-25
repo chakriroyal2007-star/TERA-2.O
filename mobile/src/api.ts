@@ -1,3 +1,5 @@
+import * as SecureStore from "expo-secure-store";
+
 export type Session = { user: { id: string; name: string }; access_token: string; expires_at: string };
 export type Mission = {
   can_complete_without_transport?: boolean;
@@ -26,24 +28,69 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T>(path: string, token?: string, body?: unknown): Promise<T> {
-  const configured = process.env.EXPO_PUBLIC_TERA_API_URL?.trim();
-  if (!configured) throw new Error("Set EXPO_PUBLIC_TERA_API_URL before starting the app.");
-  const base = new URL(configured);
-  const developmentLoopback = __DEV__ && ["localhost", "127.0.0.1", "10.0.2.2"].includes(base.hostname);
-  if (base.protocol !== "https:" && !(developmentLoopback && base.protocol === "http:")) {
+const serverStorageKey = "tera.responder.server";
+const storageOptions = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY };
+
+function normalizeServer(value: string): string {
+  // React Native's URL implementation does not consistently expose all URL
+  // components. Accept an origin only, with any trailing slash removed.
+  const parsed = /^(https?):\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?\/?$/i.exec(value.trim());
+  if (!parsed) throw new Error("Enter your TERA server as an HTTPS origin without a path.");
+  const [, scheme, rawHost, port] = parsed;
+  const host = rawHost.toLowerCase();
+  const loopback = ["localhost", "127.0.0.1", "10.0.2.2"].includes(host);
+  if (port && (Number(port) < 1 || Number(port) > 65535)) throw new Error("Enter a valid server port.");
+  if (scheme.toLowerCase() !== "https" && !(__DEV__ && loopback)) {
     throw new Error("Use an HTTPS TERA server.");
   }
+  return new URL(`${scheme.toLowerCase()}://${host}${port ? `:${port}` : ""}`).origin;
+}
+
+export function defaultServer(): string | undefined {
+  const value = process.env.EXPO_PUBLIC_TERA_API_URL?.trim();
+  return value ? normalizeServer(value) : undefined;
+}
+
+export async function configuredServer(): Promise<string | undefined> {
+  const saved = await SecureStore.getItemAsync(serverStorageKey, storageOptions);
+  return saved ? normalizeServer(saved) : defaultServer();
+}
+
+export async function saveServer(value: string): Promise<string> {
+  const origin = normalizeServer(value);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch(base.origin + "/api/v1" + path, {
+    const response = await fetch(origin + "/api/v1/ready", {
+      signal: controller.signal, credentials: "omit", redirect: "error",
+    });
+    if (!response.ok || (await response.json()).status !== "ready") {
+      throw new Error("This TERA server did not report that it is ready.");
+    }
+    await SecureStore.setItemAsync(serverStorageKey, origin, storageOptions);
+    return origin;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function request<T>(
+  path: string, token?: string, body?: unknown, expectedOrigin?: string,
+): Promise<T> {
+  const origin = await configuredServer();
+  if (!origin) throw new Error("Connect to your TERA server first.");
+  if (expectedOrigin && expectedOrigin !== origin) throw new Error("This mission belongs to a different TERA server.");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(origin + "/api/v1" + path, {
       method: body === undefined ? "GET" : "POST",
       headers: {
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         ...(token ? { Authorization: "Bearer " + token } : {}),
       },
       credentials: "omit",
+      redirect: "error",
       signal: controller.signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
