@@ -1,6 +1,6 @@
 import os
 from functools import lru_cache
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,12 +37,15 @@ class Settings(BaseSettings):
     police_stations: list[PoliceStation] = Field(default_factory=list, max_length=2000)
     police_gateway_url: str = ""
     police_gateway_token: str = ""
+    dispatch_owner_acknowledgement_minutes: int = Field(default=2, ge=1, le=60)
     crew_acknowledgement_minutes: int = Field(default=3, ge=1, le=60)
     hospital_capacity_fresh_minutes: int = Field(default=30, ge=1, le=1440)
     hospital_reservation_minutes: int = Field(default=60, ge=5, le=240)
     referral_acknowledgement_minutes: int = Field(default=5, ge=1, le=120)
     backup_status_dir: str = ""
     backup_max_age_hours: int = Field(default=24, ge=1, le=720)
+    dispatch_backup_desks: dict[str, EmailStr] | None = None
+    safety_check_in_enabled: bool = False
     responder_email_notifications: bool = False
     responder_push_notifications: bool = False
     expo_push_access_token: str = ""
@@ -121,6 +124,8 @@ def settings():
     if s.demo_mode and (s.environment != "development" or not s.database_url.rsplit("/", 1)[-1].endswith("_demo")):
         raise RuntimeError("Demo mode requires development and a dedicated *_demo database")
     if s.environment == "production":
+        if (s.safety_check_in_enabled or s.dispatch_backup_desks) and (not s.smtp_host or not s.smtp_tls or not s.public_url.startswith("https://")):
+            raise RuntimeError("Safety check-ins and backup desk email require SMTP TLS and an HTTPS public URL in production")
         if s.responder_email_notifications and (not s.smtp_host or not s.smtp_tls):
             raise RuntimeError("Responder notification email requires an SMTP host and TLS in production")
         if s.testing:

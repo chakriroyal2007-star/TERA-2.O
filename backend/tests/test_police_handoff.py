@@ -55,8 +55,10 @@ def test_handoff_routes_only_verified_case_to_nearest_eligible_station(client, s
     original = operator.post(path, json=data)
     assert original.status_code == 200, original.text
     assert original.json()["status"] == "unconfirmed"
+    assert operator.get("/api/v1/operations/acknowledgements").json()[0]["kind"] == "police"
     replay = operator.post(path, json={})
     assert replay.json()["acknowledgement_id"] == "CONTROL-123"
+    assert operator.get("/api/v1/operations/acknowledgements").json() == []
     assert attempts[0] == attempts[1]
     url, payload, headers = attempts[0]
     assert url == config.police_gateway_url
@@ -80,3 +82,22 @@ def test_operator_can_prepare_and_record_phone_acknowledgement_without_gateway(c
     prepared = operator.post(path, json={"summary": "Verified event requires traffic coordination."})
     assert prepared.json()["status"] == "prepared"
     assert operator.post(path, json={"acknowledgement_id": "Control room 42"}).json()["status"] == "acknowledged"
+
+
+def test_operator_can_select_an_eligible_station_by_jurisdiction(client, staff, authenticated, monkeypatch):
+    monkeypatch.setattr(settings(), "police_gateway_url", "")
+    monkeypatch.setattr(settings(), "police_stations", [
+        PoliceStation(id=station, name=station, organization_id=staff["organization"], phone="+919000000100",
+                      latitude=latitude, longitude=79.41, coverage_km=10)
+        for station, latitude in (("near", 13.63), ("jurisdiction", 13.65), ("outside", 14.0))
+    ])
+    operator = authenticated("operator")
+    incident, _ = report(client, latitude=13.63, longitude=79.41)
+    verify(operator, incident)
+    path = f"/api/v1/incidents/{incident}/police-handoff"
+    assert [station["id"] for station in operator.get(path).json()["candidates"]] == ["near", "jurisdiction"]
+    payload = {"summary": "Verified event requires traffic coordination."}
+    assert operator.post(path, json={**payload, "station_id": "outside"}).status_code == 409
+    result = operator.post(path, json={**payload, "station_id": "jurisdiction"})
+    assert result.status_code == 200, result.text
+    assert result.json()["payload"]["station"]["id"] == "jurisdiction"

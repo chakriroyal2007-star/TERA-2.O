@@ -14,13 +14,14 @@ type Handoff = {
   };
 };
 type HandoffView = {
-  station: Station | null; can_prepare: boolean; has_exact_pin: boolean;
+  station: Station | null; candidates: Station[]; can_prepare: boolean; has_exact_pin: boolean;
   gateway_configured: boolean; handoff: Handoff | null;
 };
 
 export function PoliceHandoff({ incidentId }: { incidentId: string }) {
   const [open, setOpen] = useState(false);
   const [summary, setSummary] = useState("");
+  const [recipientId, setRecipientId] = useState("");
   const [acknowledgement, setAcknowledgement] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const path = `/incidents/${encodeURIComponent(incidentId)}/police-handoff`;
@@ -29,8 +30,8 @@ export function PoliceHandoff({ incidentId }: { incidentId: string }) {
     onSuccess: () => { void info.refetch(); } });
   const data = info.data;
   const handoff = submit.data ?? data?.handoff;
-  const station = handoff ? handoff.payload.station : data?.station;
-  const canSend = Boolean(station && data?.gateway_configured && station.id === data.station?.id);
+  const station = handoff ? handoff.payload.station : data?.candidates.find(({ id }) => id === recipientId);
+  const canSend = Boolean(station && data?.gateway_configured && data.candidates.some(({ id }) => id === station.id));
   const payload = handoff?.payload;
 
   return <Panel title="Police coordination">
@@ -41,19 +42,26 @@ export function PoliceHandoff({ incidentId }: { incidentId: string }) {
       <ErrorBox error={info.error ?? submit.error} />
       {info.isPending && <p role="status">Checking verified police coverage…</p>}
       {data && <>
-        {station ? <p>Verified station for this area: <strong>{station.name}</strong>{" "}
+        {station ? <p>Selected station: <strong>{station.name}</strong>{" "}
           <a href={`tel:${station.phone}`}>{station.phone}</a></p> :
-          <p>No verified station covers this pin. Use <a href="tel:112">112</a> to reach the control room.</p>}
+          <p>Use <a href="tel:112">112</a> to reach the control room if station jurisdiction is unclear.</p>}
         {!handoff && (!data.can_prepare || !data.has_exact_pin) && <p>Verify the case and confirm its exact pin first.</p>}
         {!handoff && data.can_prepare && data.has_exact_pin && <form className="data-form" onSubmit={(event) => {
           event.preventDefault();
           submit.mutate({ summary: summary.trim(), station_id: station?.id ?? null });
         }}>
+          <label>Police recipient
+            <select required value={recipientId} onChange={(event) => setRecipientId(event.target.value)}>
+              <option value="">Choose a confirmed recipient</option>
+              {data.candidates.map(({ id, name }, index) => <option key={id} value={id}>{name}{index === 0 ? " (nearest candidate)" : ""}</option>)}
+              <option value=":control-room">Emergency control room by phone</option>
+            </select>
+          </label>
           <label>Verified details to share with police
             <textarea required minLength={10} maxLength={2000} value={summary}
               onChange={(event) => setSummary(event.target.value)} />
           </label>
-          <button className="primary" type="submit" disabled={submit.isPending || summary.trim().length < 10}>
+          <button className="primary" type="submit" disabled={submit.isPending || !recipientId || summary.trim().length < 10}>
             {canSend ? "Send police handoff" : "Prepare police handoff"}
           </button>
         </form>}

@@ -1,16 +1,17 @@
 import { useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError, date, label } from "./api";
+import { api, ApiError, date, label, type EmergencyContact } from "./api";
 import { ErrorBox, Loading, PageHead, Panel } from "./components";
 import { replaceSavedTrackingCode } from "./GuestCases";
 
 type Share = { id: string; created_at: string; expires_at: string };
 
-export function TrackingShareControls({ code }: { code: string }) {
+export function TrackingShareControls({ code, caseId }: { code: string; caseId?: string }) {
   const [open, setOpen] = useState(() => window.location.hash === "#inform-family");
   const [phone, setPhone] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
+  const [loadContacts, setLoadContacts] = useState(false);
   const client = useQueryClient();
   const path = "/public/track/" + encodeURIComponent(code) + "/shares";
   const queryKey = ["tracking-shares", code];
@@ -29,6 +30,15 @@ export function TrackingShareControls({ code }: { code: string }) {
       setCopyStatus("");
       void refresh();
     },
+  });
+  const savedContacts = useQuery({
+    queryKey: ["family-alert-contacts", caseId],
+    queryFn: () => api<{ available: EmergencyContact[] }>(
+      `/account/tracking/${encodeURIComponent(caseId!)}/emergency-contacts`,
+    ),
+    enabled: Boolean(open && create.data && caseId && loadContacts),
+    retry: false,
+    gcTime: 0,
   });
   const shareUrl = create.data
     ? new URL("/track/shared#" + create.data.token, window.location.origin).href
@@ -70,13 +80,28 @@ export function TrackingShareControls({ code }: { code: string }) {
                 onClick={() => { void navigator.share({ text: message }).catch((error: unknown) => {
                   if (!(error instanceof DOMException && error.name === "AbortError")) setCopyStatus("Copy the status link to share it.");
                 }); }}>Share with a contact</button>}
+              {caseId && !loadContacts && <button className="secondary" type="button" onClick={() => setLoadContacts(true)}>
+                Choose a saved emergency contact
+              </button>}
+              {savedContacts.isLoading && <p role="status">Loading your saved contacts…</p>}
+              {savedContacts.data && (savedContacts.data.available.length ? (
+                <label>Saved emergency contact
+                  <select value={phone} onChange={(event) => setPhone(event.target.value)}>
+                    <option value="">Choose a saved contact</option>
+                    {savedContacts.data.available.map(({ name, phone: number }, index) => (
+                      <option key={`${name}-${index}`} value={number}>{name}</option>
+                    ))}
+                  </select>
+                </label>
+              ) : <p>No saved emergency contacts. You can enter a number below.</p>)}
+              {savedContacts.isError && <p role="status">Saved contacts are available for cases saved to your verified account. You can enter a number below.</p>}
               <label>Family phone number
                 <input type="tel" value={phone} maxLength={24} onChange={(event) => setPhone(event.target.value)}
                   placeholder="Enter a number you have permission to notify" />
               </label>
               {smsLink && <a className="secondary" href={smsLink}>Open SMS draft</a>}
               {phone && !smsLink && <p>Enter a valid number with the country code if needed.</p>}
-              <p>Review the recipient and send the message in your phone’s messaging app. TERA doesn’t store this number or confirm delivery.</p>
+              <p>Review the recipient, send the draft, and check delivery in your phone’s messaging app.</p>
               {copyStatus && <p role="status">{copyStatus}</p>}
             </>
           )}

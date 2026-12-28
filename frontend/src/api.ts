@@ -114,6 +114,9 @@ export interface User {
   mfa_enabled: boolean;
 }
 export interface ReporterMeetingLocation {
+  entrance?: string | null;
+  entrance_latitude?: number | null;
+  entrance_longitude?: number | null;
   landmark: string;
   latitude: number | null;
   longitude: number | null;
@@ -137,7 +140,16 @@ export interface DispatchTrackingUpdate {
   created_at: string;
 }
 
+export interface DispatchOwnership {
+  owner: { id: string; name: string } | null;
+  owner_since: string | null;
+  handoff_recipient: { id: string; name: string } | null;
+  handoff_since: string | null;
+  handoff_candidates: { id: string; name: string }[];
+}
+
 export interface Incident {
+  dispatch_ownership?: DispatchOwnership | null;
   organization_id?: string | null;
   tracking_updates?: DispatchTrackingUpdate[];
   reporting_for?: ReportingFor | null;
@@ -329,6 +341,8 @@ export interface Mission {
   hospital?: MissionHospital | null;
   hospital_nav_url?: string | null;
   incident_nav_url?: string | null;
+  crew_entrance?: string;
+  crew_entrance_nav_url?: string;
   referral_id?: string | null;
   referral_status?: string | null;
   referral_priority?: string | null;

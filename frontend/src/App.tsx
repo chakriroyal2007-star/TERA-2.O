@@ -1,3 +1,5 @@
+import { SafetyCheckIns, SafetyContact } from "./SafetyCheckIn";
+import { HazardDesk, ReportHazard, TrackHazard } from "./RoadHazards";
 import { OperatorDeskDuty } from "./OperatorDeskDuty";
 import { CaseEmergencyContacts } from "./CaseEmergencyContacts";
 import { CitizenEmergencyProfile } from "./CitizenEmergencyProfile";
@@ -6,6 +8,9 @@ import { CitizenHome, CitizenIncidents, CitizenProfile } from "./CitizenWorkspac
 import { PublicInformation, type InformationPage } from "./PublicInformation";
 import { SharedTrackingPage } from "./TrackingShare";
 import { ClinicalVideoReviews } from "./ClinicalVideoReviews";
+import { WomensSafety } from "./WomensSafety";
+import { Awareness } from "./Awareness";
+import { GameStudio } from "./GameStudio";
 import { SosReport } from "./SosReport";
 import { lazy, Suspense, useEffect, useState } from "react";
 import {
@@ -15,6 +20,7 @@ import {
   Route,
   Routes,
   useNavigate,
+  useLocation,
 } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -68,6 +74,7 @@ function Shell() {
     retry: false,
   });
   const nav = useNavigate();
+  const routeLocation = useLocation();
   const [open, setOpen] = useState(false);
   const [connection, setConnection] = useState("Connecting");
   const [error, setError] = useState<unknown>(null);
@@ -98,6 +105,7 @@ function Shell() {
       const wsBase = import.meta.env.VITE_WS_URL || `${defaultWsProto}//${location.host}/api/v1/ws`;
       const current = new WebSocket(`${wsBase}${wsBase.includes("?") ? "&" : "?"}after=${cursor}`);
       socket = current;
+      let confirmed = false;
       const watchSocket = (timeout: number) => {
         clearTimeout(socketTimer);
         socketTimer = setTimeout(() => {
@@ -106,22 +114,22 @@ function Shell() {
         }, timeout);
       };
       watchSocket(8000);
-      current.onopen = () => {
-        if (stopped) return;
-        delay = 1000;
-        watchSocket(45_000);
-        if (pollTimer !== undefined) {
-          clearInterval(pollTimer);
-          pollTimer = undefined;
-          void refreshWorkspace();
-        }
-        setConnection("Updates connected");
-      };
       current.onmessage = (event) => {
         if (stopped) return;
         try {
           const update = JSON.parse(event.data);
-          if (update?.kind === "heartbeat" || Number.isSafeInteger(update?.id)) watchSocket(45_000);
+          if (update?.kind !== "heartbeat" && !Number.isSafeInteger(update?.id)) return;
+          watchSocket(45_000);
+          if (!confirmed) {
+            confirmed = true;
+            delay = 1000;
+            if (pollTimer !== undefined) {
+              clearInterval(pollTimer);
+              pollTimer = undefined;
+              void refreshWorkspace();
+            }
+            setConnection("Updates connected");
+          }
           if (Number.isSafeInteger(update.id) && update.id > cursor) {
             cursor = update.id;
             void refreshWorkspace();
@@ -158,7 +166,7 @@ function Shell() {
   }, [q.data?.id]);
   if (q.isLoading || (q.isFetching && !q.data)) return <Loading />;
   if (q.error instanceof ApiError && q.error.status === 401)
-    return <Navigate to="/login" replace />;
+    return <Navigate to={routeLocation.pathname === "/app/citizen/check-ins" ? "/login?next=safety-check-in" : "/login"} replace />;
   if (!q.data) return <ErrorBox error={q.error} />;
   const user = q.data;
   const links = [
@@ -195,6 +203,8 @@ function Shell() {
     { to: "/app/resources", name: "Resources", icon: Radio, roles: ["admin"] },
     { to: "/app/citizen", name: "Citizen workspace", icon: LayoutDashboard, roles: ["citizen"] },
     { to: "/app/citizen/incidents", name: "Saved cases", icon: ClipboardList, roles: ["citizen"] },
+    { to: "/app/citizen/check-ins", name: "Safety check-ins", icon: ShieldCheck, roles: ["citizen"] },
+    { to: "/app/hazards", name: "Road hazards", icon: ClipboardList, roles: ["admin", "operator"] },
     { to: "/app/citizen/complaints", name: "Service complaints", icon: ClipboardList, roles: ["citizen"] },
     { to: "/app/complaints", name: "Service complaints", icon: ClipboardList, roles: ["admin"] },
     { to: "/app/citizen/profile", name: "Profile", icon: UsersIcon, roles: ["citizen"] },
@@ -337,6 +347,8 @@ function Shell() {
             <Route path="citizen" element={authorized(["citizen"], <CitizenHome />)} />
             <Route path="citizen/incidents" element={authorized(["citizen"], <CitizenIncidents />)} />
             <Route path="citizen/incidents/:caseId/contacts" element={authorized(["citizen"], <CaseEmergencyContacts userId={user.id} />)} />
+            <Route path="citizen/check-ins" element={authorized(["citizen"], <SafetyCheckIns key={user.id} userId={user.id} />)} />
+            <Route path="hazards" element={authorized(["admin", "operator"], <HazardDesk key={user.id} userId={user.id} admin={user.role === "admin"} />)} />
             <Route path="citizen/complaints" element={authorized(["citizen"], <CitizenComplaints userId={user.id} />)} />
             <Route path="complaints" element={authorized(["admin"], <AdminComplaints userId={user.id} />)} />
             <Route path="citizen/profile" element={authorized(["citizen"], <CitizenProfile user={user} />)} />
@@ -426,6 +438,12 @@ export function App() {
       {(["how-it-works", "partners", "support", "saathi", "privacy", "terms"] as InformationPage[]).map((page) => (
         <Route key={page} path={`/${page}`} element={<PublicInformation page={page} />} />
       ))}
+      <Route path="/awareness" element={<Awareness />} />
+      <Route path="/game-studio" element={<GameStudio />} />
+      <Route path="/safety" element={<WomensSafety />} />
+      <Route path="/safety/contact" element={<SafetyContact />} />
+      <Route path="/hazards" element={<ReportHazard />} />
+      <Route path="/hazards/status" element={<TrackHazard />} />
       <Route path="/report/sos" element={<SosReport />} />
       <Route path="/report/manual" element={<ReportPage key="manual" initialMode="text" />} />
       <Route path="/report/voice" element={<ReportPage key="voice" initialMode="voice" />} />

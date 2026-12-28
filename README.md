@@ -98,6 +98,14 @@ dedicated PostgreSQL database with a name ending in `_demo`. Set
 build setting from `DEMO_MODE`. Run migrations and create staff explicitly in
 each environment.
 
+## Community safety workflows
+
+- **Find Me and Confirmed Response** uses the private incident tracker. The incident pin, optional caller location and verified crew entrance are separate. Configure entrances with `CAMPUS_ACCESS_POINTS`. Dispatch sees overdue acknowledgements under **Dispatch follow-up**. Set `DISPATCH_BACKUP_DESKS` to a JSON map of participating organization names to approved backup desk email addresses to enable additional alerts during staffed coverage.
+- **Get Home Safely** is available to signed-in citizens from Women’s Safety and the citizen workspace. Enable `SAFETY_CHECK_IN_ENABLED`, configure SMTP and set `PUBLIC_URL` to the user-facing URL. The reservation worker also sends reminders and missed check-in emails. Location snapshots are optional. A contact link expires two hours after the deadline and closes early when the citizen checks in or cancels.
+- **Road hazards** accepts non-emergency reports at `/hazards` and gives the reporter a private status link. Administrators verify, group nearby reports and assign a participating organization. Its operators see assigned reports in the **Road hazards** workspace and can mark them fixed. Photos are visible to authorized staff.
+
+Apply the backend migrations with `alembic upgrade head` and run the API and reservation worker from the same release. Production email delivery requires SMTP TLS and an HTTPS `PUBLIC_URL`. Review missed acknowledgements and email delivery using staffed pilot drills before using these workflows with real incidents.
+
 ## TERA DBMS Studio (Academic Mini-Project Evaluation)
 
 TERA includes a dedicated **DBMS Studio** (`/app/dbms`) for academic database evaluation and live technical viva:
@@ -299,9 +307,10 @@ Run `TERA_BACKUP_STATUS_DIR=./backup-status sh infrastructure/backup.sh ./backup
 
 `sh infrastructure/verify_compose.sh` exercises a disposable Compose stack using synthetic data. It checks HTTP intake through Nginx, reads back a private recording from MinIO, checks both worker heartbeats, verifies readiness during a Redis outage and after recovery, and restores a database archive into a second database in the same disposable stack. For a separate recovery drill, create an empty database and run `TERA_RESTORE_DATABASE=tera_recovery_test sh infrastructure/restore.sh /path/to/backup.dump`. See the [staging and pilot acceptance record](docs/PRODUCTION_READINESS.md#staging-and-pilot-acceptance).
 
-### Family and police handoff
+### Dispatch ownership, family, and police handoff
 
-- **Family** — From the receipt, open **Inform family** and create a limited status link. Share it through the phone’s share sheet or enter a number and open an SMS draft. The reporter reviews and sends the draft in their messaging app. The phone number stays in the browser form. Revoking the link removes access to subsequent status reads.
-- **Police** — In the Incident Register, an operator verifies the case and exact pin, opens **Police coordination**, and writes the verified summary. The nearest configured station that covers the pin is shown. With no approved station or gateway, the operator can copy the handoff, call the control room, and record its reference. Approval and response remain with the receiving authority.
+- **Dispatch** — Acknowledge a report to become its owner. Verification also takes ownership if the case is unclaimed. The current owner remains responsible until another member of the dispatch organization accepts the handoff. An administrator in the same organization can take over with a recorded reason. The desk flags overdue ownership and handoffs, unavailable owners, late crew and hospital responses, and pending police acknowledgements. Record fallback calls and their outcomes in the case history. Set `DISPATCH_OWNER_ACKNOWLEDGEMENT_MINUTES` to the agreed desk threshold.
+- **Family** — From the receipt, open **Inform family** and create a limited status link. Share it through the phone’s share sheet or open an SMS draft using a typed number. Reporters who saved the case to a verified account can select a saved emergency contact. The reporter reviews and sends the draft in their messaging app. Revoking the link removes access to subsequent status reads.
+- **Police** — In the Incident Register, an operator verifies the case and exact pin, opens **Police coordination**, and writes the verified summary. Approved station candidates are ordered by distance from the pin. The operator selects the station with jurisdiction or prepares the details for the control room. With no approved gateway, the operator calls and records the receiving agency's reference. The reference means that the handoff was acknowledged. Approval and deployment remain with the receiving authority.
 
 A deployment owner can set `POLICE_STATIONS` to an organization-scoped JSON array of approved stations. Each entry needs an `id` agreed with the partner, `organization_id`, `name`, international `phone`, station `latitude` and `longitude`, and a partner-approved `coverage_km` radius. Configure `POLICE_GATEWAY_URL` and `POLICE_GATEWAY_TOKEN` only for a contracted HTTPS delivery endpoint. The gateway receives the verified summary, case reference, pin, location, and triage fields, and must deduplicate on the `Idempotency-Key` header. Only a successful response with an `acknowledgement_id` records an acknowledgement. An unclear outcome shows as unconfirmed. This contract is a TERA adapter interface and requires agreement with the receiving service before activation.

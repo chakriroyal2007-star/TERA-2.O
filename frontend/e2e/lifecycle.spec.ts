@@ -80,12 +80,14 @@ test("citizen → operator → responder → hospital → closure survives porta
     await page.getByLabel("Gate, entrance or pickup point").fill("West gate");
     await page.getByRole("button", { name: "Submit emergency report" }).click();
   }
-  await page.locator('a[href^="/track/TRK-"]').click();
+  await page.getByRole("link", { name: "Track My Incident Status", exact: true }).click();
   await expect(page).toHaveURL(/\/track\/TRK-/);
   const tracking = page.url();
+  await expect(page.getByText("Report saved · Awaiting operator review", { exact: true })).toBeVisible();
   const operator = await signIn(browser, "operator"),
     responder = await signIn(browser, "responder"),
-    hospital = await signIn(browser, "hospital");
+    hospital = await signIn(browser, "hospital"),
+    supervisor = await signIn(browser, "admin");
   try {
     await operator.page.getByRole("button", { name: /Incident Register/ }).click();
     const row = operator.page
@@ -104,6 +106,21 @@ test("citizen → operator → responder → hospital → closure survives porta
     } else {
       await expect(operator.page.getByText(/Gate or pickup point: West gate/).first()).toBeVisible();
     }
+    const ownerPanel = (target: typeof page) => target.locator("section.panel").filter({ has: target.getByRole("heading", { name: "Dispatch ownership" }) });
+    await operator.page.getByRole("button", { name: "Acknowledge and take ownership" }).click();
+    await expect(ownerPanel(operator.page).getByText("E2E operator", { exact: true })).toBeVisible();
+    await operator.page.getByLabel("Handoff recipient").selectOption({ label: "E2E admin" });
+    await operator.page.getByRole("button", { name: "Request handoff" }).click();
+    await expect(operator.page.getByText(/The current owner stays responsible/)).toBeVisible();
+    await supervisor.page.goto(incident);
+    await supervisor.page.getByRole("button", { name: "Accept case handoff" }).click();
+    await expect(ownerPanel(supervisor.page).getByText("E2E admin", { exact: true })).toBeVisible();
+    await supervisor.page.getByText("Record a fallback contact", { exact: true }).click();
+    await supervisor.page.getByLabel("Who you contacted").selectOption("supervisor");
+    await supervisor.page.getByLabel("Outcome", { exact: true }).fill("Synthetic dispatch fallback recorded.");
+    await supervisor.page.getByRole("button", { name: "Save contact outcome" }).click();
+    await expect(supervisor.page.getByText("Synthetic dispatch fallback recorded.", { exact: true })).toBeVisible();
+    await capture(supervisor.page, "05a-dispatch-ownership-and-fallback");
     await operator.page.getByLabel("Assessed priority").selectOption("high");
     await operator.page
       .getByLabel("Verification notes")
@@ -111,6 +128,16 @@ test("citizen → operator → responder → hospital → closure survives porta
     await operator.page
       .getByRole("button", { name: "Verify incident" })
       .click();
+    if (voiceFixture) {
+      await operator.page.getByRole("button", { name: "Open police handoff" }).click();
+      await operator.page.getByLabel("Police recipient").selectOption({ label: "Emergency control room by phone" });
+      await operator.page.getByLabel("Verified details to share with police").fill("Synthetic drill for jurisdiction and scene coordination.");
+      await operator.page.getByRole("button", { name: "Prepare police handoff" }).click();
+      await operator.page.getByLabel("Police acknowledgement reference or contact name").fill("DRILL-POLICE-001");
+      await operator.page.getByRole("button", { name: "Record police acknowledgement" }).click();
+      await expect(operator.page.getByText("Police acknowledgement recorded: DRILL-POLICE-001")).toBeVisible();
+      await capture(operator.page, "05b-police-handoff");
+    }
     await operator.page.getByRole("button", { name: "Add Casualty" }).click();
     await operator.page.getByPlaceholder("Patient Name / Identifier (e.g. Casualty 2)").fill("E2E patient");
     await operator.page.getByRole("button", { name: "Save Casualty" }).click();
@@ -122,6 +149,7 @@ test("citizen → operator → responder → hospital → closure survives porta
       .getByLabel("Available responder")
       .selectOption({ label: "E2E responder" });
     await operator.page.getByRole("button", { name: "Dispatch team" }).click();
+    await expect(page.getByText("Crew assigned · Awaiting crew acceptance", { exact: true })).toBeVisible();
     await responder.page.getByRole("link", { name: "Field missions" }).click();
     const acknowledge = responder.page.getByRole("button", { name: "Confirm acknowledged", exact: true });
     await expect(acknowledge).toBeVisible();
@@ -227,6 +255,7 @@ test("citizen → operator → responder → hospital → closure survives porta
     await operator.context.close();
     await responder.context.close();
     await hospital.context.close();
+    await supervisor.context.close();
   }
 });
 
@@ -238,7 +267,7 @@ test("two crews hand over their own patients at different hospitals", async ({ b
   await page.getByLabel("What is happening?").fill("Two casualties require separate ambulance transport");
   await page.getByLabel("Address or nearby landmark").fill(landmark);
   await page.getByRole("button", { name: "Submit emergency report" }).click();
-  const tracking = page.locator('a[href^="/track/TRK-"]');
+  const tracking = page.getByRole("link", { name: "Track My Incident Status", exact: true });
   await expect(tracking).toBeVisible();
   const trackingPath = (await tracking.getAttribute("href"))!;
 

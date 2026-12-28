@@ -9,6 +9,8 @@ export type Mission = {
   incident_category?: string;
   incident_address?: string;
   incident_nav_url?: string;
+  crew_entrance?: string;
+  crew_entrance_nav_url?: string;
   incident_latitude?: number | null;
   incident_longitude?: number | null;
   immediate_hazards?: string;

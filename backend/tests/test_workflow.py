@@ -43,8 +43,12 @@ def test_complete_lifecycle_and_reconnection(client, staff, authenticated):
     with TestClient(app) as restarted:
         public = restarted.get("/api/v1/public/track/" + code).json()
         assert public["status"] == "closed"
+        assert public["response_stage"] == "closed"
         assert set(public) == {
             "status",
+            "response_stage",
+            "response_attention",
+            "response_locations",
             "created_at",
             "case_id",
             "tracking_expires_at",
@@ -190,11 +194,39 @@ def test_websocket_replays_authorized_persisted_events(client, staff, authentica
         assert first["incident_id"] == id
         second = ws.receive_json()
         assert second["id"] > first["id"]
+        verified = ws.receive_json()
+        assert verified["kind"] == "incident.verified"
+        assert ws.receive_json() == {"kind": "heartbeat", "cursor": verified["id"]}
     with op.websocket_connect("/api/v1/ws?after=" + str(first["id"]), headers={"origin": "http://testserver"}) as ws:
         assert ws.receive_json()["id"] == second["id"]
     outsider = authenticated("outsider")
     events = outsider.get("/api/v1/notifications").json()
     assert events == []
+
+
+def test_realtime_signal_observes_committed_rows_and_ignores_rollback(monkeypatch):
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models import Event
+    from app.workflow import record
+
+    signals = []
+
+    def publish(channel, payload):
+        with SessionLocal() as reader:
+            signals.append((channel, payload, list(reader.scalars(select(Event.kind).order_by(Event.id)))))
+
+    monkeypatch.setattr("app.telemetry.publish_realtime_event", publish)
+    with SessionLocal() as writer:
+        record(writer, "test.reverted")
+        writer.rollback()
+        writer.commit()
+        assert signals == []
+        record(writer, "test.first")
+        record(writer, "test.second")
+        assert signals == []
+        writer.commit()
+    assert signals == [("channel:events", {"kind": "events_committed"}, ["test.first", "test.second"])]
 
 
 def test_responder_receives_case_location_hospital_and_directions(client, staff, authenticated):

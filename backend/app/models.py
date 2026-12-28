@@ -8,6 +8,8 @@ from sqlalchemy import (
     Integer,
     Float,
     Boolean,
+    LargeBinary,
+
     JSON,
     CheckConstraint,
     UniqueConstraint,
@@ -217,6 +219,10 @@ class Incident(Identity, Base):
     tracking_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=tracking_expiry)
     organization_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), index=True)
     hospital_id: Mapped[str | None] = mapped_column(ForeignKey("hospitals.id", ondelete="SET NULL"), nullable=True, index=True)
+    dispatch_owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    dispatch_owner_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatch_transfer_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    dispatch_transfer_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     category: Mapped[str] = mapped_column(String(32))
     description: Mapped[str] = mapped_column(Text)
     address: Mapped[str] = mapped_column(String(500))
@@ -620,6 +626,9 @@ class ReporterMeetingLocation(Base, Identity):
     landmark: Mapped[str] = mapped_column(String(240))
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
+    entrance: Mapped[str | None] = mapped_column(String(240))
+    entrance_latitude: Mapped[float | None] = mapped_column(Float)
+    entrance_longitude: Mapped[float | None] = mapped_column(Float)
 
 
 class Event(Base):
@@ -1082,3 +1091,53 @@ class PoliceHandoff(Identity, Base):
     payload: Mapped[dict] = mapped_column(JSON)
     acknowledgement_id: Mapped[str | None] = mapped_column(String(160))
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SafetyCheckIn(Identity, Base):
+    __tablename__ = "safety_check_ins"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    request_key: Mapped[str] = mapped_column(String(36))
+    recipient: Mapped[str] = mapped_column(String(254))
+    deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24), default="active")
+    latitude: Mapped[float | None] = mapped_column(Float)
+    longitude: Mapped[float | None] = mapped_column(Float)
+    location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    shared_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reminder_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reminder_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    __table_args__ = (
+        UniqueConstraint("user_id", "request_key"),
+        Index("ix_safety_check_ins_reminder", "status", "reminder_at"),
+        Index("ix_safety_check_ins_due", "status", "next_attempt"),
+    )
+
+
+class RoadHazard(Identity, Base):
+    __tablename__ = "road_hazards"
+    request_key: Mapped[str] = mapped_column(String(36), unique=True)
+    category: Mapped[str] = mapped_column(String(24))
+    description: Mapped[str] = mapped_column(Text)
+    latitude: Mapped[float] = mapped_column(Float)
+    longitude: Mapped[float] = mapped_column(Float)
+    photo: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    status: Mapped[str] = mapped_column(String(16), default="reported")
+    organization_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id", ondelete="RESTRICT"), index=True)
+    duplicate_of: Mapped[str | None] = mapped_column(ForeignKey("road_hazards.id", ondelete="RESTRICT"))
+    history: Mapped[list] = mapped_column(JSON)
+    __table_args__ = (Index("ix_road_hazards_nearby", "category", "latitude", "longitude"),)
+
+
+class DispatchBackupAlert(Identity, Base):
+    __tablename__ = "dispatch_backup_alerts"
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    trigger: Mapped[str] = mapped_column(String(36))
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (
+        UniqueConstraint("incident_id", "trigger"),
+        Index("ix_dispatch_backup_alert_due", "status", "next_attempt"),
+    )

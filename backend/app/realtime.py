@@ -72,27 +72,7 @@ async def stream(ws: WebSocket):
         return
     await ws.accept()
 
-    # Initial catch-up from database
-    try:
-        with SessionLocal() as db:
-            user, _ = identity(ws.cookies.get("tera_access"), db)
-            events = [
-                serial(e)
-                for e in db.scalars(visible_events(user).where(Event.id > after).order_by(Event.id).limit(100))
-            ]
-        for e in events:
-            if hasattr(e.get("created_at"), "isoformat"):
-                e["created_at"] = e["created_at"].isoformat()
-            await ws.send_json(e)
-            after = e["id"]
-        if not events:
-            await ws.send_json({"kind": "heartbeat", "cursor": after})
-    except (WebSocketDisconnect, RuntimeError):
-        return
-    except Exception:
-        pass
-
-    # Setup Redis Pub/Sub Fan-out subscription with graceful fallback
+    # Subscribe before replay so the socket learns about commits made during initial catch-up.
     redis_client = None
     pubsub = None
     try:
@@ -109,11 +89,13 @@ async def stream(ws: WebSocket):
 
     heartbeat_interval = 15  # seconds
     last_heartbeat = asyncio.get_event_loop().time()
+    first_batch = True
+    more_events = False
 
     try:
         while True:
-            received_signal = False
-            if pubsub:
+            received_signal = first_batch or more_events
+            if not received_signal and pubsub:
                 try:
                     msg = await asyncio.wait_for(
                         pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0),
@@ -127,7 +109,7 @@ async def stream(ws: WebSocket):
                     # Redis issue: fallback to interval
                     await asyncio.sleep(2)
                     received_signal = True
-            else:
+            elif not received_signal:
                 await asyncio.sleep(2)
                 received_signal = True
 
@@ -148,9 +130,11 @@ async def stream(ws: WebSocket):
                     await ws.send_json(e)
                     after = e["id"]
 
-                if not events and (now_time - last_heartbeat >= heartbeat_interval):
+                more_events = len(events) == 100
+                if not more_events and (first_batch or now_time - last_heartbeat >= heartbeat_interval):
                     await ws.send_json({"kind": "heartbeat", "cursor": after})
                     last_heartbeat = now_time
+                    first_batch = False
     except (WebSocketDisconnect, RuntimeError):
         pass
     except HTTPException:

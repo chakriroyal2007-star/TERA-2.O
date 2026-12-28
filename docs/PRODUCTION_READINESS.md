@@ -1,5 +1,24 @@
 # TERA production readiness
 
+## Dispatch and handoff acceptance
+
+Migration `0064` records the case owner and a pending handoff. Assign each desk a supervisor and agree on the ownership deadline, crew and hospital acknowledgement deadlines, and the phone or radio fallback. The open case stays with its current owner until the recipient accepts. The desk flags an unclaimed case, an overdue handoff, an unavailable owner, and unconfirmed police delivery. Supervisors can take over and staff can record the outcome of a fallback call. These warnings appear in the staff dashboard. Arrange desk coverage and an independent fallback channel for times when the dashboard is unavailable.
+
+- 227 backend tests and nine frontend component tests passed. The web production build passed with a bundle-size advisory.
+- All 55 Chrome scenarios passed across the broad run and focused reruns. The hospital portal timed out once in the broad run and passed in isolation. Both microphone scenarios hit existing login rate limits in the broad run and passed on clean fixtures. The Google fallback ran separately with a synthetic browser key. The drills included local Whisper transcription, a confirmed pin, automatic voice submission, dispatch handoff, a manually recorded synthetic police acknowledgement, offline crew acknowledgement and reconnection, simulated GPS movement, hospital reservation and handover, two independent crews and hospitals, and a limited family link with a saved-contact SMS draft.
+- The built web application and production-mode API passed a loopback HTTPS check for readiness, secure staff cookies, retry-safe submission, private dispatch status, and secure WebSocket replay. Dispatch notifications now wake connected desks after the database commit. The workspace waits for a valid update before showing the stream as connected, and falls back to polling when the stream is interrupted. A separate database restore preserved migration `0064` and case ownership. The local certificate and accounts were for the drill.
+
+Before opening a staffed pilot, record a pass on the intended HTTPS deployment for each row below. Use synthetic cases and partner-approved test numbers or endpoints during drills.
+
+| Owner | Required field or staging evidence |
+| --- | --- |
+| Dispatch lead | Approved service area and hours, live desk check-in, replacement coverage, a timed missed-claim and shift-handoff drill, and a working phone or radio fallback. Enable `PILOT_DISPATCH_ENFORCED` for supervised operation. |
+| Fleet lead | Physical-device recording and location permission checks, actual responder push receipt, screen lock and reconnection, real route ETA and scene arrival, GPS stopping at mission end, and a backup voice channel. |
+| Hospital lead | Confirmed emergency access point, real capacity updates, a recorded acceptance, a declined or withdrawn referral with alternate routing, and patient-specific handover. |
+| Agency and communications leads | Agreed police jurisdiction and emergency-control-room fallback, gateway or logged phone acknowledgement, and a family draft sent by an authorized test reporter to a consenting test recipient. Server-originated family SMS needs its own provider and consent controls. |
+| Clinical and language leads | Reviewed case-specific guidance, translations and video rights for each pilot language, plus representative noise and accent recordings, transcript correction and a typed fallback drill. |
+| Platform and privacy leads | Deploy the release to the intended HTTPS host, run the Compose worker and recovery checks there, validate role access and retention, and rehearse operational alerts and restoration with both the database and protected evidence. |
+
 ## Latest local acceptance
 
 - Passed 219 backend tests against disposable PostgreSQL and Redis instances.

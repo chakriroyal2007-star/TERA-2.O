@@ -11,6 +11,8 @@ type AccountFlowState = { email?: string; codeRequested?: boolean; message?: str
 export function Login({ initialMode = "password" }: { initialMode?: AccountMode } = {}) {
   const [params] = useSearchParams();
   const invitation = params.get("invitation") || "";
+  const requestedCheckIn = params.get("next") === "safety-check-in";
+  const destination = (role: string) => requestedCheckIn && role === "citizen" ? "/app/citizen/check-ins" : "/app";
   const location = useLocation();
   const flow = location.state as AccountFlowState | null;
   const [mode, setMode] = useState<AccountMode>(invitation ? "register" : initialMode);
@@ -64,12 +66,12 @@ export function Login({ initialMode = "password" }: { initialMode?: AccountMode 
       ) {
         if (data && data.id && data.role) {
           queryClient.setQueryData(["me"], data);
-          nav("/app");
+          nav(destination(data.role));
         } else {
           api<User>("/auth/me")
             .then((me) => {
               queryClient.setQueryData(["me"], me);
-              nav("/app");
+              nav(destination(me.role));
             })
             .catch(() => {
               queryClient.invalidateQueries({ queryKey: ["me"] });

@@ -291,7 +291,9 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
         {!!mission.incident_address && <Text style={styles.text}>{mission.incident_address}</Text>}
         {mission.casualties_count != null && <Text style={styles.text}>Reported patients: {mission.casualties_count}</Text>}
         {!!mission.immediate_hazards && <Text style={styles.text}>Reported hazards: {mission.immediate_hazards}</Text>}
-        {!!incidentTarget && <Button title="Navigate to pickup" onPress={() => navigation(incidentTarget)} />}
+        {!!mission.crew_entrance_nav_url && <Button title={`Route to ${mission.crew_entrance ?? "crew entrance"}`}
+          onPress={() => void Linking.openURL(mission.crew_entrance_nav_url!).catch(() => setStatus("Navigation could not be opened."))} />}
+        {!!incidentTarget && <Button title="Navigate to incident" onPress={() => navigation(incidentTarget)} />}
         {mission.hospital_destinations?.map((destination) => <View key={destination.referral_id} style={styles.controls}>
           <Text style={styles.text}>{destination.patient_name && `${destination.patient_name} · `}{destination.hospital.name} · {destination.referral_status.replaceAll("_", " ")}</Text>
           {destination.reservation_deadline_passed && <Text style={styles.text}>Reservation deadline passed. Check with dispatch.</Text>}

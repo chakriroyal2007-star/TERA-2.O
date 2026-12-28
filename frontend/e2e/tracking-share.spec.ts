@@ -8,7 +8,10 @@ test("a citizen creates, opens and revokes a limited status link", async ({ page
   let active = false;
   const path = "**/api/v1/public/track/" + code;
   await context.route(path, (route) => route.fulfill({ json: {
-    status: "reported", created_at: metadata.created_at, timeline: [],
+    case_id: "TERA-FIXTURE", status: "reported", created_at: metadata.created_at, timeline: [],
+  } }));
+  await context.route("**/api/v1/account/tracking/TERA-FIXTURE/emergency-contacts", (route) => route.fulfill({ json: {
+    available: [{ name: "Trusted contact", phone: "+919000000100" }],
   } }));
   await context.route(path + "/shares", (route) => {
     if (route.request().method() === "POST") {
@@ -33,7 +36,9 @@ test("a citizen creates, opens and revokes a limited status link", async ({ page
   await page.getByRole("button", { name: "Create status link" }).click();
   const link = page.getByLabel("Status link", { exact: true });
   await expect(link).toHaveValue(new RegExp("/track/shared#" + token + "$"));
-  await page.getByLabel("Family phone number").fill("+91 90000 00100");
+  await page.getByRole("button", { name: "Choose a saved emergency contact" }).click();
+  await page.getByLabel("Saved emergency contact").selectOption({ label: "Trusted contact" });
+  await expect(page.getByLabel("Family phone number")).toHaveValue("+919000000100");
   const draft = await page.getByRole("link", { name: "Open SMS draft" }).getAttribute("href");
   expect(decodeURIComponent(draft!)).toContain("sms:+919000000100");
   expect(decodeURIComponent(draft!)).toContain("/track/shared#" + token);

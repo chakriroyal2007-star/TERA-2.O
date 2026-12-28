@@ -6,13 +6,13 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select, func, or_, and_, text, case
+from sqlalchemy import select, func, or_, and_, text, case, event as sqlalchemy_event
 from sqlalchemy.orm import aliased
 from .responder_inbox import enqueue_mission_notification
 from .responder_shifts import check_shift_assignment, dispatch_candidate_crews
 from .config import settings
 from .capacity_freshness import capacity_snapshot
-from .db import get_db
+from .db import SessionLocal, get_db
 from .models import (
     Incident,
     PilotServiceArea,
@@ -44,6 +44,7 @@ from .models import (
     IncidentExtraction,
     Evidence,
     IncidentStatusHistory,
+    PoliceHandoff,
     ETAPredictionRecord,
     now,
     tracking_expiry,
@@ -54,6 +55,7 @@ from .routing.service import RoutingService
 
 router = APIRouter(tags=["Emergency workflow"])
 OPS = ("operator", "admin")
+DISPATCH_TERMINAL_STATES = ("closed", "resolved", "rejected", "duplicate")
 STAFF = ("operator", "admin", "hospital", "responder", "analyst")
 IncidentCategory = Literal["medical", "road_collision", "fire", "disaster", "other"]
 
@@ -80,16 +82,37 @@ class MeetingLocation(Location):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     landmark: str = Field(default="", max_length=240)
+    entrance: str | None = Field(default=None, min_length=3, max_length=240)
 
     @model_validator(mode="after")
     def validate_location(self):
-        if self.latitude is None and len(self.landmark) < 3:
+        if self.latitude is None and len(self.landmark) < 3 and not self.entrance:
             raise ValueError("Enter a landmark or provide a GPS position")
         return self
 
 
 class MeetingLocationUpdate(MeetingLocation):
     request_key: UUID
+
+
+def meeting_location_fields(location):
+    fields = location.model_dump(exclude={"request_key"})
+    if location.entrance:
+        point = next((p for p in settings().campus_access_points
+                      if f"{p.name} · {p.ambulance_entrance}" == location.entrance), None)
+        if not point:
+            raise HTTPException(422, "Select an available crew entrance")
+        fields.update(entrance_latitude=point.latitude, entrance_longitude=point.longitude)
+    return fields
+
+
+def latest_meeting_location(db, incident_id):
+    row = db.scalar(select(ReporterMeetingLocation).where(
+        ReporterMeetingLocation.incident_id == incident_id,
+    ).order_by(ReporterMeetingLocation.created_at.desc(), ReporterMeetingLocation.id.desc()).limit(1))
+    return {field: getattr(row, field) for field in (
+        "landmark", "latitude", "longitude", "entrance", "entrance_latitude", "entrance_longitude", "created_at",
+    )} if row else None
 
 
 class IncidentCreate(Location):
@@ -236,6 +259,8 @@ class Duplicate(BaseModel):
 def serial(obj):
     result = {}
     for c in obj.__table__.columns:
+        if isinstance(obj, Incident) and c.name.startswith(("dispatch_owner_", "dispatch_transfer_")):
+            continue
         if c.name in ("tracking_hash", "tracking_expires_at", "tracking_owner_id", "password_hash", "google_subject", "mfa_secret", "mfa_last_step"):
             continue
         val = getattr(obj, c.name)
@@ -268,12 +293,21 @@ def record(db, event_kind, incident=None, user=None, event_scope=None, **payload
         )
     )
     audit(db, event_kind, incident.id if incident else payload.get("id", ""), user, **payload)
-    try:
-        from app.security import redis
-        import json
-        redis.publish("channel:events", json.dumps({"kind": event_kind, "incident_id": incident.id if incident else None}))
-    except Exception:
-        pass
+    db.info["dispatch_events_pending"] = True
+
+
+@sqlalchemy_event.listens_for(SessionLocal, "after_commit")
+def publish_committed_events(db):
+    if db.in_nested_transaction() or not db.info.pop("dispatch_events_pending", False):
+        return
+    from .telemetry import publish_realtime_event
+    publish_realtime_event("channel:events", {"kind": "events_committed"})
+
+
+@sqlalchemy_event.listens_for(SessionLocal, "after_soft_rollback")
+def discard_rolled_back_events(db, transaction):
+    if transaction.parent is None:
+        db.info.pop("dispatch_events_pending", None)
 
 
 def hospital_scope(user, hospital_id=None):
@@ -326,6 +360,8 @@ def scoped_patients(incident_id, user):
 
 
 def scope_staff_events(query, user):
+    if user.role not in OPS:
+        query = query.where(~Event.kind.startswith("dispatch.ownership_", autoescape=True))
     if user.role not in ("hospital", "responder"):
         return query
     patient_ids = scoped_patients(None, user).with_only_columns(Patient.id).order_by(None)
@@ -587,6 +623,8 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
                 "intake_coverage": existing.intake_coverage,
             }
 
+    meeting_fields = meeting_location_fields(data.reporter_meeting_location) if data.reporter_meeting_location else None
+
     if settings().pilot_dispatch_enforced and data.hospital_id:
         raise HTTPException(422, "Dispatch coordinates hospital referrals in pilot mode")
 
@@ -713,9 +751,9 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
         )
     )
     record(db, "incident.reported", i, case_id=case_id, category=i.category)
-    if data.reporter_meeting_location:
+    if meeting_fields:
         db.add(ReporterMeetingLocation(
-            incident_id=i.id, request_key=str(uuid4()), **data.reporter_meeting_location.model_dump(),
+            incident_id=i.id, request_key=str(uuid4()), **meeting_fields,
         ))
         record(db, "reporter.meeting_location_received", i)
 
@@ -938,8 +976,45 @@ def track(code: str, request: Request, response: Response, db=Depends(get_db)):
             "longitude": i.longitude,
         }
 
+    if i.status in DISPATCH_TERMINAL_STATES:
+        response_stage = i.status
+    elif active_mission:
+        response_stage = active_mission.status
+    else:
+        current_assignment = db.scalar(select(Mission.status).where(
+            Mission.incident_id == i.id, Mission.status.in_(("assigned", "acknowledged")),
+        ).order_by(case((Mission.status == "acknowledged", 0), else_=1)).limit(1))
+        response_stage = current_assignment or (
+            "handover" if i.status in ("hospital_handover", "handover")
+            else "dispatch_review" if i.dispatch_owner_id or i.status not in ("reported", "submitted", "pending_verification")
+            else "received"
+        )
+
+    config = settings()
+    timestamp = now()
+    intake_overdue = (
+        response_stage == "received" and i.intake_coverage == "covered"
+        and i.created_at <= timestamp - timedelta(minutes=config.dispatch_owner_acknowledgement_minutes)
+    )
+    crew_overdue = response_stage == "assigned" and db.scalar(select(Mission.id).where(
+        Mission.incident_id == i.id, Mission.status == "assigned",
+        func.coalesce(Mission.dispatched_at, Mission.created_at) <= timestamp - timedelta(minutes=config.crew_acknowledgement_minutes),
+    ).limit(1)) is not None
+
+    meeting = latest_meeting_location(db, i.id) if i.status not in DISPATCH_TERMINAL_STATES else None
     return {
         "status": i.status,
+        "response_stage": response_stage,
+        "response_attention": (
+            "acknowledgement_overdue" if intake_overdue or crew_overdue
+            else "outside_coverage" if i.intake_coverage == "outside" and response_stage in ("received", "dispatch_review")
+            else None
+        ),
+        "response_locations": {
+            "caller_gps_received": bool(meeting and meeting["latitude"] is not None),
+            "landmark_received": bool(meeting and meeting["landmark"]),
+            "crew_entrance": meeting["entrance"] if meeting else None,
+        },
         "tracking_expires_at": format_ts(i.tracking_expires_at),
         "case_id": i.case_id,
         "created_at": format_ts(i.created_at),
@@ -1053,16 +1128,15 @@ def update_meeting_location(code: str, data: MeetingLocationUpdate, request: Req
     previous = db.scalar(select(ReporterMeetingLocation).where(
         ReporterMeetingLocation.incident_id == incident.id, ReporterMeetingLocation.request_key == key,
     ))
-    location = (data.landmark, data.latitude, data.longitude)
+    location = (data.landmark, data.latitude, data.longitude, data.entrance)
     if previous:
-        if (previous.landmark, previous.latitude, previous.longitude) != location:
+        if (previous.landmark, previous.latitude, previous.longitude, previous.entrance) != location:
             raise HTTPException(409, "This update key has already been used for another location")
         return {"status": "received"}
     if incident.status in ("closed", "resolved", "rejected", "duplicate"):
         raise HTTPException(409, "This incident no longer accepts location updates")
     db.add(ReporterMeetingLocation(
-        incident_id=incident.id, request_key=key, landmark=data.landmark,
-        latitude=data.latitude, longitude=data.longitude,
+        incident_id=incident.id, request_key=key, **meeting_location_fields(data),
     ))
     record(db, "reporter.meeting_location_received", incident)
     db.commit()
@@ -1237,19 +1311,11 @@ def detail(id: str, response: Response, user=Depends(roles(*STAFF)), db=Depends(
         }
 
     dispatch_history = []
-    meeting_location = None
+    meeting_location = latest_meeting_location(db, i.id) if user.role in OPS else None
     shared_contacts = None
     if user.role in OPS:
         if i.status not in CONTACT_SHARING_TERMINAL_STATES and (user.role == "admin" or (i.organization_id and i.organization_id == user.organization_id)):
             shared_contacts = incident_contact_share_data(db, i.id)
-        latest_location = db.scalar(select(ReporterMeetingLocation).where(
-            ReporterMeetingLocation.incident_id == i.id,
-        ).order_by(ReporterMeetingLocation.created_at.desc(), ReporterMeetingLocation.id.desc()).limit(1))
-        if latest_location:
-            meeting_location = {
-                field: getattr(latest_location, field)
-                for field in ("landmark", "latitude", "longitude", "created_at")
-            }
         dispatch_history = [
             {
                 "id": mission.id,
@@ -1276,6 +1342,7 @@ def detail(id: str, response: Response, user=Depends(roles(*STAFF)), db=Depends(
         "reporter_meeting_location": meeting_location,
         "shared_emergency_contacts": shared_contacts,
         "tracking_updates": published_tracking_updates(db, i.id) if user.role in OPS else [],
+        "dispatch_ownership": dispatch_ownership_view(db, i, user) if user.role in OPS else None,
         "referral": ref_data,
         "reports": [
             serial(r) for r in db.scalars(select(Report).where(Report.incident_id == i.id).order_by(Report.created_at))
@@ -1292,7 +1359,9 @@ def verify(id: str, data: Verify, user=Depends(roles(*OPS)), db=Depends(get_db))
     if not user.organization_id:
         raise HTTPException(409, "An operational organization is required")
     old_status = i.status
-    i.organization_id = user.organization_id
+    i.organization_id = i.organization_id or user.organization_id
+    if i.dispatch_owner_id is None and i.organization_id == user.organization_id:
+        set_dispatch_owner(db, i, user)
     i.status = "verified"
     i.priority = data.priority
     if data.casualties_count is not None:
@@ -1387,14 +1456,17 @@ def update_status(id: str, data: StatusUpdate, user=Depends(roles(*OPS)), db=Dep
 @router.post("/incidents/{id}/acknowledge")
 def acknowledge(id: str, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user, True)
-    old_status = i.status
-    if i.status in ("closed", "rejected", "duplicate"):
-        raise HTTPException(409, "Incident is closed")
+    require_dispatch_ownership_scope(i, user)
+    if i.dispatch_owner_id == user.id:
+        return {"message": "Incident acknowledged", "id": i.id, "status": i.status}
+    if i.dispatch_owner_id:
+        raise HTTPException(409, "Another operator owns this case. Use a handoff to change its owner.")
+    set_dispatch_owner(db, i, user)
     db.add(
         IncidentStatusHistory(
             incident_id=i.id,
-            previous_status=old_status,
-            new_status=old_status,
+            previous_status=i.status,
+            new_status=i.status,
             actor_id=user.id,
             notes="Incident acknowledged by operator",
         )
@@ -1402,6 +1474,98 @@ def acknowledge(id: str, user=Depends(roles(*OPS)), db=Depends(get_db)):
     record(db, "incident.acknowledged", i, user)
     db.commit()
     return {"message": "Incident acknowledged", "id": i.id, "status": i.status}
+
+
+def require_dispatch_ownership_scope(incident, user):
+    if not user.organization_id or incident.organization_id not in (None, user.organization_id):
+        raise HTTPException(404, "Incident not found in this dispatch organization")
+    if incident.status in DISPATCH_TERMINAL_STATES:
+        raise HTTPException(409, "This incident no longer needs an owner")
+
+
+def set_dispatch_owner(db, incident, user, reason=None):
+    previous = incident.dispatch_owner_id
+    incident.organization_id = incident.organization_id or user.organization_id
+    incident.dispatch_owner_id = user.id
+    incident.dispatch_owner_since = now()
+    incident.dispatch_transfer_id = None
+    incident.dispatch_transfer_since = None
+    record(db, "dispatch.ownership_accepted", incident, user, previous_owner_id=previous, reason=reason)
+
+
+def dispatch_ownership_view(db, incident, user):
+    owner = db.get(User, incident.dispatch_owner_id) if incident.dispatch_owner_id else None
+    recipient = db.get(User, incident.dispatch_transfer_id) if incident.dispatch_transfer_id else None
+    candidates = []
+    if incident.dispatch_owner_id == user.id and not recipient and incident.status not in DISPATCH_TERMINAL_STATES:
+        candidates = [{"id": staff_id, "name": name} for staff_id, name in db.execute(
+            select(User.id, User.name).join(Membership, Membership.user_id == User.id).where(
+                Membership.organization_id == incident.organization_id, Membership.role_id.in_(OPS),
+                User.verified.is_(True), User.suspended.is_(False), User.id != user.id,
+            ).order_by(User.name, User.id)
+        )]
+    return {
+        "owner": {"id": owner.id, "name": owner.name} if owner else None,
+        "owner_since": incident.dispatch_owner_since.astimezone(timezone.utc) if owner and incident.dispatch_owner_since else None,
+        "handoff_recipient": {"id": recipient.id, "name": recipient.name} if recipient else None,
+        "handoff_since": incident.dispatch_transfer_since.astimezone(timezone.utc) if recipient and incident.dispatch_transfer_since else None,
+        "handoff_candidates": candidates,
+    }
+
+
+class DispatchOwnershipChange(BaseModel):
+    action: Literal["request_handoff", "accept_handoff", "cancel_handoff", "supervisor_takeover", "log_fallback"]
+    recipient_id: str | None = Field(default=None, max_length=36)
+    reason: str = Field(default="", max_length=500)
+    channel: Literal["supervisor", "emergency_control_room", "crew_phone_or_radio", "hospital_phone", "police_control_room"] | None = None
+
+
+@router.post("/incidents/{id}/dispatch-ownership")
+def change_dispatch_ownership(id: str, data: DispatchOwnershipChange, user=Depends(roles(*OPS)), db=Depends(get_db)):
+    incident = get_incident(db, id, user, True)
+    require_dispatch_ownership_scope(incident, user)
+    reason = data.reason.strip()
+    if data.action == "accept_handoff":
+        if incident.dispatch_owner_id == user.id:
+            return dispatch_ownership_view(db, incident, user)
+        if incident.dispatch_transfer_id != user.id:
+            raise HTTPException(409, "No pending handoff is assigned to you")
+        set_dispatch_owner(db, incident, user)
+    elif data.action == "supervisor_takeover":
+        if user.role != "admin":
+            raise HTTPException(403, "Supervisor permission is required")
+        if not reason:
+            raise HTTPException(422, "Record why the supervisor took over")
+        if incident.dispatch_owner_id != user.id:
+            set_dispatch_owner(db, incident, user, reason)
+    elif data.action == "log_fallback":
+        if incident.dispatch_owner_id != user.id and user.role != "admin":
+            raise HTTPException(403, "The case owner or a supervisor can log fallback contact")
+        if not incident.organization_id or not data.channel or not reason:
+            raise HTTPException(422, "Record the channel and the outcome of the contact attempt")
+        record(db, "dispatch.ownership_fallback_logged", incident, user, channel=data.channel, note=reason)
+    else:
+        if incident.dispatch_owner_id != user.id:
+            raise HTTPException(403, "Only the current owner can request or cancel a handoff")
+        if data.action == "request_handoff":
+            recipient = db.get(User, data.recipient_id) if data.recipient_id else None
+            if not recipient or recipient.organization_id != user.organization_id or recipient.role not in OPS or recipient.suspended or not recipient.verified:
+                raise HTTPException(404, "Active dispatch staff member not found")
+            if recipient.id == user.id:
+                raise HTTPException(422, "Choose a different staff member")
+            if incident.dispatch_transfer_id == recipient.id:
+                return dispatch_ownership_view(db, incident, user)
+            if incident.dispatch_transfer_id:
+                raise HTTPException(409, "Cancel the pending handoff before choosing another recipient")
+            incident.dispatch_transfer_id = recipient.id
+            incident.dispatch_transfer_since = now()
+            record(db, "dispatch.ownership_handoff_requested", incident, user, recipient_id=recipient.id)
+        elif incident.dispatch_transfer_id:
+            record(db, "dispatch.ownership_handoff_cancelled", incident, user, recipient_id=incident.dispatch_transfer_id)
+            incident.dispatch_transfer_id = None
+            incident.dispatch_transfer_since = None
+    db.commit()
+    return dispatch_ownership_view(db, incident, user)
 
 
 @router.post("/incidents/{id}/priority")
@@ -1444,6 +1608,8 @@ def dispatch(id: str, data: Dispatch, user=Depends(roles(*OPS)), db=Depends(get_
     if not organization_id or a.organization_id != organization_id or r.organization_id != organization_id:
         raise HTTPException(404, "Resource not found in incident organization")
     require_pilot_dispatch_coverage(db, i, organization_id)
+    if i.dispatch_owner_id is None and user.organization_id == organization_id:
+        set_dispatch_owner(db, i, user)
     if db.scalar(
         select(Mission.id).where(
             ~Mission.status.in_(["completed", "cancelled"]), or_(Mission.ambulance_id == a.id, Mission.responder_id == r.id)
@@ -1631,6 +1797,13 @@ def serialize_mission_details(db, m: Mission) -> dict:
         data["incident_priority"] = inc.priority
         data["incident_description"] = inc.description
         data["incident_address"] = inc.address
+        location = latest_meeting_location(db, inc.id)
+        if location and location["entrance"]:
+            data["crew_entrance"] = location["entrance"]
+            data["crew_entrance_nav_url"] = (
+                f'https://www.google.com/maps/dir/?api=1&destination={location["entrance_latitude"]},{location["entrance_longitude"]}'
+            )
+
         data["incident_latitude"] = inc.latitude
         data["incident_longitude"] = inc.longitude
         data["incident_status"] = inc.status
@@ -1823,8 +1996,41 @@ def overdue_acknowledgements(user=Depends(roles(*OPS)), db=Depends(get_db)):
     )
     alerts = hospital_reservation_alerts(db, user, current_time)
     alerts.extend(stale_gps_alerts(db, user, current_time))
-    for kind, query in (("crew", crew), ("hospital", hospital)):
-        if user.role != "admin":
+    ownership_deadline = current_time - timedelta(minutes=config.dispatch_owner_acknowledgement_minutes)
+    active_cases = (
+        Incident.status.not_in(DISPATCH_TERMINAL_STATES),
+        or_(Incident.case_id.is_(None), ~Incident.case_id.startswith("DEMO-")),
+    )
+    unclaimed = select(Incident.id, Incident.case_id, Incident.created_at.label("since"),
+                       func.coalesce(Organization.name, "Intake desk")).outerjoin(Organization).where(
+        *active_cases, Incident.dispatch_owner_id.is_(None), Incident.created_at <= ownership_deadline,
+    )
+    handoff = select(Incident.id, Incident.case_id, Incident.dispatch_transfer_since.label("since"), User.name).join(
+        User, User.id == Incident.dispatch_transfer_id,
+    ).where(*active_cases, Incident.dispatch_transfer_since <= ownership_deadline)
+    # An assigned recipient sees the request immediately in addition to the desk's overdue queue.
+    incoming = select(Incident.id, Incident.case_id, Incident.dispatch_transfer_since.label("since"), User.name).join(
+        User, User.id == Incident.dispatch_owner_id,
+    ).where(*active_cases, Incident.dispatch_transfer_id == user.id, Incident.dispatch_transfer_since > ownership_deadline)
+    unavailable_owner = select(Incident.id, Incident.case_id, Incident.dispatch_owner_since.label("since"), User.name).join(
+        User, User.id == Incident.dispatch_owner_id,
+    ).outerjoin(Membership, Membership.user_id == User.id).where(*active_cases, or_(
+        User.suspended.is_(True), User.verified.is_(False), Membership.id.is_(None),
+        Membership.role_id.not_in(OPS), Membership.organization_id.is_distinct_from(Incident.organization_id),
+    ))
+    police = select(Incident.id, Incident.case_id, PoliceHandoff.created_at.label("since"),
+                    func.coalesce(PoliceHandoff.payload["station"]["name"].as_string(), "Police control room")).join(
+        PoliceHandoff, PoliceHandoff.incident_id == Incident.id,
+    ).where(*active_cases, PoliceHandoff.acknowledgement_id.is_(None), or_(
+        PoliceHandoff.status == "unconfirmed", PoliceHandoff.created_at <= ownership_deadline,
+    ))
+    for kind, query in (
+        ("owner", unclaimed), ("owner_unavailable", unavailable_owner), ("incoming_handoff", incoming),
+        ("handoff", handoff), ("crew", crew), ("hospital", hospital), ("police", police),
+    ):
+        if user.role != "admin" and kind == "owner":
+            query = query.where(or_(Incident.organization_id == user.organization_id, Incident.organization_id.is_(None)))
+        elif user.role != "admin":
             query = query.where(Incident.organization_id == user.organization_id)
         for incident_id, case_id, since, recipient in db.execute(query.order_by("since").limit(25)):
             alerts.append({

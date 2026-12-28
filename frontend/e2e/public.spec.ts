@@ -35,7 +35,7 @@ test("public reporting persists across a page reload", async ({ page }) => {
     .getByLabel("Address or nearby landmark")
     .fill("Browser test fixture location");
   await page.getByRole("button", { name: "Submit emergency report" }).click();
-  await page.locator('a[href^="/track/TRK-"]').click();
+  await page.getByRole("link", { name: "Track My Incident Status", exact: true }).click();
   await expect(page).toHaveURL(/\/track\/TRK-/);
   const url = page.url();
   await expect(page.getByText("Report received", { exact: true })).toBeVisible();

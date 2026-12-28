@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReportPage, Landing, TrackPage } from "./Public";
+import { WomensSafety } from "./WomensSafety";
 import { Login } from "./Auth";
 vi.mock("./Map", () => ({ Map: () => null }));
 function mount(node: React.ReactNode) {
@@ -18,6 +19,54 @@ function mount(node: React.ReactNode) {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe("Public workflows", () => {
+  it("requests and submits GPS only after SOS confirmation", async () => {
+    const request = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ case_id: "TERA-123", tracking_code: "TRK-123" }),
+    });
+    const getCurrentPosition = vi.fn((resolve) => resolve({
+      coords: { latitude: 12.3, longitude: 76.4, accuracy: 15 },
+    }));
+    vi.stubGlobal("fetch", request);
+    vi.stubGlobal("navigator", { geolocation: { getCurrentPosition } });
+    mount(<WomensSafety />);
+    fireEvent.click(screen.getByRole("button", { name: "Start SOS" }));
+    expect(getCurrentPosition).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Yes, send my SOS" }));
+    await screen.findByText(/TERA received your SOS/);
+    expect(getCurrentPosition).toHaveBeenCalledOnce();
+    expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({
+      latitude: 12.3, longitude: 76.4, reporting_for: "self",
+    });
+    expect(screen.getByText(/Police dispatch is unconfirmed/)).toBeInTheDocument();
+  });
+
+  it("falls back to a landmark and retries an unconfirmed SOS with the same payload", async () => {
+    const request = vi.fn()
+      .mockRejectedValueOnce(new Error("Network unavailable"))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ case_id: "TERA-123", tracking_code: "TRK-123" }),
+      });
+    vi.stubGlobal("fetch", request);
+    vi.stubGlobal("navigator", {
+      geolocation: { getCurrentPosition: (_resolve: unknown, reject: () => void) => reject() },
+    });
+    mount(<WomensSafety />);
+    fireEvent.click(screen.getByRole("button", { name: "Start SOS" }));
+    fireEvent.click(screen.getByRole("button", { name: "Yes, send my SOS" }));
+    const landmark = await screen.findByLabelText("Location or nearby landmark");
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.change(landmark, { target: { value: "Main market entrance" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send SOS with landmark" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry SOS" }));
+    await screen.findByText(/TERA received your SOS/);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][1].body).toBe(request.mock.calls[1][1].body);
+    expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({ address: "Main market entrance" });
+  });
+
   it("offers reporting without requiring sign in", () => {
     mount(<Landing />);
     expect(

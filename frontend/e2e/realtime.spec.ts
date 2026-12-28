@@ -23,7 +23,7 @@ test('a new citizen report reaches an already-open operator dashboard through We
     await report.getByLabel('What is happening?').fill('New report for real-time cross-dashboard verification');
     await report.getByLabel('Address or nearby landmark').fill(location);
     await report.getByRole('button', { name: 'Submit emergency report' }).click();
-    await expect(report.locator('a[href^="/track/TRK-"]')).toBeVisible();
+    await expect(report.getByRole('link', { name: 'Track My Incident Status', exact: true })).toBeVisible();
     await expect.poll(() => events.includes('incident.reported')).toBe(true);
     await expect(page.getByRole('row').filter({ hasText: location })).toBeVisible();
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -53,7 +53,7 @@ test('operator sees new reports while WebSocket is down and reconnects afterward
     await report.getByLabel('What is happening?').fill('Synthetic report during a WebSocket interruption');
     await report.getByLabel('Address or nearby landmark').fill(landmark);
     await report.getByRole('button', { name: 'Submit emergency report' }).click();
-    await expect(report.locator('a[href^="/track/TRK-"]')).toBeVisible();
+    await expect(report.getByRole('link', { name: 'Track My Incident Status', exact: true })).toBeVisible();
     await expect(page.getByRole('row').filter({ hasText: landmark })).toBeVisible({ timeout: 12000 });
     await expect(page.getByText('Polling for updates', { exact: true })).toBeVisible();
 

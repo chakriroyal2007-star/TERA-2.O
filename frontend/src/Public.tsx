@@ -85,6 +85,10 @@ export function PublicNav() {
       <div style={{ display: "flex", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
         <Link to="/report">{t("reportEmergency")}</Link>
         <Link to="/track">{t("trackReport")}</Link>
+        <Link to="/awareness">Awareness</Link>
+        <Link to="/game-studio">Game Studio</Link>
+        <Link to="/hazards">Road hazards</Link>
+        <Link to="/safety">Women’s Safety</Link>
         {import.meta.env.VITE_DEMO_MODE === "true" && (<Link
           to="/dbms"
           style={{
@@ -505,9 +509,10 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
   const [meetingLandmark, setMeetingLandmark] = useState("");
   const [meetingGps, setMeetingGps] = useState<GeolocationCoordinates | null>(null);
   const trimmedLandmark = meetingLandmark.trim();
-  const invalidMeetingLocation = !meetingGps && trimmedLandmark.length > 0 && trimmedLandmark.length < 3;
-  const reporterMeetingLocation: ReporterMeetingLocation | undefined = meetingGps || trimmedLandmark.length >= 3
-    ? { landmark: trimmedLandmark, latitude: meetingGps?.latitude ?? null, longitude: meetingGps?.longitude ?? null }
+  const [crewEntrance, setCrewEntrance] = useState("");
+  const invalidMeetingLocation = !crewEntrance && !meetingGps && trimmedLandmark.length > 0 && trimmedLandmark.length < 3;
+  const reporterMeetingLocation: ReporterMeetingLocation | undefined = crewEntrance || meetingGps || trimmedLandmark.length >= 3
+    ? { landmark: trimmedLandmark, latitude: meetingGps?.latitude ?? null, longitude: meetingGps?.longitude ?? null, entrance: crewEntrance || undefined }
     : undefined;
   const [address, setAddress] = useState("");
   const [latitude, setLatitude] = useState("");
@@ -755,7 +760,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               Emergency Report Submitted Successfully
             </h1>
             <p style={{ color: "#94a3b8", fontSize: "1rem", maxWidth: "540px", margin: "0 auto 1.5rem auto" }}>
-              Your report has been saved in the dispatch queue. Submission does not confirm a responder assignment. Call 112 for emergency help.
+              Your report is saved. Open tracking to see the current response status. For immediate emergency assistance in India, <a href="tel:112">call 112</a>.
             </p>
             {submittedIncident.intake_coverage === "outside" && (
               <p role="status">No staffed pilot coverage was found when the report was received. <a href="tel:112">Call 112</a> for immediate help.</p>
@@ -774,7 +779,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               }}
             >
               <div style={{ fontSize: "0.85rem", color: "#94a3b8", marginBottom: "0.25rem" }}>
-                Official Case ID:
+                TERA case ID
               </div>
               <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#38bdf8", letterSpacing: "1px" }}>
                 {submittedIncident.case_id}
@@ -1154,22 +1159,13 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                         defaultValue=""
                         onChange={(event) => {
                           const value = event.target.value;
-                          if (!value) return;
-                          const point = campusAccess.data?.[Number(value)];
-                          if (!point) return;
-                          lastLocationRequest.current += 1;
-                          setGpsCandidate(null);
-                          setPinAccuracy(null);
-                          setAddress(point.name);
-                          form.setValue("address", point.name, { shouldValidate: true });
-                          form.setValue("pickup_access", point.ambulance_entrance);
-                          setLatitude(String(point.latitude));
-                          setLongitude(String(point.longitude));
+                          const point = value ? campusAccess.data?.[Number(value)] : undefined;
+                          setCrewEntrance(point ? `${point.name} · ${point.ambulance_entrance}` : "");
                         }}
                       >
                         <option value="">Choose a pickup point</option>
                         {campusAccess.data.map((point, index) => (
-                          <option key={index} value={index}>{point.name}</option>
+                          <option key={index} value={index}>{point.name} · {point.ambulance_entrance}</option>
                         ))}
                       </select>
                     </label>
@@ -1452,7 +1448,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               <h3>Your report stays traceable.</h3>
               <p>
                 Every submission generates a human-readable case ID and private tracking code.
-                Follow response milestones, download your official coordination PDF, and upload updates.
+                Follow response milestones, download your incident report, and share updates.
               </p>
             </div>
           </div>
@@ -1483,6 +1479,21 @@ const publicMilestones: Record<string, string> = {
   "incident.cancellation_requested": "Cancellation requested",
   "incident.cancellation_accepted": "Dispatch accepted cancellation",
   "incident.cancellation_declined": "Dispatch kept the report open",
+};
+
+const responseStages: Record<string, string> = {
+  received: "Report saved · Awaiting operator review",
+  dispatch_review: "Dispatch is reviewing your report",
+  assigned: "Crew assigned · Awaiting crew acceptance",
+  acknowledged: "Crew accepted the assignment",
+  en_route: "Crew travelling to the scene",
+  on_scene: "Crew arrived at the scene",
+  transporting: "Patient transport underway",
+  handover: "Hospital handover underway",
+  closed: "Incident closed",
+  resolved: "Incident resolved",
+  rejected: "Report closed without an active response",
+  duplicate: "Report marked as duplicate",
 };
 
 type PublicHospitalCoordination = {
@@ -1523,6 +1534,12 @@ export function TrackPage() {
   const [uploading, setUploading] = useState(false);
   const [companionOpen, setCompanionOpen] = useState(false);
   const [locationNote, setLocationNote] = useState("");
+  const [locationEntrance, setLocationEntrance] = useState("");
+  const entrances = useQuery({
+    queryKey: ["campus-access"],
+    queryFn: () => api<{ name: string; ambulance_entrance: string }[]>("/public/campus-access"),
+    enabled: !!code,
+  });
   const [locationFix, setLocationFix] = useState<{ latitude: number; longitude: number } | null>(null);
   const [locationError, setLocationError] = useState("");
   const locationAttempt = useRef<{ key: string; payload: string } | undefined>(undefined);
@@ -1530,6 +1547,7 @@ export function TrackPage() {
     mutationFn: () => {
       const location = {
         landmark: locationNote.trim(),
+        ...(locationEntrance && { entrance: locationEntrance }),
         latitude: locationFix?.latitude ?? null,
         longitude: locationFix?.longitude ?? null,
       };
@@ -1546,6 +1564,8 @@ export function TrackPage() {
       locationAttempt.current = undefined;
       setLocationNote("");
       setLocationFix(null);
+      setLocationEntrance("");
+      void q.refetch();
     },
   });
   const q = useQuery({
@@ -1589,6 +1609,18 @@ export function TrackPage() {
               <code>{code}</code>
             </div>
           )}
+          {q.data?.response_attention === "acknowledgement_overdue" && (
+            <p role="status">An acknowledgement is overdue. For immediate help in India, <a href="tel:112">call 112</a>.</p>
+          )}
+          {q.data?.response_attention === "outside_coverage" && (
+            <p role="status">This report was received outside staffed TERA coverage. <a href="tel:112">Call 112 for immediate help</a>.</p>
+          )}
+          {q.data?.response_stage && responseStages[q.data.response_stage] && (
+            <p role="status">{q.isError && "Last confirmed status · "}{responseStages[q.data.response_stage]}</p>
+          )}
+          {code && (!q.data || !["closed", "resolved", "rejected", "duplicate"].includes(q.data.status)) && (
+            <p>For immediate emergency assistance in India, <a href="tel:112">call 112</a>.</p>
+          )}
         </Panel>
 
         <ErrorBox error={q.error} />
@@ -1599,7 +1631,7 @@ export function TrackPage() {
 
         {q.data && !q.isError && (
           <>
-            {code && <TrackingShareControls key={code} code={code} />}
+            {code && <TrackingShareControls key={code} code={code} caseId={q.data.case_id} />}
             <HospitalCoordination coordination={q.data.hospital_coordination} />
             {!!q.data.tracking_updates?.length && (
               <Panel title="Updates from dispatch">
@@ -1933,18 +1965,43 @@ export function TrackPage() {
                   />
                 </Panel>
                 <Panel title="Confirm where the crew should meet you">
+                  {q.data.response_locations && (
+                    <dl>
+                      <dt>Where help is needed</dt>
+                      <dd>{q.data.incident_location
+                        ? `${q.data.incident_location.latitude.toFixed(5)}, ${q.data.incident_location.longitude.toFixed(5)}`
+                        : "No incident pin available"}</dd>
+                      <dt>Caller location shared with dispatch</dt>
+                      <dd>{q.data.response_locations.caller_gps_received
+                        ? "Dispatch received a separate GPS position"
+                        : q.data.response_locations.landmark_received ? "Dispatch received a landmark" : "No separate caller location shared"}</dd>
+                      <dt>Crew entrance</dt>
+                      <dd>{q.data.response_locations.crew_entrance || "No verified entrance selected"}</dd>
+                    </dl>
+                  )}
                   <p>Share a separate meeting point with the dispatch team. The incident pin stays in place.</p>
                   <form
                     className="data-form"
                     onSubmit={(event) => {
                       event.preventDefault();
-                      if (!locationUpdate.isPending && (locationFix || locationNote.trim().length >= 3)) locationUpdate.mutate();
+                      if (!locationUpdate.isPending && (locationFix || locationEntrance || locationNote.trim().length >= 3)) locationUpdate.mutate();
                     }}
                   >
                     <label>
                       Landmark or entrance
                       <input disabled={locationUpdate.isPending} maxLength={240} value={locationNote} onChange={(event) => setLocationNote(event.target.value)} />
                     </label>
+                    {!!entrances.data?.length && (
+                      <label>Verified crew entrance
+                        <select disabled={locationUpdate.isPending} value={locationEntrance} onChange={(event) => setLocationEntrance(event.target.value)}>
+                          <option value="">Choose an entrance</option>
+                          {entrances.data.map((point) => {
+                            const entrance = `${point.name} · ${point.ambulance_entrance}`;
+                            return <option key={entrance} value={entrance}>{entrance}</option>;
+                          })}
+                        </select>
+                      </label>
+                    )}
                     {navigator.geolocation && (
                       <button
                         type="button"
@@ -1970,7 +2027,7 @@ export function TrackPage() {
                     )}
                     <ErrorBox error={locationError || locationUpdate.error} />
                     {locationUpdate.isSuccess && <p role="status">Location update sent for dispatch review.</p>}
-                    <button className="primary" disabled={locationUpdate.isPending || (!locationFix && locationNote.trim().length < 3)}>
+                    <button className="primary" disabled={locationUpdate.isPending || (!locationFix && !locationEntrance && locationNote.trim().length < 3)}>
                       Send location update
                     </button>
                   </form>

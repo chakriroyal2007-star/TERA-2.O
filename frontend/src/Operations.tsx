@@ -1,4 +1,5 @@
 import { PoliceHandoff } from "./PoliceHandoff";
+import { DispatchOwnershipPanel } from "./DispatchOwnership";
 import { DispatchTrackingUpdates } from "./DispatchTrackingUpdates";
 import { reportingForLabels } from "./components/ReportingForField";
 import { TranscriptHistory } from "./components/voice/TranscriptHistory";
@@ -1096,7 +1097,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
 interface AcknowledgementAlert {
   incident_id: string;
   case_id: string;
-  kind: "crew" | "hospital" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
+  kind: "owner" | "owner_unavailable" | "incoming_handoff" | "handoff" | "crew" | "hospital" | "police" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
   mission_id?: string;
   referral_id?: string;
   patient_name?: string | null;
@@ -1122,8 +1123,13 @@ function AcknowledgementAlerts() {
             <Link to={"/app/incidents/" + alert.incident_id}>{alert.case_id}</Link>
             {" · "}{alert.recipient}{alert.patient_name && ` · ${alert.patient_name}`}
             {" · "}{{
+              owner: "Case ownership overdue · backup desk follow-up",
+              owner_unavailable: "Case owner unavailable",
+              incoming_handoff: "Handoff awaiting your acceptance",
+              handoff: "Handoff acceptance overdue",
               crew: "Crew confirmation overdue",
               hospital: "Hospital decision overdue",
+              police: "Police acknowledgement pending · verify by phone if needed",
               reservation_expired: "Bed reservation deadline passed",
               reservation_cancelled: "Bed reservation released",
               gps_delayed: "Ambulance GPS delayed",
@@ -2091,6 +2097,7 @@ export function IncidentDetail({ user }: { user: User }) {
           {i.reporter_meeting_location && (
             <Panel title="Reporter meeting point">
               <p>Suggested by the reporter for dispatch review.</p>
+              {i.reporter_meeting_location.entrance && <p>Crew entrance {i.reporter_meeting_location.entrance} · <a href={`https://www.google.com/maps/search/?api=1&query=${i.reporter_meeting_location.entrance_latitude},${i.reporter_meeting_location.entrance_longitude}`} target="_blank" rel="noreferrer">Open entrance pin</a></p>}
               {i.reporter_meeting_location.landmark && <p>{i.reporter_meeting_location.landmark}</p>}
               {i.reporter_meeting_location.latitude != null && i.reporter_meeting_location.longitude != null && (
                 <p>GPS {i.reporter_meeting_location.latitude.toFixed(6)}, {i.reporter_meeting_location.longitude.toFixed(6)}</p>
@@ -2116,6 +2123,7 @@ export function IncidentDetail({ user }: { user: User }) {
                       </small>
                       {e.payload.note && <p>{e.payload.note}</p>}
                       {e.payload.reason && <p>{e.payload.reason}</p>}
+                      {e.kind === "dispatch.ownership_fallback_logged" && e.payload.channel && <small>{label(e.payload.channel)}</small>}
                     </div>
                   </li>
                 );
@@ -2126,6 +2134,7 @@ export function IncidentDetail({ user }: { user: User }) {
         <div>
           {ops && (
             <>
+              <DispatchOwnershipPanel incident={i} user={user} />
               <PoliceHandoff incidentId={i.id} />
               <Panel title="Coordinate response">
                 {[...(i.events ?? [])].reverse().find((event) => event.kind.startsWith("incident.cancellation_"))?.kind === "incident.cancellation_requested" && (
@@ -2147,27 +2156,6 @@ export function IncidentDetail({ user }: { user: User }) {
                 )}
                 {["reported", "submitted", "pending_verification"].includes(i.status) && (
                   <div style={{ marginBottom: "1rem" }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      style={{
-                        width: "100%",
-                        marginBottom: "0.75rem",
-                        padding: "0.6rem",
-                        display: "flex",
-                        justifyContent: "center",
-                        alignItems: "center",
-                        gap: "0.5rem",
-                        fontWeight: 600,
-                      }}
-                      onClick={async () => {
-                        await api(`/incidents/${id}/acknowledge`, "POST");
-                        queryClient.invalidateQueries({ queryKey: ["incident", id] });
-                        queryClient.invalidateQueries({ queryKey: ["incidents"] });
-                      }}
-                    >
-                      ✓ Acknowledge Report (Separate from Dispatch)
-                    </button>
                     <DataForm
                       path={base + "/verify"}
                       submit="Verify incident"
@@ -2848,6 +2836,11 @@ export function Missions({ user }: { user: User }) {
                     <div style={{ fontSize: "0.8rem", color: "#b91c1c", background: "#fef2f2", padding: "4px 8px", borderRadius: "4px" }}>
                       ⚠️ Hazards: {m.immediate_hazards}
                     </div>
+                  )}
+                  {m.crew_entrance_nav_url && (
+                    <a href={m.crew_entrance_nav_url} target="_blank" rel="noreferrer" className="nav-direction-btn">
+                      <Navigation2 size={16} /> Route to {m.crew_entrance}
+                    </a>
                   )}
                   {m.incident_nav_url ? (
                     <a
