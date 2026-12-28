@@ -256,7 +256,7 @@ def test_vercel_uses_integrated_postgres_with_the_psycopg_driver(monkeypatch):
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://postgres:local@postgres:5432/tera")
-    monkeypatch.setenv("POSTGRES_URL", "postgres://postgres.tera:placeholder@aws-test.pooler.supabase.com:6543/postgres?pgbouncer=true&connect_timeout=8")
+    monkeypatch.setenv("POSTGRES_URL", "postgres://postgres.tera:placeholder@aws-test.pooler.supabase.com:6543/postgres?pgbouncer=true&supa=provider-routing&connect_timeout=8")
     settings.cache_clear()
     try:
         assert settings().database_url == (

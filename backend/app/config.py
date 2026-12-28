@@ -123,7 +123,7 @@ def settings():
         if parsed.scheme in ("postgres", "postgresql", "postgresql+psycopg"):
             # Marketplace connection strings can include parameters for JavaScript drivers.
             query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-            for key in ("pgbouncer", "connection_limit", "pool_timeout", "workaround"):
+            for key in ("pgbouncer", "connection_limit", "pool_timeout", "workaround", "supa"):
                 query.pop(key, None)
             query.setdefault("sslmode", "require")
             s.database_url = urlunsplit(parsed._replace(scheme="postgresql+psycopg", query=urlencode(query)))
