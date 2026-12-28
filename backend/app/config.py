@@ -1,5 +1,6 @@
 import os
 from functools import lru_cache
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from pydantic import BaseModel, EmailStr, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -115,8 +116,17 @@ class Settings(BaseSettings):
 def settings():
     s = Settings()
     if os.getenv("VERCEL"):
-        if "@postgres" in s.database_url or "localhost" in s.database_url:
-            s.database_url = "sqlite:////tmp/tera.db"
+        configured = urlsplit(s.database_url)
+        if configured.scheme == "sqlite" or configured.hostname in ("postgres", "localhost", "127.0.0.1", "::1"):
+            s.database_url = os.environ.get("POSTGRES_URL") or "sqlite:////tmp/tera.db"
+        parsed = urlsplit(s.database_url)
+        if parsed.scheme in ("postgres", "postgresql", "postgresql+psycopg"):
+            # Marketplace connection strings can include parameters for JavaScript drivers.
+            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            for key in ("pgbouncer", "connection_limit", "pool_timeout", "workaround"):
+                query.pop(key, None)
+            query.setdefault("sslmode", "require")
+            s.database_url = urlunsplit(parsed._replace(scheme="postgresql+psycopg", query=urlencode(query)))
         if not s.public_url or "localhost" in s.public_url:
             s.public_url = "https://tera-2-0.vercel.app"
     if len(s.secret_key) < 32:

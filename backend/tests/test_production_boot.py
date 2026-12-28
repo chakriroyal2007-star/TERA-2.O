@@ -250,3 +250,17 @@ def test_backup_health_reports_current_overdue_and_failed_states(tmp_path, monke
     failed = health()
     assert failed["status"] == "last_attempt_failed"
     assert failed["last_success_at"]
+
+
+def test_vercel_uses_integrated_postgres_with_the_psycopg_driver(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://postgres:local@postgres:5432/tera")
+    monkeypatch.setenv("POSTGRES_URL", "postgres://postgres.tera:placeholder@aws-test.pooler.supabase.com:6543/postgres?pgbouncer=true&connect_timeout=8")
+    settings.cache_clear()
+    try:
+        assert settings().database_url == (
+            "postgresql+psycopg://postgres.tera:placeholder@aws-test.pooler.supabase.com:6543/postgres?connect_timeout=8&sslmode=require"
+        )
+    finally:
+        settings.cache_clear()
