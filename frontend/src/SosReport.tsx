@@ -5,7 +5,7 @@ import { requestId, submitEmergencyReport, type ReportingFor } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { ReportingForField } from "./components/ReportingForField";
 import { PublicNav } from "./Public";
-import { acceptsPublicReports, IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { acceptsPublicReports, IntakeNotice, usePublicIntake } from "./PublicIntake";
 
 export function SosReport() {
   const intake = usePublicIntake();
@@ -91,7 +91,6 @@ export function SosReport() {
               <Link to={"/track/" + encodeURIComponent(submission.data.tracking_code)}>Track this report</Link>
             </>
           ) : (
-            <IntakeFields open={intakeOpen}>
             <form className="data-form" onSubmit={(event) => {
               event.preventDefault();
               if (intakeOpen && !submission.isPending && address.trim().length >= 3 && description.trim().length >= 10) {
@@ -122,7 +121,7 @@ export function SosReport() {
               {reportingFor !== "elsewhere" && (
                 <div>
                   <button type="button" className="secondary"
-                    disabled={locating || submission.isPending} onClick={findPosition}>
+                    disabled={!intakeOpen || locating || submission.isPending} onClick={findPosition}>
                     {locating ? "Finding your GPS position…" : "Find my GPS position"}
                   </button>
                   {fix && (
@@ -136,12 +135,12 @@ export function SosReport() {
               )}
               <ErrorBox error={submission.error} />
               {submission.isError && <p role="status">Delivery is unconfirmed. You can retry this report.</p>}
-              <button className="primary" disabled={submission.isPending || address.trim().length < 3 || description.trim().length < 10}>
+              {!intakeOpen && <p>You can edit this draft. Sending requires TERA intake to be available.</p>}
+              <button className="primary" disabled={!intakeOpen || submission.isPending || address.trim().length < 3 || description.trim().length < 10}>
                 {submission.isPending ? "Sending SOS…" : "Send SOS report"}
               </button>
               <Link to="/report/manual">Open the full report form</Link>
             </form>
-            </IntakeFields>
           )}
         </Panel>
       </main>

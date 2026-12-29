@@ -24,27 +24,36 @@ test("landing and reporting are accessible on desktop and mobile", async ({
   ).toBe(true);
 });
 
-test("preview keeps reporting, voice and SOS forms closed and offers 112 and tracking", async ({ page }) => {
+test("preview allows manual and Quick SOS drafts while intake is closed", async ({ page }) => {
   await page.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "preview" } }));
-  for (const path of ["/report", "/report/manual", "/report/voice", "/report/sos"]) {
+  for (const path of ["/report", "/report/manual", "/report/sos"]) {
     await page.goto(path);
     await expect(page.getByText("TERA is in preview. New emergency reports are closed.", { exact: false })).toBeVisible();
-    await expect(page.getByRole("link", { name: "call 112" })).toHaveAttribute("href", "tel:112");
-    await expect(page.getByRole("link", { name: "Track an existing report" })).toHaveAttribute("href", "/track");
-    await expect(page.getByRole("button", { name: /submit emergency report|start recording|send sos report/i })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "call 112" }).first()).toHaveAttribute("href", "tel:112");
+    const quick = path === "/report/sos";
+    const description = page.getByLabel(quick ? "What happened?" : "What is happening?");
+    const address = page.getByLabel(quick ? "Emergency address or landmark" : "Address or nearby landmark");
+    await description.fill("Example incident for testing");
+    await address.fill("Training Road junction");
+    await expect(description).toHaveValue("Example incident for testing");
+    await expect(address).toHaveValue("Training Road junction");
+    await expect(page.getByRole("button", { name: quick ? "Send SOS report" : "Submit emergency report" })).toBeDisabled();
   }
+  await page.goto("/report/voice");
+  await expect(page.getByRole("button", { name: "Start Recording" })).toBeDisabled();
   await page.goto("/safety");
-  await expect(page.getByText("TERA is in preview. New emergency reports are closed.", { exact: false })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Start SOS" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Start SOS" })).toBeDisabled();
   await expect(page.getByRole("link", { name: /Open safety check-ins/i })).toBeVisible();
 });
 
-test("a failed availability check exposes call and tracking access without opening intake", async ({ page }) => {
+test("a failed availability check leaves the manual draft editable", async ({ page }) => {
   await page.route("**/api/v1/public/intake-status", route => route.abort());
   await page.goto("/report");
   await expect(page.getByText("TERA cannot confirm that it can receive new emergency reports.", { exact: false })).toBeVisible();
-  await expect(page.getByRole("link", { name: "call 112" })).toHaveAttribute("href", "tel:112");
-  await expect(page.getByRole("button", { name: "Submit emergency report" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "call 112" }).first()).toHaveAttribute("href", "tel:112");
+  await page.getByLabel("What is happening?").fill("Example incident for testing");
+  await expect(page.getByLabel("What is happening?")).toHaveValue("Example incident for testing");
+  await expect(page.getByRole("button", { name: "Submit emergency report" })).toBeDisabled();
 });
 test("public reporting persists across a page reload", async ({ page }) => {
   test.skip(

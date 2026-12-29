@@ -1039,7 +1039,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               </div>
             }
           >
-            <IntakeFields open={intakeOpen}>
+            <IntakeFields open={intakeOpen || reportMode === "text"}>
             <div className="data-form">
               <ReportingForField value={reportingFor} onChange={changeReportingFor} />
               {reportingFor === "elsewhere" && <p>Enter the emergency address or place its pin on the map.</p>}
@@ -1094,6 +1094,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                   <button
                     type="button"
                     onClick={() => setReportMode("voice")}
+                    disabled={!intakeOpen}
                     style={{
                       background: "#0284c7",
                       color: "#fff",
@@ -1312,7 +1313,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                       <input
                         type="file"
                         multiple
-                        disabled={evidenceBusy || m.isPending}
+                        disabled={!intakeOpen || evidenceBusy || m.isPending}
                         accept="image/jpeg,image/png,image/webp,audio/wav,audio/webm"
                         style={{ display: "none" }}
                         onChange={(e) => handleEvidenceUpload(e.target.files)}
@@ -1331,7 +1332,8 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
 
                 <p><a href="#reporter-meeting-point">Add a separate crew meeting point (optional)</a></p>
                 {invalidMeetingLocation && <p role="alert">Enter at least three characters for the meeting landmark, or clear it.</p>}
-                <button className="primary" disabled={m.isPending || evidenceBusy || invalidMeetingLocation} style={{ marginTop: "1rem" }}>
+                {!intakeOpen && <p>You can edit this draft. Sending requires TERA intake to be available.</p>}
+                <button className="primary" disabled={!intakeOpen || m.isPending || evidenceBusy || invalidMeetingLocation} style={{ marginTop: "1rem" }}>
                   {m.isPending ? "Submitting report…" : "Submit emergency report"}
                   <ArrowUpRight size={18} />
                 </button>

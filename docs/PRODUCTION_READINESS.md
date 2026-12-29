@@ -2,7 +2,7 @@
 
 ## Public preview and path to a staffed pilot
 
-TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. The report-only mode saves reports without dispatching responders. Keep intake closed while storage, Redis, or the database is unavailable. The original manual, voice and SOS forms remain visible, and a closed or failed check of `GET /api/v1/public/intake-status` disables report controls and displays the emergency number.
+TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. The report-only mode saves reports without dispatching responders. Keep intake closed while storage, Redis, or the database is unavailable. The manual and Quick SOS forms allow drafting while intake is closed or its status cannot be confirmed. Submissions, voice recording and evidence uploads require an available intake status from `GET /api/v1/public/intake-status`. The pages display the emergency number.
 
 | Readiness gap | Deployment acceptance |
 | --- | --- |
