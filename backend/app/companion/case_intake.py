@@ -4,6 +4,7 @@ import asyncio
 import re
 
 from app.speech.intelligence import extract_context, extract_locally
+from .breathing import FOLLOW_UP, breathing_reply
 
 
 # The responses are administrative text, independent of clinical translations.
@@ -75,10 +76,24 @@ async def assess_case(incident, language, state, history, update=None):
     if (update is not None or "guidance_topic" not in state) and no_emergency(turn) and (
         turn.lower() not in {"nothing", "no nothing"} or facts.get("category") in (None, "other")
     ):
+        state.pop("breathing_check", None)
         state.update(mode="learning", guidance_topic="general", patient_group="unknown", pending=None,
+                     awaiting_age=False, breathing_resolved=True,
                      facts={"category": incident.category, "location": None, "assistance_needed": None, "hazards": None})
         return state, acknowledged, ""
     topic = match_topic(turn) if update is not None or new_state else "general"
+    follows_up = update is not None and bool(FOLLOW_UP.search(turn))
+    if topic in {"general", "cpr", "unconscious"}:
+        reply = breathing_reply(
+            state, language, turn, history,
+            follows_up=follows_up, opening=update is None,
+        )
+        if reply:
+            state.setdefault("facts", {
+                "category": incident.category, "location": incident.address or None,
+                "assistance_needed": incident.casualties_count, "hazards": incident.immediate_hazards,
+            })
+            return state, *reply
     group = next((group for group, pattern in PATIENT_GROUPS.items() if re.search(pattern, turn, re.IGNORECASE)), "unknown")
     previous_topic = state.get("guidance_topic", "general")
     age_answer = (
@@ -92,13 +107,13 @@ async def assess_case(incident, language, state, history, update=None):
             group = state.get("patient_group", "unknown")
         state.update(guidance_topic=topic, patient_group=group)
         state["awaiting_age"] = topic in ("cpr", "choking") and group == "unknown"
-    is_question = update is not None and (
+    is_question = follows_up or update is not None and (
         re.search(r"[?？]|कैसे|क्या करूँ|ఎలా|ఏం చేయాలి|எப்படி|என்ன செய்ய|ಹೇಗೆ|ಏನು ಮಾಡ|എങ്ങനെ|എന്ത് ചെയ്യ", turn)
         or re.match(r"how |show |what |can i |should i ", turn, re.IGNORECASE)
     )
     if update is None and state.get("mode") == "learning":
         return state, acknowledged, ask_age if state.get("awaiting_age") else ""
-    if is_question and topic == "general" and re.search(r"what (?:should|can|do) (?:i|we) do|what now|next step", turn, re.IGNORECASE):
+    if is_question and topic == "general" and follows_up:
         topic = previous_topic
         if topic == "general" and facts.get("category") in {"road_collision", "fire"}:
             topic = facts["category"]

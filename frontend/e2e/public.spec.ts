@@ -126,4 +126,13 @@ test("companion accepts a no-incident report and follows training questions", as
   await expect(companion.getByText("आपके सवाल की जानकारी बगल के पैनल में है।")).toBeVisible();
   await expect(panel.getByRole("heading", { name: "How to use a fire extinguisher" })).toBeVisible();
   await expect(panel.getByText("Audio in English")).toBeVisible();
+  await companion.getByLabel("Companion language").selectOption("en");
+  await ask("they were unable to breath");
+  await expect(companion.getByText("Are they awake and responding to you right now?")).toBeVisible();
+  await ask("what to do");
+  await expect(companion.getByText(/call 112 in India immediately/i).last()).toBeVisible();
+  await ask("no how to identify");
+  await expect(companion.getByText(/occasional gasps are abnormal/i).first()).toBeVisible();
+  await ask("no");
+  await expect(companion.getByText("Are they breathing normally, only gasping, or taking no breaths?")).toBeVisible();
 });

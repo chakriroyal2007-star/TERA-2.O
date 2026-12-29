@@ -133,3 +133,30 @@ def test_nothing_in_an_active_report_does_not_clear_the_case(client):
     }).json()
     assert result["incident"]["category"] == "road_collision"
     assert result["guidance"]["topic"] == "road_collision"
+
+
+
+def test_breathing_conversation_answers_short_followups_and_remembers_answers(client):
+    _, code = report(client, category="other", description="Nothing happened.")
+    start = "/api/v1/companion/start"
+    opened = client.post(start, json={"tracking_code": code}).json()
+
+    def send(message):
+        response = client.post("/api/v1/companion/chat", json={
+            "session_id": opened["session_id"], "message": message,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    reported = send("they were unable to breath")
+    assert "call 112" in reported["message"]
+    assert "responding to you" in reported["follow_up_question"]
+    assert reported["video"] is None
+    assert "call 112" in send("what to do")["message"]
+    assert "Occasional gasps" in send("no how to identify")["message"]
+    assert "only gasping" in send("no")["follow_up_question"]
+    reopened = client.post(start, json={"tracking_code": code}).json()
+    assert "only gasping" in reopened["follow_up_question"]
+    assert "start CPR" in send("only gasping")["message"]
+    assert send("they are breathing normally now")["follow_up_question"] == ""
+    assert client.post(start, json={"tracking_code": code}).json()["guidance"]["topic"] == "general"

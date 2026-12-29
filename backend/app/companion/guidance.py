@@ -7,6 +7,7 @@ RCUK = 'https://www.resus.org.uk/professional-library/2025-resuscitation-guideli
 BRC = 'https://www.redcross.org.uk/first-aid/learn-first-aid/'
 CALL = 'Call 112 for emergency help in India now. Follow the dispatcher’s instructions; do not wait for a video or this report.'
 GUIDANCE = {
+ 'breathing': ('Recognizing abnormal breathing', ['Tell the dispatcher whether the person responds and describe their breathing. Occasional gasps are abnormal.'], 'https://www.resus.org.uk/professional-library/2025-resuscitation-guidelines/adult-basic-life-support-guidelines', None),
  'general': ('Immediate safety', ['Check scene safety before approaching.', 'Tell the dispatcher the location and whether anyone is unresponsive or breathing abnormally.'], RCUK, None),
  'cpr': ('Unresponsive and not breathing normally', ['Call on speakerphone and start CPR as directed by the dispatcher.', 'Ask someone to bring an AED and follow its prompts.'], RCUK, 'gDmy0of0XAk'),
  'choking': ('Choking', ['If the person can cough effectively, encourage coughing.', 'If they cannot cough, speak or breathe, get immediate dispatcher guidance. State their age. Do not perform blind finger sweeps.'], RCUK, None),
