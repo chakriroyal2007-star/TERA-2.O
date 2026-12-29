@@ -38,8 +38,14 @@ def get_s3():
             endpoint_url=s.s3_endpoint,
             aws_access_key_id=s.s3_access_key,
             aws_secret_access_key=s.s3_secret_key,
-            region_name="us-east-1",
-            config=Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 0}),
+            aws_session_token=s.s3_session_token or None,
+            region_name=s.s3_region,
+            config=Config(
+                connect_timeout=2,
+                read_timeout=5,
+                retries={"max_attempts": 0},
+                s3={"addressing_style": "path"} if s.s3_session_token else None,
+            ),
         )
     except Exception:
         return None

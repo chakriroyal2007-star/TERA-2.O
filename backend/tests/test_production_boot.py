@@ -287,6 +287,26 @@ def test_readiness_checks_configured_private_bucket(client, monkeypatch):
     assert response.json()["checks"]["object_storage"] == "down"
 
 
+def test_private_storage_passes_regional_session_credentials(monkeypatch):
+    from app.speech import storage
+
+    config = settings()
+    monkeypatch.setattr(config, "s3_endpoint", "https://bucket.invalid/storage/v1/s3")
+    monkeypatch.setattr(config, "s3_region", "ap-south-1")
+    monkeypatch.setattr(config, "s3_session_token", "test-session-token")
+    marker = object()
+
+    def make_client(service, **kwargs):
+        assert service == "s3"
+        assert kwargs["aws_session_token"] == "test-session-token"
+        assert kwargs["region_name"] == "ap-south-1"
+        assert kwargs["config"].s3 == {"addressing_style": "path"}
+        return marker
+
+    monkeypatch.setattr(storage.boto3, "client", make_client)
+    assert storage.get_s3() is marker
+
+
 def test_backup_health_reports_current_overdue_and_failed_states(tmp_path, monkeypatch, authenticated):
     from datetime import timedelta
     from app.models import now

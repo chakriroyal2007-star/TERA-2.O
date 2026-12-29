@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     s3_endpoint: str = ""
     s3_access_key: str = "tera-local"
     s3_secret_key: str = "tera-local-storage-secret"
+    s3_session_token: str = ""
+    s3_region: str = "us-east-1"
     s3_bucket: str = "tera-evidence"
     mfa_required_privileged: bool = False
     testing: bool = False
