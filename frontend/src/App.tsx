@@ -41,7 +41,7 @@ import {
 } from "lucide-react";
 import { api, ApiError, User, queryClient, label } from "./api";
 import { Landing, ReportPage, TrackPage, Brand, PublicNav } from "./Public";
-import { IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { IntakeNotice, PracticeReport, usePublicIntake } from "./PublicIntake";
 import { Login, GoogleOnboarding } from "./Auth";
 import { Empty, ErrorBox, Loading } from "./components";
 
@@ -432,6 +432,7 @@ export function PublicDbmsPage() {
 }
 
 function EmergencyReportAccess({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
   const state = usePublicIntake();
   const [hasOpened, setHasOpened] = useState(false);
 
@@ -447,6 +448,7 @@ function EmergencyReportAccess({ children }: { children: ReactNode }) {
         {!hasOpened && <h1>Emergency reporting</h1>}
         <IntakeNotice state={state} />
         {!hasOpened && <Link to="/track">Track an existing report</Link>}
+        {!hasOpened && state !== "checking" && <PracticeReport key={pathname} />}
       </section>}
       {(hasOpened || open) && <fieldset disabled={!open} style={{ border: 0, margin: 0, padding: 0, minInlineSize: 0 }}>{children}</fieldset>}
     </>

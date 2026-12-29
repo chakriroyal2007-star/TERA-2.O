@@ -102,7 +102,10 @@ export function WomensSafety() {
                   <Link to={`/track/${encodeURIComponent(submission.data.tracking_code)}`}>Track case or attach photo or audio evidence</Link>
                 </>
               ) : intake !== "open" && !submission.isPending ? (
-                <IntakeNotice state={intake} />
+                <>
+                  <IntakeNotice state={intake} />
+                  {intake !== "checking" && <Link to="/report/sos">Try a practice SOS</Link>}
+                </>
               ) : submission.isError && lastLocation ? (
                 <>
                   <p role="alert">TERA receipt is unconfirmed. Call 112 for immediate help or retry sending your SOS.</p>

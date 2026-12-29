@@ -252,7 +252,7 @@ export function Landing() {
             </p>
             <div className="hero-actions">
               <Link className="primary bright" to="/report">
-                {intake === "open" ? "Start Emergency Report" : "Check emergency reporting"} <ArrowUpRight size={19} />
+                {intake === "open" ? "Start Emergency Report" : "Practice reporting"} <ArrowUpRight size={19} />
               </Link>
               <a className="secondary" href="tel:112">Call 112</a>
               <Link className="text-link" to="/report/sos">Quick SOS</Link>
