@@ -1,5 +1,5 @@
 import pytest
-from app.config import settings
+from app.config import ConfigurationError, settings
 
 
 def test_production_refuses_placeholder_secret_key(monkeypatch):
@@ -305,6 +305,19 @@ def test_private_storage_passes_regional_session_credentials(monkeypatch):
 
     monkeypatch.setattr(storage.boto3, "client", make_client)
     assert storage.get_s3() is marker
+
+
+def test_hosted_workflow_demo_cannot_use_the_live_project(monkeypatch):
+    from app.config import ConfigurationError
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "tera-2-0.vercel.app")
+    monkeypatch.setenv("VERCEL_URL", "tera-2-release.vercel.app")
+    monkeypatch.setenv("HOSTED_WORKFLOW_DEMO", "true")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres.demo:secret@aws-1-ap-south-1.pooler.supabase.com/postgres")
+    with pytest.raises(ConfigurationError, match="own protected project"):
+        settings.__wrapped__()
 
 
 def test_backup_health_reports_current_overdue_and_failed_states(tmp_path, monkeypatch, authenticated):

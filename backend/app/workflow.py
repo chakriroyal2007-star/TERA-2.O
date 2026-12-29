@@ -2665,10 +2665,11 @@ def assess_intake_coverage(db, latitude: float | None, longitude: float | None, 
 def public_submission_coverage(db, latitude, longitude, category):
     from .public_intake import require_public_intake
 
-    if require_public_intake(db) == "report_only":
+    intake = require_public_intake(db)
+    if intake == "report_only":
         return "outside"
     coverage = assess_intake_coverage(db, latitude, longitude, category)
-    if uses_public_intake_gate() and coverage == "outside":
+    if intake != "workflow_demo" and uses_public_intake_gate() and coverage == "outside":
         raise HTTPException(409, "TERA has no confirmed staffed coverage for this location and emergency type. Call 112 for immediate help in India.")
     return coverage
 

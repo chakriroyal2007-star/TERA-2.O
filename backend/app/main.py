@@ -174,12 +174,15 @@ def readiness_status():
         logger.warning("Readiness database check failed: %s", type(exc).__name__)
         checks["database"] = "down"
 
-    try:
-        if not redis.ping():
+    if settings().hosted_workflow_demo:
+        checks["redis"] = "disabled"
+    else:
+        try:
+            if not redis.ping():
+                checks["redis"] = "in-memory-fallback"
+        except Exception as exc:
+            logger.warning("Readiness Redis check failed: %s", type(exc).__name__)
             checks["redis"] = "in-memory-fallback"
-    except Exception as exc:
-        logger.warning("Readiness Redis check failed: %s", type(exc).__name__)
-        checks["redis"] = "in-memory-fallback"
 
     if media_storage_is_ephemeral():
         checks["storage"] = "persistent-storage-required"

@@ -16,6 +16,8 @@ On the intended HTTPS platform, first verify `GET /api/v1/ready` and the admin S
 
 An approved dispatch pilot must deliberately set `PUBLIC_EMERGENCY_INTAKE_ENABLED=true` and `PILOT_DISPATCH_ENFORCED=true`. Pilot intake opens with a current reservation-worker heartbeat and an approved, staffed service area with a checked-in operator. Hosted preview deployments stay closed, and a closed intake still allows retrying an already saved receipt. Verify both an accepted report inside coverage and a declined report with a confirmed pin outside coverage.
 
+The hosted workflow demo uses the separate `tera-workflow-demo` Vercel project with authentication on all URLs, its own Supabase database and private evidence bucket, and synthetic accounts. Demo intake runs only with the dedicated project and database settings. It exercises the manual report, dispatch, transport, handover and closure workflow with fictional cases. Hosted demo requests use polling and database-backed case state. Real dispatch, outbound alerts, server-side speech transcription and shared Redis are disabled in this environment.
+
 ## December 29 emergency workflow audit
 
 **Decision: keep TERA in preview.** The primary public site served the landing and report pages over HTTPS. Its API health and readiness probes each timed out on a 24-second retry, even though the speech status endpoint responded. The older documented hostname returned HTML for API paths. These were read-only checks. The emergency drills ran against disposable local PostgreSQL and Redis with synthetic staff, facilities and patient information.

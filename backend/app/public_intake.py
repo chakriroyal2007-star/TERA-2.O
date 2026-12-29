@@ -17,6 +17,10 @@ router = APIRouter(tags=["Public emergency reporting"])
 
 def public_intake_state(db: Session):
     config = settings()
+    if config.hosted_workflow_demo:
+        from .main import readiness_status
+
+        return "workflow_demo" if readiness_status()["status"] == "ready" else "unavailable"
     if not uses_public_intake_gate():
         return "open"
     if (not is_production_intake_environment() or not config.public_emergency_intake_enabled
@@ -37,7 +41,7 @@ def public_intake_state(db: Session):
 
 def require_public_intake(db: Annotated[Session, Depends(get_db)]):
     state = public_intake_state(db)
-    if state not in ("open", "report_only"):
+    if state not in ("open", "report_only", "workflow_demo"):
         raise HTTPException(503, "TERA is not accepting new emergency reports. Call 112 for immediate help in India.")
     return state
 

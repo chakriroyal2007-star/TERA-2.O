@@ -432,6 +432,12 @@ export function PublicDbmsPage() {
 
 export function App() {
   return (
+    <>
+    {import.meta.env.VITE_HOSTED_WORKFLOW_DEMO === "true" && (
+      <aside aria-label="Demo environment" style={{ background: "#fff4da", color: "#432e0b", textAlign: "center", padding: "8px 12px" }}>
+        Workflow demo. Use fictional reports. No emergency services are contacted. <a href="tel:112">Call 112</a> for immediate help in India.
+      </aside>
+    )}
     <Routes>
       <Route path="/" element={<Landing />} />
       <Route path="/report" element={<ReportPage />} />
@@ -461,5 +467,6 @@ export function App() {
       <Route path="/app/*" element={<Shell />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </>
   );
 }

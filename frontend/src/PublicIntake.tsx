@@ -2,10 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { api } from "./api";
 
-type IntakeState = "open" | "report_only" | "preview" | "unstaffed" | "unavailable";
+type IntakeState = "open" | "report_only" | "workflow_demo" | "preview" | "unstaffed" | "unavailable";
 
 export function acceptsPublicReports(state: IntakeState | "checking") {
-  return state === "open" || state === "report_only";
+  return state === "open" || state === "report_only" || state === "workflow_demo";
 }
 
 export function usePublicIntake() {
@@ -30,6 +30,7 @@ export function usePublicIntake() {
 export function IntakeNotice({ state }: { state: IntakeState | "checking" }) {
   const message = state === "preview" ? "TERA is in preview. New emergency reports are closed."
     : state === "report_only" ? "TERA can save your report. Emergency dispatch is unavailable."
+    : state === "workflow_demo" ? "Use fictional people and incidents in this workflow demo."
     : state === "unstaffed" ? "No TERA dispatch desk is currently checked in."
     : state === "checking" ? "Checking whether TERA can accept reports."
     : "TERA cannot confirm that it can receive new emergency reports.";

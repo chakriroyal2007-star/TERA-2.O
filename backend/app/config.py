@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     dev_mode: bool = False
     demo_mode: bool = False
+    hosted_workflow_demo: bool = False
+    workflow_demo_db_project_ref: str = ""
     campus_access_points: list[CampusAccessPoint] = Field(default_factory=list, max_length=100)
     pilot_dispatch_enforced: bool = False
     public_emergency_intake_enabled: bool = False
@@ -146,6 +148,40 @@ def settings():
             s.cookie_secure = True
     if len(s.secret_key) < 32:
         raise ConfigurationError("SECRET_KEY must contain at least 32 characters")
+    if s.hosted_workflow_demo:
+        deployment_host = os.getenv("VERCEL_URL", "")
+        project_host = os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "")
+        database = urlsplit(s.database_url)
+        project_ref = s.workflow_demo_db_project_ref
+        if (
+            os.getenv("VERCEL_ENV") != "production"
+            or project_host != "tera-workflow-demo.vercel.app"
+            or not deployment_host.endswith(".vercel.app")
+            or not project_ref
+            or not (database.hostname or "").endswith(".pooler.supabase.com")
+            or database.username != f"postgres.{project_ref}"
+            or s.s3_endpoint != f"https://{project_ref}.storage.supabase.co/storage/v1/s3"
+            or not s.s3_bucket.startswith("tera-workflow-demo-")
+            or s.public_emergency_intake_enabled
+            or s.pilot_dispatch_enforced
+        ):
+            raise ConfigurationError("Hosted workflow demo requires its own protected project, database and storage")
+        s.public_url = f"https://{project_host}"
+        s.cors_origins = f"{s.public_url},https://{deployment_host}"
+        s.redis_url = "redis://127.0.0.1:1/0"
+        s.smtp_host = ""
+        s.dispatch_backup_desks = None
+        s.responder_email_notifications = False
+        s.responder_push_notifications = False
+        s.safety_check_in_enabled = False
+        s.police_gateway_url = ""
+        s.sarvam_live_callbacks_enabled = False
+        s.sarvam_api_key = ""
+        s.sarvam_voice_agent_api_key = ""
+        s.speech_provider = "offline"
+        s.openrouter_api_key = ""
+        s.openai_api_key = ""
+        s.routing_provider = "straight_line"
     if s.demo_mode and (s.environment != "development" or not s.database_url.rsplit("/", 1)[-1].endswith("_demo")):
         raise ConfigurationError("Demo mode requires development and a dedicated *_demo database")
     if s.environment == "production":
