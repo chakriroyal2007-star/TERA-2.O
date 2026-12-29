@@ -5,11 +5,11 @@ import { requestId, submitEmergencyReport, type ReportingFor } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { ReportingForField } from "./components/ReportingForField";
 import { PublicNav } from "./Public";
-import { IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { acceptsPublicReports, IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
 
 export function SosReport() {
   const intake = usePublicIntake();
-  const intakeOpen = intake === "open";
+  const intakeOpen = acceptsPublicReports(intake);
   const [key] = useState(requestId);
   const [reportingFor, setReportingFor] = useState<ReportingFor>();
   const [category, setCategory] = useState("other");
@@ -74,7 +74,7 @@ export function SosReport() {
       <PublicNav />
       <main className="public-content narrow">
         <PageHead eyebrow="Emergency reporting" title="Quick SOS report">
-          {intakeOpen
+          {intake === "open"
             ? <><a href="tel:112">Call 112</a> for immediate help. A submitted report confirms receipt by TERA.</>
             : <IntakeNotice state={intake} />}
         </PageHead>

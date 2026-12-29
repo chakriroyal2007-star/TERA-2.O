@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError, ExtractedIncidentData, requestId, submitEmergencyReport, uploadEmergencyEvidence, type TranscriptRevision } from "./api";
-import { usePublicIntake } from "./PublicIntake";
+import { acceptsPublicReports, usePublicIntake } from "./PublicIntake";
 import {
   ProviderHealth,
   VoiceReporterProps,
@@ -29,7 +29,7 @@ export function VoiceReporter({
   onCoverageCategoryChange,
 }: VoiceReporterProps) {
   const nav = useNavigate();
-  const intakeOpen = usePublicIntake() === "open";
+  const intakeOpen = acceptsPublicReports(usePublicIntake());
   const [language, setLanguage] = useState("auto");
 
   // Real-time provider health monitor

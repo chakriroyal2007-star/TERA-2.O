@@ -5,7 +5,7 @@ import { MapPin, Phone, ShieldAlert } from "lucide-react";
 import { api, requestId } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { PublicNav } from "./Public";
-import { IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { acceptsPublicReports, IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
 
 type Coordinates = Pick<GeolocationCoordinates, "latitude" | "longitude">;
 type SafetyLocation = { address: string; coordinates?: Coordinates };
@@ -36,7 +36,7 @@ export function WomensSafety() {
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 12000);
       try {
-        return await api<{ case_id: string; tracking_code: string }>("/public/incidents", "POST", {
+        return await api<{ case_id: string; tracking_code: string; intake_coverage?: string }>("/public/incidents", "POST", {
           category: "other",
           reporting_for: "self",
           description: "Women's Safety SOS. The person reporting says they are in trouble and requests urgent help.",
@@ -96,11 +96,13 @@ export function WomensSafety() {
         <div style={{ marginTop: "1.25rem" }}>
           <Panel title={submission.data ? "TERA received your SOS" : phase === "confirm" ? "Are you in trouble?" : "Send an SOS to TERA"}>
             {intake !== "open" && !submission.data && <IntakeNotice state={intake} />}
-            <IntakeFields open={intake === "open" || !!submission.data}>
+            <IntakeFields open={acceptsPublicReports(intake) || !!submission.data}>
             <div className="data-form">
               {submission.data ? (
                 <>
-                  <p role="status">Case {submission.data.case_id}. TERA received your report for operator review. Police dispatch is unconfirmed.</p>
+                  <p role="status">Case {submission.data.case_id}. {submission.data.intake_coverage === "outside"
+                    ? "TERA saved your report. Emergency dispatch is unavailable."
+                    : "TERA received your report for operator review. Police dispatch is unconfirmed."}</p>
                   <Link to={`/track/${encodeURIComponent(submission.data.tracking_code)}`}>Track case or attach photo or audio evidence</Link>
                 </>
               ) : submission.isError && lastLocation ? (
@@ -117,7 +119,9 @@ export function WomensSafety() {
                 <p role="status">{submission.isPending ? "Sending your SOS to TERA…" : "Getting your location. Allow location access if prompted."}</p>
               ) : phase === "confirm" ? (
                 <>
-                  <p>Confirm to share your current location with TERA’s operator desk. If GPS is unavailable, you can enter a landmark.</p>
+                  <p>{intake === "report_only"
+                    ? "Confirm to include your current location in the saved report."
+                    : "Confirm to share your current location with TERA’s operator desk."} If GPS is unavailable, you can enter a landmark.</p>
                   <button className="primary" onClick={() => void confirm()}><MapPin size={18} /> Yes, send my SOS</button>
                   <button className="secondary" onClick={() => setPhase("ready")}>Cancel</button>
                 </>
@@ -137,7 +141,7 @@ export function WomensSafety() {
                 </form>
               ) : (
                 <>
-                  <p>Send your location and a request for help to the TERA operator desk. Response depends on staffed pilot coverage.</p>
+                  {intake === "open" && <p>Send your location and a request for help to the TERA operator desk. Response depends on staffed pilot coverage.</p>}
                   <button className="primary" onClick={() => setPhase("confirm")}><ShieldAlert size={18} /> Start SOS</button>
                 </>
               )}

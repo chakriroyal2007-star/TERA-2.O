@@ -2,7 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { api } from "./api";
 
-type IntakeState = "open" | "preview" | "unstaffed" | "unavailable";
+type IntakeState = "open" | "report_only" | "preview" | "unstaffed" | "unavailable";
+
+export function acceptsPublicReports(state: IntakeState | "checking") {
+  return state === "open" || state === "report_only";
+}
 
 export function usePublicIntake() {
   const { data, isError } = useQuery({
@@ -25,6 +29,7 @@ export function usePublicIntake() {
 
 export function IntakeNotice({ state }: { state: IntakeState | "checking" }) {
   const message = state === "preview" ? "TERA is in preview. New emergency reports are closed."
+    : state === "report_only" ? "TERA can save your report. Emergency dispatch is unavailable."
     : state === "unstaffed" ? "No TERA dispatch desk is currently checked in."
     : state === "checking" ? "Checking whether TERA can accept reports."
     : "TERA cannot confirm that it can receive new emergency reports.";

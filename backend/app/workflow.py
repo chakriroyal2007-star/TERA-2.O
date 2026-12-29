@@ -10,7 +10,7 @@ from sqlalchemy import select, func, or_, and_, text, case, event as sqlalchemy_
 from sqlalchemy.orm import aliased
 from .responder_inbox import enqueue_mission_notification
 from .responder_shifts import check_shift_assignment, dispatch_candidate_crews
-from .config import settings
+from .config import settings, uses_public_intake_gate
 from .capacity_freshness import capacity_snapshot
 from .db import SessionLocal, get_db
 from .models import (
@@ -626,8 +626,8 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
     intake_coverage = public_submission_coverage(db, data.latitude, data.longitude, data.category)
     meeting_fields = meeting_location_fields(data.reporter_meeting_location) if data.reporter_meeting_location else None
 
-    if settings().pilot_dispatch_enforced and data.hospital_id:
-        raise HTTPException(422, "Dispatch coordinates hospital referrals in pilot mode")
+    if data.hospital_id and (settings().pilot_dispatch_enforced or (uses_public_intake_gate() and intake_coverage == "outside")):
+        raise HTTPException(422, "Hospital referrals require dispatch coordination")
 
     code = "TRK-" + (digest("tracking:" + idem_key) if idem_key else secrets.token_urlsafe(24))
     case_id = generate_case_id(db)
@@ -2664,9 +2664,9 @@ def assess_intake_coverage(db, latitude: float | None, longitude: float | None, 
 
 def public_submission_coverage(db, latitude, longitude, category):
     from .public_intake import require_public_intake
-    from .config import uses_public_intake_gate
 
-    require_public_intake(db)
+    if require_public_intake(db) == "report_only":
+        return "outside"
     coverage = assess_intake_coverage(db, latitude, longitude, category)
     if uses_public_intake_gate() and coverage == "outside":
         raise HTTPException(409, "TERA has no confirmed staffed coverage for this location and emergency type. Call 112 for immediate help in India.")

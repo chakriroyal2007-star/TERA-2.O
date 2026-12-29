@@ -19,10 +19,10 @@ function mount(node: React.ReactNode) {
 }
 afterEach(() => vi.unstubAllGlobals());
 
-function mockOpenIntake(request: typeof fetch) {
+function mockIntake(request: typeof fetch, state = "open") {
   vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
     String(input).endsWith("/public/intake-status")
-      ? Promise.resolve(new Response(JSON.stringify({ state: "open" })))
+      ? Promise.resolve(new Response(JSON.stringify({ state })))
       : request(input, init),
   );
 }
@@ -36,7 +36,7 @@ describe("Public workflows", () => {
     const getCurrentPosition = vi.fn((resolve) => resolve({
       coords: { latitude: 12.3, longitude: 76.4, accuracy: 15 },
     }));
-    mockOpenIntake(request);
+    mockIntake(request);
     vi.stubGlobal("navigator", { geolocation: { getCurrentPosition } });
     mount(<WomensSafety />);
     const start = screen.getByRole("button", { name: "Start SOS" });
@@ -60,7 +60,7 @@ describe("Public workflows", () => {
         ok: true,
         json: async () => ({ case_id: "TERA-123", tracking_code: "TRK-123" }),
       });
-    mockOpenIntake(request);
+    mockIntake(request);
     vi.stubGlobal("navigator", {
       geolocation: { getCurrentPosition: (_resolve: unknown, reject: () => void) => reject() },
     });
@@ -88,7 +88,7 @@ describe("Public workflows", () => {
   });
   it("validates emergency detail before contacting backend", async () => {
     const request = vi.fn();
-    mockOpenIntake(request);
+    mockIntake(request);
     mount(<ReportPage />);
     const submit = screen.getByRole("button", { name: /Submit emergency report/ });
     await waitFor(() => expect(submit).toBeEnabled());
@@ -128,7 +128,7 @@ describe("Public workflows", () => {
       .toHaveAttribute("href", "/api/v1/auth/google");
   });
   it("shows server errors instead of a success screen", async () => {
-    mockOpenIntake(
+    mockIntake(
       vi
         .fn()
         .mockResolvedValue({
@@ -150,6 +150,29 @@ describe("Public workflows", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Reporting service unavailable",
     );
+  });
+  it("submits through the original form when the server can save reports without dispatch", async () => {
+    const request = vi.fn().mockImplementation(async (input) => {
+      if (String(input).endsWith("/incidents")) {
+        return new Response(JSON.stringify({
+          id: "case-id",
+          case_id: "TERA-123",
+          tracking_code: "TRK-123",
+          status: "reported",
+          pdf_url: "/report.pdf",
+          intake_coverage: "outside",
+        }), { status: 201 });
+      }
+      return new Response(JSON.stringify([]));
+    });
+    mockIntake(request, "report_only");
+    mount(<ReportPage />);
+    expect(await screen.findByText(/Emergency dispatch is unavailable/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("What is happening?"), { target: { value: "A sample incident description" } });
+    fireEvent.change(screen.getByLabelText("Address or nearby landmark"), { target: { value: "Training Road junction" } });
+    fireEvent.click(screen.getByRole("button", { name: /Submit emergency report/ }));
+    expect(await screen.findByText(/Emergency Report Submitted Successfully/)).toBeInTheDocument();
+    expect(screen.getByText(/No staffed pilot coverage/)).toBeInTheDocument();
   });
   it("displays ETA and response route on public tracking page", async () => {
     vi.stubGlobal(

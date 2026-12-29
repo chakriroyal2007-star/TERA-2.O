@@ -47,7 +47,7 @@ import { Map } from "./Map";
 import { VoiceReporter } from "./VoiceRecorder";
 import { loadGuidedDraft } from "./components/voice/guidedDraft";
 import { EmergencyCompanion } from "./EmergencyCompanion";
-import { IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { acceptsPublicReports, IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
 import { LANGUAGES, SupportedLanguage, getPreferredLanguage, setPreferredLanguage, t } from "./i18n";
 
 export function useLanguage() {
@@ -501,7 +501,7 @@ async function reverseGeocode(lat: number, lng: number): Promise<string> {
 export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } = {}) {
   const nav = useNavigate();
   const intake = usePublicIntake();
-  const intakeOpen = intake === "open";
+  const intakeOpen = acceptsPublicReports(intake);
   const submissionKey = useRef<string | null>(null);
   const [reportMode, setReportMode] = useState<"voice" | "text">(() => initialMode ?? (loadGuidedDraft() ? "voice" : "text"));
   const [reportingFor, setReportingFor] = useState<ReportingFor | undefined>(() =>
@@ -963,7 +963,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
           eyebrow="TERA Emergency Assistance"
           title="Report an emergency."
         >
-          {intakeOpen
+          {intake === "open"
             ? "Speak in your language or enter details below. After you submit, launch the AI Companion with your saved incident details."
             : <IntakeNotice state={intake} />}
         </PageHead>
@@ -990,7 +990,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 Need immediate emergency help in India?
               </strong>
               <span style={{ color: "#cbd5e1", fontSize: "0.82rem" }}>
-                Call 112 now.{intakeOpen && " TERA forwards reports for review in participating service areas."}
+                Call 112 now.{intake === "open" && " TERA forwards reports for review in participating service areas."}
               </span>
             </div>
           </div>

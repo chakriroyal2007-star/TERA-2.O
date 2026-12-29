@@ -5,11 +5,15 @@ from sqlalchemy import func, select
 from app.config import settings
 from app.db import SessionLocal
 from app.models import (
-    Incident, OperatorDeskDuty, PilotOperatingApproval, PilotServiceArea, Session, now,
+    Incident,
+    OperatorDeskDuty,
+    PilotOperatingApproval,
+    PilotServiceArea,
+    Session,
+    now,
 )
 from app.security import redis
 from app.worker_status import WorkerHeartbeat
-
 
 STATUS = "/api/v1/public/intake-status"
 INTAKE = "/api/v1/public/incidents"
@@ -57,6 +61,27 @@ def test_hosted_preview_cannot_inherit_live_reporting_flags(client, monkeypatch)
     monkeypatch.setenv("VERCEL_ENV", "preview")
     monkeypatch.setattr(config, "public_emergency_intake_enabled", True)
     assert client.get(STATUS).json() == {"state": "preview"}
+
+
+def test_report_only_saves_reports_without_dispatch(client, monkeypatch):
+    config = make_production(monkeypatch)
+    monkeypatch.setattr(config, "public_emergency_intake_enabled", True)
+    monkeypatch.setattr(config, "pilot_dispatch_enforced", False)
+    assert client.get(STATUS).json() == {"state": "report_only"}
+    referral = client.post(INTAKE, json={**REPORT, "hospital_id": "direct-referral"})
+    assert referral.status_code == 422
+    assert referral.json()["detail"] == "Hospital referrals require dispatch coordination"
+    saved = client.post(INTAKE, json=REPORT)
+    assert saved.status_code == 201
+    assert saved.json()["intake_coverage"] == "outside"
+    tracking = client.get(f'/api/v1/public/track/{saved.json()["tracking_code"]}')
+    assert tracking.status_code == 200
+    assert tracking.json()["response_attention"] == "outside_coverage"
+
+    monkeypatch.setattr(redis, "ping", lambda: False)
+    assert client.get(STATUS).json() == {"state": "unavailable"}
+    assert client.post(INTAKE, json={**REPORT, "idempotency_key": "dependency-down-fixture"}).status_code == 503
+    assert client.post(INTAKE, json=REPORT).json()["id"] == saved.json()["id"]
 
 
 def test_open_intake_requires_worker_current_approval_and_desk(client, staff, authenticated, monkeypatch):
