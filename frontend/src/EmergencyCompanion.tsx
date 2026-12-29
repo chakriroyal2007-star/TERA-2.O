@@ -12,6 +12,7 @@ type CompanionData = {
   session_id: string; incident: { case_id: string; category: string }; language: Language;
   status: string; urgency: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | null; messages: ChatMessage[];
   message: string; follow_up_question: string; case_details: CaseDetails; video: ReviewedVideo | null;
+  guidance?: { title: string; steps: string[]; source_url: string; language: string } | null;
   audio_base64?: string | null;
 };
 
@@ -89,6 +90,7 @@ export function OfflineGuideDownload() {
 
 export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage = "en", onClose }: CompanionProps) {
   const [selectedVideo, setSelectedVideo] = useState<ReviewedVideo | null>(null);
+  const [playingVideoId, setPlayingVideoId] = useState<string | null>(null);
   const [language, setLanguage] = useState<Language>(() =>
     languages.find(([code]) => code === initialLanguage.toLowerCase().split(/[-_]/)[0])?.[0] ?? "en",
   );
@@ -153,7 +155,7 @@ export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage =
     setBusy(true); setError(null); setPhase("connecting");
     try {
       const result = await api<CompanionData>("/companion/start", "POST", { incident_id: incidentId, tracking_code: trackingCode, language: selectedLanguage });
-      setSelectedVideo(null); setData(result); setShowEscalated(["escalation_required", "human_assistance_pending"].includes(result.status)); setPhase("waiting");
+      setSelectedVideo(null); setPlayingVideoId(null); setData(result); setShowEscalated(["escalation_required", "human_assistance_pending"].includes(result.status)); setPhase("waiting");
     } catch (err) { setError(err); setPhase("waiting"); } finally { setBusy(false); }
   };
   useEffect(() => {
@@ -177,7 +179,6 @@ export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage =
     setData((previous) => previous ? { ...previous, messages: [...previous.messages, citizen] } : previous); setText("");
     try {
       const result = await api<Omit<CompanionData, "messages">>("/companion/chat", "POST", { session_id: data.session_id, message: clean, language });
-      setSelectedVideo(null);
       setData((previous) => previous ? { ...previous, ...result, messages: [...previous.messages, { id: `ai-${Date.now()}`, speaker: "ai", content: result.message }] } : previous);
       playAudio(result.audio_base64, [result.message, result.follow_up_question].filter(Boolean).join(" "));
     } catch (err) {
@@ -238,13 +239,31 @@ export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage =
       <section className="video-card">
         <div className="side-label">Reviewed video guidance</div>
         {video ? <>
-          <div className="video-frame"><iframe key={video.video_id} src={video.embed_url} title={video.title} allow="encrypted-media; picture-in-picture" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen /></div>
+          {playingVideoId === video.video_id ? (
+            <div className="video-frame">
+              <iframe key={video.video_id} src={`${video.embed_url}&autoplay=1`} title={video.title}
+                allow="autoplay; encrypted-media; picture-in-picture" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen />
+            </div>
+          ) : (
+            <button type="button" className="secondary" onClick={() => setPlayingVideoId(video.video_id)}>
+              <Play size={16} /> Play recommended video
+            </button>
+          )}
           <h3 lang={video.language}>{video.title}</h3><p lang={video.language}>{video.summary}</p>
           <a className="video-watch-link" href={video.watch_url} target="_blank" rel="noreferrer">Open video in YouTube</a>
           {" · "}<a href={video.source_url} target="_blank" rel="noreferrer">Read source</a>
         </> : <div className="video-empty"><Play size={30}/><p>No reviewed video matches this case in the selected language.</p></div>}
       </section>
-      <ReviewedVideoLibrary language={language} onSelect={setSelectedVideo}/>
+      <ReviewedVideoLibrary language={language} onSelect={(next) => {
+        setSelectedVideo(next);
+        setPlayingVideoId(next.video_id);
+      }}/>
+      {data?.guidance && <section className="checklist-card" lang={data.guidance.language}>
+        <div className="side-label">Source-based guidance in English</div>
+        <h3>{data.guidance.title}</h3>
+        <ul>{data.guidance.steps.map((step) => <li key={step}>{step}</li>)}</ul>
+        <a href={data.guidance.source_url} target="_blank" rel="noreferrer">Read the guidance source</a>
+      </section>}
       <OfflineGuideDownload/>
       {data && <section className="checklist-card"><div className="side-label">Case details</div>
         <dl>

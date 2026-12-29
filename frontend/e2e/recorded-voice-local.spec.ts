@@ -42,6 +42,7 @@ for (const { wav, landmark, total, safe } of scenarios) {
       const recognized = await result.json();
       expect(recognized.provider).toBe("local-whisper");
       expect(recognized.transcript).toMatch(new RegExp(landmark, "i"));
+      await expect(page.getByPlaceholder("e.g. Near Bus Stand, Tirupati")).toHaveValue(new RegExp(landmark, "i"));
       await expect(page.getByLabel("Total people involved")).toHaveValue(String(total));
       await expect(page.getByRole("spinbutton", { name: "Confirmed safe", exact: true })).toHaveValue(String(safe));
       await expect(page.getByLabel("People requiring assistance")).toHaveValue(String(assistance));
@@ -58,6 +59,22 @@ for (const { wav, landmark, total, safe } of scenarios) {
       await expect(latitude).toHaveValue(/^-?\d+\.\d+$/);
       await expect(longitude).toHaveValue(/^-?\d+\.\d+$/);
       const picked = { latitude: Number(await latitude.inputValue()), longitude: Number(await longitude.inputValue()) };
+      const testVideo = {
+        video_id: "test-video",
+        title: "Reviewed test video",
+        language: "en",
+        summary: "Fixture used to verify loading the side-panel player.",
+        watch_url: "https://www.youtube.com/watch?v=abcdefghijk",
+        embed_url: "https://www.youtube-nocookie.com/embed/abcdefghijk?hl=en",
+        source_url: "https://example.org",
+      };
+      await page.route("**/api/v1/companion/start", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...await response.json(), video: testVideo } });
+      });
+      await page.route("https://www.youtube-nocookie.com/embed/abcdefghijk?*", (route) =>
+        route.fulfill({ contentType: "text/html", body: "<p>Test player loaded</p>" }),
+      );
       const submission = page.waitForResponse((response) =>
         response.url().endsWith("/api/v1/incidents") && response.request().method() === "POST",
       );
@@ -66,6 +83,20 @@ for (const { wav, landmark, total, safe } of scenarios) {
       expect(saved.status()).toBe(201);
       const { id } = await saved.json();
       expect(saved.request().postDataJSON()).toMatchObject({ ...picked, casualties_count: assistance });
+
+      const companion = page.getByRole("dialog", { name: "TERA AI Emergency Companion" });
+      const panel = companion.locator("aside");
+      await expect(panel.getByText("People needing help")).toBeVisible();
+      await expect(panel.getByText(String(assistance), { exact: true })).toBeVisible();
+      await expect(panel.getByRole("heading", { name: "Road collision scene safety" })).toBeVisible();
+      await expect(companion.getByText("I have opened your report.")).toBeVisible();
+      await panel.getByRole("button", { name: "Play recommended video" }).click();
+      await expect(panel.locator("iframe")).toHaveAttribute("src", /[?&]autoplay=1/);
+      await expect(panel.frameLocator("iframe").getByText("Test player loaded")).toBeVisible();
+      await companion.getByPlaceholder("Type an update or answer…").fill("There is smoke near the entrance.");
+      await companion.getByRole("button", { name: "Send message" }).click();
+      await expect(panel.getByText("Smoke reported")).toBeVisible();
+      await companion.getByRole("button", { name: "End companion conversation" }).click();
 
       await page.goto("/login");
       await page.getByLabel("Email address").fill("operator@example.com");

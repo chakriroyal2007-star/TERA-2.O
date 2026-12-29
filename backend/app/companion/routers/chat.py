@@ -17,6 +17,7 @@ from app.security import limited
 from ..publication import requires_clinical_publication
 from ..ai_service import AICompanionService
 from ..case_intake import assess_case
+from ..guidance import guidance_for
 from .media import approved_videos, published_video
 from ..schemas import (
     StartCompanionRequest,
@@ -47,6 +48,7 @@ def session_view(db, session, incident, state, message, question):
         ClinicalVideo.language == session.selected_language,
         ClinicalVideo.slug == category.replace("_", "-"),
     ).order_by(ClinicalVideo.version.desc()).limit(1))
+    guidance = guidance_for(category) if category in ("road_collision", "fire") else guidance_for()
     return {
         "session_id": session.id,
         "incident": {"case_id": incident.case_id, "category": category, "address": incident.address},
@@ -58,6 +60,7 @@ def session_view(db, session, incident, state, message, question):
         "follow_up_question": question,
         "actions": [],
         "video": published_video(video) if video else None,
+        "guidance": guidance if guidance["source_url"] else None,
     }
 
 

@@ -17,7 +17,7 @@ GUIDANCE = {
  'road_collision': ('Road collision scene safety', ['Stay clear of moving traffic and fuel hazards.', 'Avoid moving injured people unless there is immediate danger; follow dispatcher guidance.'], 'https://www.gov.uk/guidance/the-highway-code/annex-7-first-aid-on-the-road', None),
  'drowning': ('Water rescue safety', ['Do not enter dangerous water. Offer flotation from a safe position.', 'Tell the dispatcher whether the person is responsive and breathing after safe rescue.'], RCUK, None),
  'electrical': ('Electrical danger', ['Do not touch the person while electricity may still be live.', 'Switch off the supply only if safe. Keep away from high-voltage sources and await trained responders.'], 'https://www.electricalsafetyfirst.org.uk/safety-advice/home-and-people/house-maintenance/first-aid/', None),
- 'fire': ('Fire and smoke', ['Move away from fire and smoke if there is a safe escape route.', 'Do not return into danger. Tell emergency services if anyone is trapped.'], 'https://www.ready.marines.mil/Stay-Informed/Technological-Hazards/Home-Fires/', None),
+ 'fire': ('Fire and smoke', ['Move away from fire and smoke if there is a safe escape route.', 'Do not return into danger. Tell emergency services if anyone is trapped.'], 'https://www.usfa.fema.gov/prevention/home-fires/prepare-for-fire/home-fire-escape-plans/', None),
  'flood': ('Flood safety', ['Avoid walking or driving through floodwater.', 'Follow evacuation instructions and move to a safer location when possible.'], 'https://www.cdc.gov/floods/safety/', None),
 }
 

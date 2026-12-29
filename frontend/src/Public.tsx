@@ -964,7 +964,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
           title="Report an emergency."
         >
           {intake === "open"
-            ? "Speak in your language or enter details below. After you submit, launch the AI Companion with your saved incident details."
+            ? "Speak in your language or enter details below. After you submit a voice report, the AI Companion opens with your saved incident details."
             : <IntakeNotice state={intake} />}
         </PageHead>
 
@@ -1067,7 +1067,10 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                   form.setValue("casualties_count", ext.affected_people != null ? Number(ext.affected_people) : "");
                   if (ext.severity) form.setValue("severity", ext.severity as any);
                 }}
-                onIncidentSubmitted={(res) => setSubmittedIncident(res)}
+                onIncidentSubmitted={(res) => {
+                  setSubmittedIncident(res);
+                  setCompanionOpen(true);
+                }}
               />
             ) : (
               <form

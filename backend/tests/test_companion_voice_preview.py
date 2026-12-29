@@ -79,6 +79,7 @@ def test_companion_does_not_show_unreviewed_content_and_refreshes_video_on_langu
     monkeypatch.setattr(settings(), "environment", "production")
     start = "/api/v1/companion/start"
     opened = client.post(start, json={"tracking_code": tracking_code}).json()
+    assert opened["guidance"] is None
     assert opened["video"] is None
     assert opened["messages"] == []
     hindi = client.post(start, json={"tracking_code": tracking_code, "language": "hi"}).json()
