@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 test("landing and reporting are accessible on desktop and mobile", async ({
   page,
 }) => {
+  await page.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "open" } }));
   await page.goto("/");
   await expect(
     page.getByRole("heading", { name: /Every second/ }),
@@ -21,6 +22,29 @@ test("landing and reporting are accessible on desktop and mobile", async ({
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
+});
+
+test("preview keeps reporting, voice and SOS forms closed and offers 112 and tracking", async ({ page }) => {
+  await page.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "preview" } }));
+  for (const path of ["/report", "/report/manual", "/report/voice", "/report/sos"]) {
+    await page.goto(path);
+    await expect(page.getByText("TERA is in preview. New emergency reports are closed.", { exact: false })).toBeVisible();
+    await expect(page.getByRole("link", { name: "call 112" })).toHaveAttribute("href", "tel:112");
+    await expect(page.getByRole("link", { name: "Track an existing report" })).toHaveAttribute("href", "/track");
+    await expect(page.getByRole("button", { name: /submit emergency report|start recording|send sos report/i })).toHaveCount(0);
+  }
+  await page.goto("/safety");
+  await expect(page.getByText("TERA is in preview. New emergency reports are closed.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Start SOS" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /Open safety check-ins/i })).toBeVisible();
+});
+
+test("a failed availability check exposes call and tracking access without opening intake", async ({ page }) => {
+  await page.route("**/api/v1/public/intake-status", route => route.abort());
+  await page.goto("/report");
+  await expect(page.getByText("TERA cannot confirm that it can receive new emergency reports.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("link", { name: "call 112" })).toHaveAttribute("href", "tel:112");
+  await expect(page.getByRole("button", { name: "Submit emergency report" })).toHaveCount(0);
 });
 test("public reporting persists across a page reload", async ({ page }) => {
   test.skip(

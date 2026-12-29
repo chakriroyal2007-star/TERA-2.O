@@ -623,6 +623,7 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
                 "intake_coverage": existing.intake_coverage,
             }
 
+    intake_coverage = public_submission_coverage(db, data.latitude, data.longitude, data.category)
     meeting_fields = meeting_location_fields(data.reporter_meeting_location) if data.reporter_meeting_location else None
 
     if settings().pilot_dispatch_enforced and data.hospital_id:
@@ -642,7 +643,7 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
         latitude=data.latitude,
         longitude=data.longitude,
         status="reported",
-        intake_coverage=assess_intake_coverage(db, data.latitude, data.longitude, data.category),
+        intake_coverage=intake_coverage,
         priority=data.severity or "unassessed",
         detected_language=data.detected_language or "en",
         english_translation=data.english_translation,
@@ -2636,8 +2637,7 @@ def require_pilot_dispatch_coverage(db, incident, organization_id):
         raise HTTPException(409, "The organization needs a checked-in dispatch operator")
 
 
-def staffed_coverage_organizations(db, latitude: float, longitude: float, category: IncidentCategory | None = None):
-    current = now()
+def staffed_coverage_areas(db, current):
     staffed = (select(PilotServiceArea, Organization.name)
         .join(Organization, Organization.id == PilotServiceArea.organization_id)
         .join(PilotOperatingApproval, PilotOperatingApproval.organization_id == PilotServiceArea.organization_id)
@@ -2647,13 +2647,30 @@ def staffed_coverage_organizations(db, latitude: float, longitude: float, catego
                PilotServiceArea.staffed_until > current))
     if settings().pilot_dispatch_enforced:
         staffed = staffed.where(PilotServiceArea.organization_id.in_(live_desk_organizations(current)))
-    return sorted(name for area, name in db.execute(staffed) if area_covers_incident(area, latitude, longitude, category, current))
+    return [(area, name) for area, name in db.execute(staffed) if area_is_staffed(area, current)]
+
+
+def staffed_coverage_organizations(db, latitude: float, longitude: float, category: IncidentCategory | None = None):
+    return sorted(name for area, name in staffed_coverage_areas(db, now())
+                  if (category is None or category in (area.supported_categories or []))
+                  and distance(latitude, longitude, area.latitude, area.longitude) <= area.radius_km)
 
 
 def assess_intake_coverage(db, latitude: float | None, longitude: float | None, category: IncidentCategory):
     if latitude is None or longitude is None:
         return "location_unknown"
     return "covered" if staffed_coverage_organizations(db, latitude, longitude, category) else "outside"
+
+
+def public_submission_coverage(db, latitude, longitude, category):
+    from .public_intake import require_public_intake
+    from .config import uses_public_intake_gate
+
+    require_public_intake(db)
+    coverage = assess_intake_coverage(db, latitude, longitude, category)
+    if uses_public_intake_gate() and coverage == "outside":
+        raise HTTPException(409, "TERA has no confirmed staffed coverage for this location and emergency type. Call 112 for immediate help in India.")
+    return coverage
 
 
 @router.get("/public/coverage")
@@ -2663,6 +2680,10 @@ def public_coverage(
     category: IncidentCategory | None = None,
     db=Depends(get_db),
 ):
+    from .public_intake import public_intake_state
+
+    if public_intake_state(db) != "open":
+        return {"covered": False, "organizations": []}
     names = staffed_coverage_organizations(db, latitude, longitude, category)
     return {"covered": bool(names), "organizations": names}
 

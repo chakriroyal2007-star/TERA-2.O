@@ -1,5 +1,18 @@
 # TERA production readiness
 
+## Public preview and path to a staffed pilot
+
+TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. Keep `PUBLIC_EMERGENCY_INTAKE_ENABLED=false` on the published site. Safety information, the 112 call link and existing tracking routes remain available. Existing tracking requires a reachable database. New reports, voice recordings and standalone evidence are refused by the API while intake is closed. The public reporting pages also check `GET /api/v1/public/intake-status` before collecting information. A missing or failed status check displays the emergency number and tracking link.
+
+| Readiness gap | Deployment acceptance |
+| --- | --- |
+| PostgreSQL | The available Vercel production URLs pointed at Supabase's shared pooler. Both the transaction and session connections resolved over IPv4 but timed out in the read-only probe. Restore access from the intended API and worker network, verify encrypted connections, and apply the migrations after confirming the backup and restore path. |
+| Redis and private media | The linked production project had no `REDIS_URL` or S3 environment configuration. Provision deployment-specific shared Redis and a private bucket, configure the API and worker to use the same Redis instance, and verify object writes, authorized reads, and restoration. Never place provider secrets in repository files or client build variables. |
+| Continuous operations | Run the reservation worker and any enabled notification worker outside request lifetimes. Verify a current worker heartbeat, missed acknowledgement alerts, desk shift coverage and the independent telephone or radio fallback. |
+| Partner and field acceptance | Record the supported area, categories and hours with a staffed partner. Verify ambulance coverage and receiving hospitals. Rehearse the full synthetic workflow on the intended host and physical phones before accepting real reports. |
+
+On the intended HTTPS platform, first verify `GET /api/v1/ready` and the admin System page, then confirm that `GET /api/v1/public/intake-status` reports `preview` before running partner drills. An approved production pilot must deliberately set `PUBLIC_EMERGENCY_INTAKE_ENABLED=true` and `PILOT_DISPATCH_ENFORCED=true`. Intake opens only with a current reservation-worker heartbeat and an approved, staffed service area with a checked-in operator. Hosted preview deployments stay closed, and a closed intake still allows retrying an already saved receipt. Verify both an accepted report inside coverage and a declined report with a confirmed pin outside coverage.
+
 ## December 29 emergency workflow audit
 
 **Decision: keep TERA in preview.** The primary public site served the landing and report pages over HTTPS. Its API health and readiness probes each timed out on a 24-second retry, even though the speech status endpoint responded. The older documented hostname returned HTML for API paths. These were read-only checks. The emergency drills ran against disposable local PostgreSQL and Redis with synthetic staff, facilities and patient information.

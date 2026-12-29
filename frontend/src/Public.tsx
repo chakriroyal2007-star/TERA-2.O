@@ -47,6 +47,7 @@ import { Map } from "./Map";
 import { VoiceReporter } from "./VoiceRecorder";
 import { loadGuidedDraft } from "./components/voice/guidedDraft";
 import { EmergencyCompanion } from "./EmergencyCompanion";
+import { IntakeNotice, usePublicIntake } from "./PublicIntake";
 import { LANGUAGES, SupportedLanguage, getPreferredLanguage, setPreferredLanguage, t } from "./i18n";
 
 export function useLanguage() {
@@ -152,6 +153,7 @@ export function PublicInformationLinks() {
 }
 
 export function Landing() {
+  const intake = usePublicIntake();
   const categories = [
     {
       id: "medical",
@@ -250,7 +252,7 @@ export function Landing() {
             </p>
             <div className="hero-actions">
               <Link className="primary bright" to="/report">
-                Start Emergency Report <ArrowUpRight size={19} />
+                {intake === "open" ? "Start Emergency Report" : "Check emergency reporting"} <ArrowUpRight size={19} />
               </Link>
               <a className="secondary" href="tel:112">Call 112</a>
               <Link className="text-link" to="/report/sos">Quick SOS</Link>
@@ -279,7 +281,8 @@ export function Landing() {
               </Link>)}
             </div>
             <div className="hero-note">
-              <ShieldCheck size={17} /> No account needed to report. TERA is in pilot mode. Emergency response is available only in participating service areas.
+              {intake === "open" ? <><ShieldCheck size={17} /> TERA accepts reports in participating service areas. Dispatch requires operator confirmation.</>
+                : <IntakeNotice state={intake} />}
             </div>
           </div>
           <div

@@ -915,6 +915,7 @@ export function System() {
               {Object.entries({
                 Environment: q.data.environment,
                 Readiness: label(q.data.readiness?.status),
+                "New emergency reports": label(q.data.public_emergency_intake),
                 "Recording volume": label(q.data.readiness?.checks.storage),
                 "Object storage": label(q.data.readiness?.checks.object_storage),
                 "Database backup": label(q.data.backup?.status),

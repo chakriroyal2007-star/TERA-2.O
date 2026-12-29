@@ -15,7 +15,7 @@ logger = logging.getLogger("tera.access")
 from .config import media_storage_is_ephemeral, settings
 from .db import engine
 from .security import redis, roles
-from . import auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff, safety_checkins, road_hazards
+from . import auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff, safety_checkins, road_hazards, public_intake
 from .speech import router as speech_router
 from .speech.storage import ensure_local_storage_dir, get_s3
 from .companion.router import router as companion_router
@@ -53,7 +53,7 @@ app.add_middleware(
     max_age=600,
 )
 
-modules = (auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff, safety_checkins, road_hazards)
+modules = (auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff, safety_checkins, road_hazards, public_intake)
 for module in modules:
     app.include_router(module.router, prefix="/api/v1")
     app.include_router(module.router, prefix="/api")
@@ -272,6 +272,7 @@ def system(user=Depends(roles("admin"))):
         rows = db.execute(select(
             ResponderNotificationOutbox.channel, ResponderNotificationOutbox.status, func.count(),
         ).group_by(ResponderNotificationOutbox.channel, ResponderNotificationOutbox.status)).all()
+        intake_state = public_intake.public_intake_state(db)
     delivery_counts = {"email": {}, "push": {}}
     for channel, status, count in rows:
         delivery_counts[channel][status] = count
@@ -285,6 +286,7 @@ def system(user=Depends(roles("admin"))):
             "counts": delivery_counts["push"],
         },
         "backup": backup_status(),
+        "public_emergency_intake": intake_state,
         "workers": worker_statuses(email_enabled or push_enabled),
         "readiness": readiness_status(),
         "health": (result if isinstance(result := health(), dict) else {"status": "unavailable"}),

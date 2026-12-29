@@ -12,7 +12,7 @@ import { WomensSafety } from "./WomensSafety";
 import { Awareness } from "./Awareness";
 import { GameStudio } from "./GameStudio";
 import { SosReport } from "./SosReport";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   Link,
   NavLink,
@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import { api, ApiError, User, queryClient, label } from "./api";
 import { Landing, ReportPage, TrackPage, Brand, PublicNav } from "./Public";
+import { IntakeNotice, usePublicIntake } from "./PublicIntake";
 import { Login, GoogleOnboarding } from "./Auth";
 import { Empty, ErrorBox, Loading } from "./components";
 
@@ -430,11 +431,33 @@ export function PublicDbmsPage() {
   );
 }
 
+function EmergencyReportAccess({ children }: { children: ReactNode }) {
+  const state = usePublicIntake();
+  const [hasOpened, setHasOpened] = useState(false);
+
+  useEffect(() => {
+    if (state === "open") setHasOpened(true);
+  }, [state]);
+
+  const open = state === "open";
+  return (
+    <>
+      {!open && !hasOpened && <PublicNav />}
+      {!open && <section className="public-content narrow" aria-label="Emergency reporting availability">
+        {!hasOpened && <h1>Emergency reporting</h1>}
+        <IntakeNotice state={state} />
+        {!hasOpened && <Link to="/track">Track an existing report</Link>}
+      </section>}
+      {(hasOpened || open) && <fieldset disabled={!open} style={{ border: 0, margin: 0, padding: 0, minInlineSize: 0 }}>{children}</fieldset>}
+    </>
+  );
+}
+
 export function App() {
   return (
     <Routes>
       <Route path="/" element={<Landing />} />
-      <Route path="/report" element={<ReportPage />} />
+      <Route path="/report" element={<EmergencyReportAccess><ReportPage /></EmergencyReportAccess>} />
       {(["how-it-works", "partners", "support", "saathi", "privacy", "terms"] as InformationPage[]).map((page) => (
         <Route key={page} path={`/${page}`} element={<PublicInformation page={page} />} />
       ))}
@@ -444,9 +467,9 @@ export function App() {
       <Route path="/safety/contact" element={<SafetyContact />} />
       <Route path="/hazards" element={<ReportHazard />} />
       <Route path="/hazards/status" element={<TrackHazard />} />
-      <Route path="/report/sos" element={<SosReport />} />
-      <Route path="/report/manual" element={<ReportPage key="manual" initialMode="text" />} />
-      <Route path="/report/voice" element={<ReportPage key="voice" initialMode="voice" />} />
+      <Route path="/report/sos" element={<EmergencyReportAccess><SosReport /></EmergencyReportAccess>} />
+      <Route path="/report/manual" element={<EmergencyReportAccess><ReportPage key="manual" initialMode="text" /></EmergencyReportAccess>} />
+      <Route path="/report/voice" element={<EmergencyReportAccess><ReportPage key="voice" initialMode="voice" /></EmergencyReportAccess>} />
       <Route path="/track" element={<TrackPage />} />
       <Route path="/track/shared" element={<SharedTrackingPage />} />
       <Route path="/track/:code" element={<TrackPage />} />

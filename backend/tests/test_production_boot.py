@@ -19,6 +19,7 @@ def test_production_refuses_placeholder_s3_secret(monkeypatch):
     monkeypatch.setenv("COOKIE_SECURE", "true")
     monkeypatch.setenv("PUBLIC_URL", "https://tera.example.com")
     monkeypatch.setenv("SECRET_KEY", "valid-high-entropy-production-secret-key-64-chars-long-1234567890")
+    monkeypatch.setenv("S3_ENDPOINT", "https://private-storage.invalid")
     monkeypatch.setenv("S3_SECRET_KEY", "tera-local-storage-secret")
     settings.cache_clear()
     with pytest.raises(RuntimeError, match="placeholder S3_SECRET_KEY"):
@@ -36,6 +37,25 @@ def test_production_refuses_placeholder_db_password(monkeypatch):
     settings.cache_clear()
     with pytest.raises(RuntimeError, match="placeholder DATABASE_URL"):
         settings()
+
+
+def test_vercel_production_uses_secure_cookies_and_allows_unused_s3_defaults(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://fixture:temporary@postgres-host.invalid/tera")
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("TESTING", "false")
+    monkeypatch.setenv("COOKIE_SECURE", "false")
+    monkeypatch.setenv("PUBLIC_URL", "https://tera-2-0.vercel.app")
+    monkeypatch.setenv("SECRET_KEY", "isolated-hosted-deployment-secret-for-test-only")
+    monkeypatch.setenv("S3_ENDPOINT", "")
+    monkeypatch.setenv("S3_SECRET_KEY", "tera-local-storage-secret")
+    settings.cache_clear()
+    try:
+        assert settings().environment == "production"
+        assert settings().cookie_secure is True
+    finally:
+        settings.cache_clear()
 
 
 def test_production_refuses_insecure_transport(monkeypatch):
@@ -118,18 +138,24 @@ def test_readiness_requires_the_deployed_schema(client, monkeypatch):
     assert response.json()["checks"]["database"] == "migration-required"
 
 
-def test_serverless_without_persistent_storage_keeps_text_intake_available(client, monkeypatch, tmp_path):
+def test_serverless_without_persistent_storage_closes_new_emergency_intake(client, monkeypatch, tmp_path):
     from io import BytesIO
     from PIL import Image
 
     config = settings()
     monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "production")
     monkeypatch.setattr(config, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr(config, "environment", "production")
     monkeypatch.setattr(config, "s3_endpoint", "")
+    monkeypatch.setattr(config, "testing", False)
+    monkeypatch.setattr(config, "public_emergency_intake_enabled", True)
+    monkeypatch.setattr(config, "pilot_dispatch_enforced", True)
 
     readiness = client.get("/api/v1/ready")
     assert readiness.status_code == 503
     assert readiness.json()["checks"]["storage"] == "persistent-storage-required"
+    assert client.get("/api/v1/public/intake-status").json() == {"state": "unavailable"}
     assert client.get("/api/v1/speech/health").json()["audio_processing_ready"] is False
 
     audio = client.post("/api/v1/voice/transcribe", files={"file": ("fixture.wav", b"0" * 200, "audio/wav")})
@@ -143,7 +169,7 @@ def test_serverless_without_persistent_storage_keeps_text_intake_available(clien
     report = client.post("/api/v1/incidents", json={
         "category": "medical", "description": "Synthetic manual emergency report", "address": "Synthetic entrance",
     })
-    assert report.status_code == 201
+    assert report.status_code == 503
 
 
 def test_prometheus_metrics(client):

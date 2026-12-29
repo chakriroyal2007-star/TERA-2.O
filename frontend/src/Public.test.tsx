@@ -18,6 +18,15 @@ function mount(node: React.ReactNode) {
   );
 }
 afterEach(() => vi.unstubAllGlobals());
+
+function mockOpenIntake(request: typeof fetch) {
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).endsWith("/public/intake-status")
+      ? Promise.resolve(new Response(JSON.stringify({ state: "open" })))
+      : request(input, init),
+  );
+}
+
 describe("Public workflows", () => {
   it("requests and submits GPS only after SOS confirmation", async () => {
     const request = vi.fn().mockResolvedValue({
@@ -27,10 +36,10 @@ describe("Public workflows", () => {
     const getCurrentPosition = vi.fn((resolve) => resolve({
       coords: { latitude: 12.3, longitude: 76.4, accuracy: 15 },
     }));
-    vi.stubGlobal("fetch", request);
+    mockOpenIntake(request);
     vi.stubGlobal("navigator", { geolocation: { getCurrentPosition } });
     mount(<WomensSafety />);
-    fireEvent.click(screen.getByRole("button", { name: "Start SOS" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Start SOS" }));
     expect(getCurrentPosition).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Yes, send my SOS" }));
@@ -49,12 +58,12 @@ describe("Public workflows", () => {
         ok: true,
         json: async () => ({ case_id: "TERA-123", tracking_code: "TRK-123" }),
       });
-    vi.stubGlobal("fetch", request);
+    mockOpenIntake(request);
     vi.stubGlobal("navigator", {
       geolocation: { getCurrentPosition: (_resolve: unknown, reject: () => void) => reject() },
     });
     mount(<WomensSafety />);
-    fireEvent.click(screen.getByRole("button", { name: "Start SOS" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Start SOS" }));
     fireEvent.click(screen.getByRole("button", { name: "Yes, send my SOS" }));
     const landmark = await screen.findByLabelText("Location or nearby landmark");
     expect(request).not.toHaveBeenCalled();

@@ -40,6 +40,8 @@ TERA_OBJECT_STORAGE_CLIENT_IMAGE=pgsty/mc@sha256:20164e69395ae07edfb81e9a5160cda
 RESPONDER_PUSH_NOTIFICATIONS=true
 RESPONDER_EMAIL_NOTIFICATIONS=false
 ROUTING_PROVIDER=straight_line
+PILOT_DISPATCH_ENFORCED=true
+PUBLIC_EMERGENCY_INTAKE_ENABLED=true
 APP_PORT=0
 MAILPIT_PORT=0
 EOF
@@ -55,6 +57,47 @@ docker compose --profile object-storage --profile notifications up -d --build --
 endpoint="http://$(docker compose port frontend 8080)"
 curl -fsS --max-time 10 "$endpoint/" > /dev/null
 curl -fsS --max-time 15 "$endpoint/api/v1/ready" > /dev/null
+curl -fsS --max-time 15 "$endpoint/api/v1/public/intake-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["state"] != "open"'
+docker compose exec -T backend python - <<'PY'
+from datetime import timedelta
+from secrets import token_hex
+
+from app.db import SessionLocal
+from app.models import OperatorDeskDuty, Organization, PilotOperatingApproval, PilotServiceArea, Session, User, now
+
+timestamp = now()
+with SessionLocal() as db:
+    organization = Organization(name="Synthetic Compose Dispatch")
+    db.add(organization)
+    db.flush()
+    operator = User(name="Synthetic Operator", email="operator@acceptance.invalid", verified=True,
+                    organization_id=organization.id, role="operator")
+    area = PilotServiceArea(organization_id=organization.id, latitude=13.63, longitude=79.42, radius_km=5,
+                            staffed_from=timestamp - timedelta(minutes=1), staffed_until=timestamp + timedelta(minutes=10),
+                            active=True, approval_reference="synthetic-drill", supported_categories=["other"])
+    db.add_all([operator, area])
+    db.flush()
+    session = Session(user_id=operator.id, refresh_hash=token_hex(32), csrf_hash=token_hex(32),
+                      expires_at=timestamp + timedelta(minutes=10))
+    db.add(session)
+    db.flush()
+    db.add_all([
+        OperatorDeskDuty(session_family_id=session.family_id, user_id=operator.id, organization_id=organization.id,
+                         expires_at=timestamp + timedelta(minutes=10)),
+        PilotOperatingApproval(organization_id=organization.id, approved_revision=area.approval_revision, active=True,
+                               policy_reference="synthetic-drill", readiness_note="Disposable end-to-end check",
+                               escalation_contact="Synthetic dispatch", fallback_procedure="Synthetic exercise only",
+                               reviewed_at=timestamp),
+    ])
+    db.commit()
+PY
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -fsS --max-time 10 "$endpoint/api/v1/public/intake-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["state"] == "open"' 2>/dev/null; then
+    break
+  fi
+  sleep 2
+done
+curl -fsS --max-time 10 "$endpoint/api/v1/public/intake-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["state"] == "open"'
 python3 - "$endpoint" "$scratch/acknowledged-cases" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import json

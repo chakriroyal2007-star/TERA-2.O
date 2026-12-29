@@ -9,6 +9,7 @@ from sqlalchemy import select
 from .config import media_storage_is_ephemeral, settings
 from .db import get_db
 from .models import Evidence
+from .public_intake import require_public_intake
 from .security import roles, limited, audit
 from .workflow import tracked, get_incident, record
 from .speech.storage import get_s3 as storage
@@ -110,7 +111,7 @@ async def upload(code: str, request: Request, file: UploadFile = File(...), db=D
     return {"id": e.id, "content_type": mime}
 
 
-@router.post("/public/evidence", status_code=201)
+@router.post("/public/evidence", status_code=201, dependencies=[Depends(require_public_intake)])
 async def upload_standalone_evidence(request: Request, file: UploadFile = File(...), db=Depends(get_db)):
     """Upload photo/audio evidence prior to or alongside incident submission."""
     client_ip = request.client.host if request.client else "unknown"

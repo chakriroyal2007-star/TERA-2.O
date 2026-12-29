@@ -25,8 +25,9 @@ from app.models import (
     now,
 )
 from app.security import roles, limited, digest, identity
+from app.public_intake import require_public_intake
 from app.workflow import (
-    tracked, get_incident, record, generate_case_id, assess_intake_coverage, submission_tracking_code,
+    tracked, get_incident, record, generate_case_id, public_submission_coverage, submission_tracking_code,
     public_tracking_milestones, public_hospital_coordination, published_tracking_updates, incident_events,
 )
 from .provider import get_speech_provider, ProviderHealth
@@ -124,7 +125,7 @@ async def speech_health():
     return await provider.get_health()
 
 
-@router.post("/voice/extract", response_model=ExtractedIncident)
+@router.post("/voice/extract", response_model=ExtractedIncident, dependencies=[Depends(require_public_intake)])
 async def voice_extract(data: VoiceExtractRequest, request: Request, db=Depends(get_db)):
     """Extract structured emergency fields from spoken transcript."""
     limited("voice-extract:" + request.client.host, 60, 3600)
@@ -158,7 +159,7 @@ async def voice_extract(data: VoiceExtractRequest, request: Request, db=Depends(
     return extracted
 
 
-@router.post("/voice/transcribe")
+@router.post("/voice/transcribe", dependencies=[Depends(require_public_intake)])
 async def voice_transcribe(
     request: Request,
     response: FastApiResponse,
@@ -571,6 +572,7 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
     if rec.incident_id:
         raise HTTPException(409, "This voice draft has already been submitted")
 
+    intake_coverage = public_submission_coverage(db, data.latitude, data.longitude, data.category)
     tracking_code = "TRK-" + (digest("tracking:" + data.idempotency_key) if data.idempotency_key else secrets.token_urlsafe(24))
     case_id = generate_case_id(db)
 
@@ -584,7 +586,7 @@ def submit_voice_incident(data: VoiceIncidentSubmit, request: Request, db=Depend
         latitude=data.latitude,
         longitude=data.longitude,
         status="reported",
-        intake_coverage=assess_intake_coverage(db, data.latitude, data.longitude, data.category),
+        intake_coverage=intake_coverage,
         priority=data.severity or "unassessed",
         detected_language=data.detected_language or "en",
         english_translation=data.english_translation,

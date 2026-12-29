@@ -5,6 +5,7 @@ import { MapPin, Phone, ShieldAlert } from "lucide-react";
 import { api, requestId } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { PublicNav } from "./Public";
+import { IntakeNotice, usePublicIntake } from "./PublicIntake";
 
 type Coordinates = Pick<GeolocationCoordinates, "latitude" | "longitude">;
 type SafetyLocation = { address: string; coordinates?: Coordinates };
@@ -22,6 +23,7 @@ function currentLocation(): Promise<GeolocationPosition> {
 }
 
 export function WomensSafety() {
+  const intake = usePublicIntake();
   const key = useRef<string>();
   const sending = useRef(false);
   const [phase, setPhase] = useState<"ready" | "confirm" | "locating" | "landmark">("ready");
@@ -99,6 +101,8 @@ export function WomensSafety() {
                   <p role="status">Case {submission.data.case_id}. TERA received your report for operator review. Police dispatch is unconfirmed.</p>
                   <Link to={`/track/${encodeURIComponent(submission.data.tracking_code)}`}>Track case or attach photo or audio evidence</Link>
                 </>
+              ) : intake !== "open" && !submission.isPending ? (
+                <IntakeNotice state={intake} />
               ) : submission.isError && lastLocation ? (
                 <>
                   <p role="alert">TERA receipt is unconfirmed. Call 112 for immediate help or retry sending your SOS.</p>

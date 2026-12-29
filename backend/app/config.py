@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     demo_mode: bool = False
     campus_access_points: list[CampusAccessPoint] = Field(default_factory=list, max_length=100)
     pilot_dispatch_enforced: bool = False
+    public_emergency_intake_enabled: bool = False
     police_stations: list[PoliceStation] = Field(default_factory=list, max_length=2000)
     police_gateway_url: str = ""
     police_gateway_token: str = ""
@@ -133,6 +134,9 @@ def settings():
         s.database_url = urlunsplit(parsed._replace(scheme="postgresql+psycopg", query=urlencode(query)))
         if not s.public_url or "localhost" in s.public_url:
             s.public_url = "https://tera-2-0.vercel.app"
+        if os.getenv("VERCEL_ENV") == "production":
+            s.environment = "production"
+            s.cookie_secure = True
     if len(s.secret_key) < 32:
         raise RuntimeError("SECRET_KEY must contain at least 32 characters")
     if s.demo_mode and (s.environment != "development" or not s.database_url.rsplit("/", 1)[-1].endswith("_demo")):
@@ -159,7 +163,7 @@ def settings():
         for ph in placeholders:
             if ph in s.secret_key.lower():
                 raise RuntimeError(f"Production mode refuses to start with placeholder SECRET_KEY containing '{ph}'")
-            if ph in s.s3_secret_key.lower():
+            if s.s3_endpoint and ph in s.s3_secret_key.lower():
                 raise RuntimeError(f"Production mode refuses to start with placeholder S3_SECRET_KEY containing '{ph}'")
             if ph in s.database_url.lower():
                 raise RuntimeError(f"Production mode refuses to start with placeholder DATABASE_URL password containing '{ph}'")
@@ -168,3 +172,13 @@ def settings():
 
 def media_storage_is_ephemeral() -> bool:
     return os.getenv("VERCEL") == "1" and not settings().s3_endpoint
+
+
+def uses_public_intake_gate() -> bool:
+    return settings().environment == "production" or os.getenv("VERCEL") == "1"
+
+
+def is_production_intake_environment() -> bool:
+    return settings().environment == "production" and (
+        os.getenv("VERCEL") != "1" or os.getenv("VERCEL_ENV") == "production"
+    )
