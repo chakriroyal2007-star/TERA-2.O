@@ -70,7 +70,7 @@ for (const mode of ["manual", "voice"] as const) {
       await page.getByText("Type or paste emergency details", { exact: true }).click();
       await page.getByLabel("Describe the emergency").fill("Synthetic emergency fixture with an independent meeting location.");
       await page.getByRole("button", { name: "Review typed report" }).click();
-      await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+      await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
     } else {
       await page.getByLabel("What is happening?").fill("Synthetic emergency fixture with an independent meeting location.");
       await page.getByRole("button", { name: "Submit emergency report" }).click();
@@ -82,7 +82,8 @@ for (const mode of ["manual", "voice"] as const) {
   });
 }
 
-test("quick SOS includes an optional reporting context", async ({ page }) => {
+for (const mode of ["confirmed", "unconfirmed", "elsewhere"] as const) {
+test(`quick SOS handles ${mode} device location without misplacing the incident`, async ({ page }) => {
   let submitted: Record<string, unknown> | undefined;
   await page.route("**/api/v1/public/incidents", (route) => {
     submitted = route.request().postDataJSON();
@@ -90,9 +91,70 @@ test("quick SOS includes an optional reporting context", async ({ page }) => {
   });
   await page.goto("/report/sos");
   await page.getByLabel("Who are you reporting for? (optional)").selectOption("self");
+  await page.getByLabel("Emergency category").selectOption("road_collision");
   await page.getByLabel("Emergency address or landmark").fill("Synthetic entrance");
   await page.getByLabel("What happened?").fill("Synthetic emergency report for the browser test.");
+  await page.getByRole("button", { name: "Find my GPS position" }).click();
+  const confirmLocation = page.getByRole("checkbox", { name: /Use this GPS position/ });
+  await expect(confirmLocation).toBeVisible();
+  if (mode !== "unconfirmed") await confirmLocation.check();
+  if (mode === "elsewhere") {
+    await page.getByLabel("Who are you reporting for? (optional)").selectOption("elsewhere");
+    await expect(confirmLocation).toHaveCount(0);
+  }
   await page.getByRole("button", { name: "Send SOS report" }).click();
   await expect(page.getByRole("link", { name: "Track this report" })).toBeVisible();
-  expect(submitted).toMatchObject({ reporting_for: "self", address: "Synthetic entrance" });
+  expect(submitted).toMatchObject({
+    reporting_for: mode === "elsewhere" ? "elsewhere" : "self",
+    address: "Synthetic entrance",
+    category: "road_collision",
+  });
+  if (mode === "confirmed") {
+    expect(submitted).toMatchObject({ latitude: 13.123456, longitude: 79.654321 });
+  } else {
+    expect(submitted).not.toHaveProperty("latitude");
+    expect(submitted).not.toHaveProperty("longitude");
+  }
 });
+}
+
+for (const mode of ["manual", "voice"] as const) {
+  test(`${mode} report waits for selected evidence and submits its attachment ID`, async ({ page }) => {
+    let finishUpload!: () => void;
+    let submitted: Record<string, unknown> | undefined;
+    const upload = new Promise<void>((resolve) => { finishUpload = resolve; });
+    await page.route("**/api/v1/public/evidence", async (route) => {
+      await upload;
+      await route.fulfill({ status: 201, json: { id: "fixture-photo" } });
+    });
+    await page.route("**/api/v1/incidents", (route) => {
+      submitted = route.request().postDataJSON();
+      return route.fulfill({ status: 201, json: { id: "fixture", case_id: "FIXTURE", tracking_code: "TRK-FIXTURE", pdf_url: "" } });
+    });
+    await page.route("**/api/v1/voice/extract", (route) => route.fulfill({ status: 503, json: { detail: "Fixture" } }));
+    await page.goto(`/report/${mode}`);
+    const description = "Synthetic emergency report with photo evidence.";
+    if (mode === "voice") {
+      await page.getByText("Type or paste emergency details", { exact: true }).click();
+      await page.getByLabel("Describe the emergency").fill(description);
+      await page.getByRole("button", { name: "Review typed report" }).click();
+      await page.getByPlaceholder("e.g. Near Bus Stand, Tirupati").fill("Synthetic entrance");
+    } else {
+      await page.getByLabel("Address or nearby landmark").fill("Synthetic entrance");
+      await page.getByLabel("What is happening?").fill(description);
+    }
+    const submit = page.getByRole("button", { name: mode === "voice" ? "Confirm & Submit Emergency Report" : "Submit emergency report" });
+    const request = page.waitForRequest((req) => req.url().endsWith("/api/v1/public/evidence"));
+    try {
+      await page.locator('input[type="file"]').setInputFiles({ name: "fixture.jpg", mimeType: "image/jpeg", buffer: Buffer.from("test photo") });
+      await request;
+      await expect(submit).toBeDisabled();
+      expect(submitted).toBeUndefined();
+    } finally {
+      finishUpload();
+    }
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => submitted?.evidence_ids).toEqual(["fixture-photo"]);
+  });
+}

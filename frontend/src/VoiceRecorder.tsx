@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, ApiError, ExtractedIncidentData, requestId, type TranscriptRevision } from "./api";
+import { api, ApiError, ExtractedIncidentData, requestId, submitEmergencyReport, uploadEmergencyEvidence, type TranscriptRevision } from "./api";
 import {
   ProviderHealth,
   VoiceReporterProps,
@@ -465,7 +465,7 @@ export function VoiceReporter({
         const file = files[i];
         const fd = new FormData();
         fd.append("file", file);
-        const res = await api<{ id: string; object_key: string }>("/public/evidence", "POST", fd);
+        const res = await uploadEmergencyEvidence(fd);
         const previewUrl = URL.createObjectURL(file);
         setEvidenceList((prev) => [...prev, { id: res.id, name: file.name, previewUrl }]);
       }
@@ -531,6 +531,7 @@ export function VoiceReporter({
   }
 
   async function submitIncident() {
+    if (submitting || evidenceBusy) return;
     if (invalidMeetingLocation) {
       setError("Enter at least three characters for the meeting landmark, or clear it.");
       return;
@@ -604,14 +605,14 @@ export function VoiceReporter({
           : {},
       };
 
-      const res = await api<{
+      const res = await submitEmergencyReport<{
         id: string;
         case_id: string;
         tracking_code: string;
         status: string;
         pdf_url: string;
         intake_coverage?: string | null;
-      }>("/incidents", "POST", payload);
+      }>("/incidents", payload);
 
       clearGuidedDraft();
       try { localStorage.removeItem("tera-voice-draft"); } catch { /* Receipt remains available. */ }
@@ -630,7 +631,7 @@ export function VoiceReporter({
         nav(`/track/${res.tracking_code}`);
       }
     } catch (err: any) {
-      setError(err.message || "Incident submission failed. Please retry.");
+      setError(err.message || "Delivery is unconfirmed. Retry this report when connected.");
     } finally {
       setSubmitting(false);
     }

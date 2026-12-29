@@ -79,7 +79,7 @@ export interface IncidentMarkerProps {
   address?: string;
   priority?: string;
   category?: string;
-  casualties_count?: number;
+  casualties_count?: number | null;
   status?: string;
   created_at?: string;
   priority_score?: number;
@@ -835,7 +835,7 @@ export function Map({
                       Category: <strong>{(inc.category || "emergency").replace(/_/g, " ")}</strong>
                     </div>
                     <div style={{ fontSize: "12px", color: "#cbd5e1", marginBottom: "4px" }}>
-                      Casualties: <strong>{inc.casualties_count || 1} patient(s)</strong>
+                      People needing assistance: <strong>{inc.casualties_count ?? "Unknown"}</strong>
                     </div>
                     {inc.address && (
                       <div style={{ fontSize: "11px", color: "#94a3b8", marginTop: "4px", lineHeight: 1.3 }}>

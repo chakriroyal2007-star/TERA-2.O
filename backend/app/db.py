@@ -17,6 +17,8 @@ is_supabase_transaction_pooler = (
 connect_args = {"check_same_thread": False} if is_sqlite else (
     {"prepare_threshold": None} if is_supabase_transaction_pooler else {}
 )
+if database_url.get_backend_name() == "postgresql" and "connect_timeout" not in database_url.query:
+    connect_args["connect_timeout"] = 4
 engine_kwargs = {"connect_args": connect_args}
 if is_sqlite or is_supabase_transaction_pooler:
     engine_kwargs["poolclass"] = NullPool
@@ -24,6 +26,7 @@ else:
     engine_kwargs["pool_pre_ping"] = True
     engine_kwargs["pool_size"] = 20
     engine_kwargs["max_overflow"] = 10
+    engine_kwargs["pool_timeout"] = 4
 
 engine = create_engine(database_url, **engine_kwargs)
 SessionLocal = sessionmaker(engine, expire_on_commit=False)

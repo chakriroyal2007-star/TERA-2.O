@@ -7,7 +7,7 @@ from botocore.exceptions import ClientError
 from botocore.config import Config
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
-from app.config import settings
+from app.config import media_storage_is_ephemeral, settings
 
 # Max audio size: 50 MB (supports extended emergency statements)
 MAX_AUDIO_BYTES = 50 * 1024 * 1024
@@ -105,6 +105,9 @@ def save_audio(data: bytes, mime_type: str, recording_id: str | None = None) -> 
         except Exception as exc:
             raise HTTPException(503, "Recording storage is temporarily unavailable. Please retry.") from exc
         return f"s3://{config.s3_bucket}/{key}", filename, len(data), checksum
+
+    if media_storage_is_ephemeral():
+        raise HTTPException(503, "Recording storage is unavailable. Use the manual report form.")
 
     file_path = os.path.join(ensure_local_storage_dir(), filename)
     with open(file_path, "wb") as f:

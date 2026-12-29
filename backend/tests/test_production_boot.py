@@ -109,6 +109,43 @@ def test_readiness_probe(client):
     assert res_api.status_code == 200
 
 
+def test_readiness_requires_the_deployed_schema(client, monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "deployed_migration_heads", lambda: {"new-revision"})
+    response = client.get("/api/v1/ready")
+    assert response.status_code == 503
+    assert response.json()["checks"]["database"] == "migration-required"
+
+
+def test_serverless_without_persistent_storage_keeps_text_intake_available(client, monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+
+    config = settings()
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(config, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr(config, "s3_endpoint", "")
+
+    readiness = client.get("/api/v1/ready")
+    assert readiness.status_code == 503
+    assert readiness.json()["checks"]["storage"] == "persistent-storage-required"
+    assert client.get("/api/v1/speech/health").json()["audio_processing_ready"] is False
+
+    audio = client.post("/api/v1/voice/transcribe", files={"file": ("fixture.wav", b"0" * 200, "audio/wav")})
+    assert audio.status_code == 503
+    image = BytesIO()
+    Image.new("RGB", (4, 4)).save(image, format="JPEG")
+    evidence = client.post("/api/v1/public/evidence", files={"file": ("fixture.jpg", image.getvalue(), "image/jpeg")})
+    assert evidence.status_code == 503
+    assert not list(tmp_path.iterdir())
+
+    report = client.post("/api/v1/incidents", json={
+        "category": "medical", "description": "Synthetic manual emergency report", "address": "Synthetic entrance",
+    })
+    assert report.status_code == 201
+
+
 def test_prometheus_metrics(client):
     res = client.get("/metrics")
     assert res.status_code == 200
@@ -262,5 +299,17 @@ def test_vercel_uses_integrated_postgres_with_the_psycopg_driver(monkeypatch):
         assert settings().database_url == (
             "postgresql+psycopg://postgres.tera:placeholder@aws-test.pooler.supabase.com:6543/postgres?connect_timeout=8&sslmode=require"
         )
+    finally:
+        settings.cache_clear()
+
+
+def test_vercel_requires_a_hosted_database(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("DATABASE_URL", "sqlite:////tmp/tera.db")
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    settings.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="requires a hosted PostgreSQL"):
+            settings()
     finally:
         settings.cache_clear()

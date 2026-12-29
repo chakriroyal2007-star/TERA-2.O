@@ -1,23 +1,68 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
-import { api, type ReportingFor } from "./api";
+import { requestId, submitEmergencyReport, type ReportingFor } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { ReportingForField } from "./components/ReportingForField";
 import { PublicNav } from "./Public";
 
 export function SosReport() {
-  const key = useRef(crypto.randomUUID());
+  const [key] = useState(requestId);
   const [reportingFor, setReportingFor] = useState<ReportingFor>();
+  const [category, setCategory] = useState("other");
   const [address, setAddress] = useState("");
   const [description, setDescription] = useState("");
+  const [fix, setFix] = useState<GeolocationCoordinates>();
+  const [confirmed, setConfirmed] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [locationError, setLocationError] = useState("");
+  const locationCall = useRef(0);
+
+  function changeReportingFor(value: ReportingFor | undefined) {
+    setReportingFor(value);
+    if (value === "elsewhere") {
+      locationCall.current++;
+      setFix(undefined);
+      setConfirmed(false);
+      setLocating(false);
+      setLocationError("");
+    }
+  }
+
+  function findPosition() {
+    setLocationError("");
+    setConfirmed(false);
+    setFix(undefined);
+    if (!navigator.geolocation) {
+      setLocationError("GPS is unavailable. You can report using the address or landmark.");
+      return;
+    }
+    const call = ++locationCall.current;
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        if (call !== locationCall.current) return;
+        setFix(coords);
+        setLocating(false);
+      },
+      () => {
+        if (call !== locationCall.current) return;
+        setLocationError("GPS is unavailable. You can report using the address or landmark.");
+        setLocating(false);
+      },
+      { enableHighAccuracy: true, timeout: 8_000, maximumAge: 0 },
+    );
+  }
+
   const submission = useMutation({
-    mutationFn: () => api<{ case_id: string; tracking_code: string }>("/public/incidents", "POST", {
-      category: "other",
+    mutationFn: () => submitEmergencyReport<{ case_id: string; tracking_code: string; intake_coverage?: string }>("/public/incidents", {
+      category,
       reporting_for: reportingFor,
       address: address.trim(),
       description: description.trim(),
-      idempotency_key: key.current,
+      latitude: confirmed && reportingFor !== "elsewhere" ? fix?.latitude : undefined,
+      longitude: confirmed && reportingFor !== "elsewhere" ? fix?.longitude : undefined,
+      idempotency_key: key,
     }),
   });
 
@@ -32,6 +77,12 @@ export function SosReport() {
           {submission.data ? (
             <>
               <p>Case {submission.data.case_id}</p>
+              {submission.data.intake_coverage === "outside" && (
+                <p role="status">No staffed TERA coverage was found for this location and emergency type.</p>
+              )}
+              {submission.data.intake_coverage === "location_unknown" && (
+                <p role="status">Staffed coverage could not be checked without a confirmed incident pin.</p>
+              )}
               <Link to={"/track/" + encodeURIComponent(submission.data.tracking_code)}>Track this report</Link>
             </>
           ) : (
@@ -41,7 +92,17 @@ export function SosReport() {
                 submission.mutate();
               }
             }}>
-              <ReportingForField value={reportingFor} onChange={setReportingFor} />
+              <ReportingForField value={reportingFor} onChange={changeReportingFor} />
+              <label>
+                Emergency category
+                <select value={category} onChange={(event) => setCategory(event.target.value)}>
+                  <option value="other">Other or unsure</option>
+                  <option value="medical">Medical</option>
+                  <option value="road_collision">Road collision</option>
+                  <option value="fire">Fire</option>
+                  <option value="disaster">Disaster</option>
+                </select>
+              </label>
               <label>
                 Emergency address or landmark
                 <input required minLength={3} maxLength={500} value={address}
@@ -52,6 +113,21 @@ export function SosReport() {
                 <textarea required minLength={10} maxLength={5000} value={description}
                   onChange={(event) => setDescription(event.target.value)} />
               </label>
+              {reportingFor !== "elsewhere" && (
+                <div>
+                  <button type="button" className="secondary"
+                    disabled={locating || submission.isPending} onClick={findPosition}>
+                    {locating ? "Finding your GPS position…" : "Find my GPS position"}
+                  </button>
+                  {fix && (
+                    <label className="checkbox-row">
+                      <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
+                      Use this GPS position as the emergency location (about {Math.ceil(fix.accuracy)} m accuracy)
+                    </label>
+                  )}
+                  {locationError && <p role="status">{locationError}</p>}
+                </div>
+              )}
               <ErrorBox error={submission.error} />
               {submission.isError && <p role="status">Delivery is unconfirmed. You can retry this report.</p>}
               <button className="primary" disabled={submission.isPending || address.trim().length < 3 || description.trim().length < 10}>

@@ -1,5 +1,22 @@
 # TERA production readiness
 
+## December 29 emergency workflow audit
+
+**Decision: keep TERA in preview.** The primary public site served the landing and report pages over HTTPS. Its API health and readiness probes each timed out on a 24-second retry, even though the speech status endpoint responded. The older documented hostname returned HTML for API paths. These were read-only checks. The emergency drills ran against disposable local PostgreSQL and Redis with synthetic staff, facilities and patient information.
+
+The source changes preserve unknown incident locations and assistance counts in the control room. Quick SOS can include a category and an explicitly confirmed incident pin. Voice and manual submissions wait for selected evidence, cap waiting time, and distinguish a saved report from confirmed dispatch. Hospital workspace choices and duplicate review respect organization access. The readiness endpoint checks the deployed migration, and Vercel requires hosted PostgreSQL and persistent object storage for media. Vercel function scratch storage is instance-local. The repository also requires a running coordination worker for reservation expiry and follow-up. [Vercel runtime documentation](https://vercel.com/docs/functions/runtimes)
+
+The audit passed 238 backend tests and 16 frontend tests. A focused backend rerun covered the final duplicate-review change. The production web build succeeded. Across the main Chrome run and focused runs, 60 distinct scenarios passed, including two local Whisper inputs, consent-based submission, single- and multi-crew handover, map fallback, and reconnecting staff and responder workflows. The native PostgreSQL recovery drill restored migration `0066`, cases, missions and referrals into an empty database and rejected a restore into a populated target. A production-mode loopback HTTPS smoke test verified secure staff cookies, retry-safe receipt, private tracking and a live reservation worker on the restored database. Podman's Linux VM was unavailable locally, and DNS failures prevented the npm advisory check.
+
+Before relying on TERA operationally, record the following on the intended deployment:
+
+1. A healthy migrated database, shared Redis, protected receipt and attachment storage, a live reservation worker, and an approved alerting and recovery drill that restores both records and evidence.
+2. A staffed desk and named ambulance and emergency department partners. Run timed drills for report receipt, missed acknowledgements, alternate hospitals, handover and independent phone or radio fallback.
+3. Physical phone checks for microphone, GPS, reconnection and responder notifications. Measure load and recovery against the operating partner's agreed targets.
+4. Operating, clinical and privacy approval, including review of the languages and emergency guidance made available to the public.
+
+In India, direct callers who need immediate police, fire or medical help to **112**. [Ministry of Home Affairs ERSS](https://www.mha.gov.in/emergency-response-support-system-erss)
+
 ## Dispatch and handoff acceptance
 
 Migration `0064` records the case owner and a pending handoff. Assign each desk a supervisor and agree on the ownership deadline, crew and hospital acknowledgement deadlines, and the phone or radio fallback. The open case stays with its current owner until the recipient accepts. The desk flags an unclaimed case, an overdue handoff, an unavailable owner, and unconfirmed police delivery. Supervisors can take over and staff can record the outcome of a fallback call. These warnings appear in the staff dashboard. Arrange desk coverage and an independent fallback channel for times when the dashboard is unavailable.

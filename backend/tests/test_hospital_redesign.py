@@ -170,3 +170,25 @@ def test_hospital_onboarding_and_referral_lifecycle(client, staff, authenticated
     ho_res = hospital_client.post(f"/api/v1/referrals/{ref_id}/handover")
     assert ho_res.status_code == 200, ho_res.text
     assert ho_res.json()["status"] == "handed_over"
+def test_hospital_workspace_lists_and_selects_organization_facilities(staff, authenticated):
+    from app.db import SessionLocal
+    from app.models import Hospital, Organization
+
+    with SessionLocal() as db:
+        another_org = Organization(name="Separate hospital organization")
+        db.add(another_org)
+        db.flush()
+        second = Hospital(name="Second facility in the same organization", organization_id=staff["hospital_org"])
+        outside = Hospital(name="Separate organization facility", organization_id=another_org.id)
+        db.add_all([second, outside])
+        db.commit()
+        second_id, outside_id = second.id, outside.id
+
+    hospital = authenticated("hospital")
+    options = hospital.get("/api/v1/hospitals").json()
+    assert {item["id"] for item in options} == {staff["hospital_id"], second_id}
+    route = "/api/v1/auth/set-hospital"
+    assert hospital.post(route, json={"hospital_id": second_id}).status_code == 200
+    assert hospital.post(route, json={"hospital_id": outside_id}).status_code == 404
+    assert hospital.get("/api/v1/hospital/profile").json()["hospital"]["id"] == second_id
+    assert authenticated("citizen").post(route, json={"hospital_id": second_id}).status_code == 403

@@ -19,11 +19,11 @@ test("typed recovery uses voice review and submits after extraction fails", asyn
   await expect(page.locator(".transcript-textarea")).toHaveValue(source);
   await page.getByPlaceholder("e.g. Near Bus Stand, Tirupati").fill("Synthetic station entrance");
   await page.getByLabel("Latitude (optional)").fill("13.123456");
-  await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+  await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
   await expect(page.getByText("Enter both coordinates within their valid ranges, or clear both values.")).toBeVisible();
   expect(submitted).toBeUndefined();
   await page.getByLabel("Longitude (optional)").fill("79.654321");
-  await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+  await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
   await expect.poll(() => submitted).toMatchObject({
     description: source, guided_source_text: source, guided_text_source: "typed",
     address: "Synthetic station entrance", casualties_count: null, latitude: 13.123456, longitude: 79.654321,
@@ -63,10 +63,10 @@ test("same-tab reload restores typed and reviewed fields with the original retry
   await expect(page.getByLabel("People requiring assistance")).toHaveValue("0");
   await expect(page.getByPlaceholder("e.g. Near Bus Stand, Tirupati")).toHaveValue("Selected station entrance");
 
-  await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+  await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
   await expect(page.getByText("Simulated transient response loss")).toBeVisible();
   await page.reload();
-  await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+  await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
   await expect.poll(() => attempts.length).toBe(2);
   expect(attempts[1]).toMatchObject({
     idempotency_key: attempts[0].idempotency_key, casualties_count: 0, reporting_for: "nearby",
@@ -95,7 +95,7 @@ test("live extraction fills the assistance count after an explicit safe-count co
   const response = page.waitForResponse((res) =>
     res.url().endsWith("/api/v1/incidents") && res.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+  await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
   const submitted = await response;
   expect(submitted.status()).toBe(201);
   expect(submitted.request().postDataJSON()).toMatchObject({ casualties_count: 10, guided_text_source: "typed" });

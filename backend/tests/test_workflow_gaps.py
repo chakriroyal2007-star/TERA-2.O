@@ -185,10 +185,21 @@ def test_workflow_gaps_suite(staff, authenticated):
             status="reported",
             tracking_hash="trk_gap_far",
         )
-        db.add_all([inc_dup, inc_far])
+        inc_separate = Incident(
+            organization_id=db.get(User, staff["hospital"]).organization_id,
+            category="traffic",
+            description="Synthetic case managed by a separate organization",
+            address="Synthetic entrance",
+            latitude=12.9760,
+            longitude=77.6010,
+            status="reported",
+            tracking_hash="trk_gap_separate",
+        )
+        db.add_all([inc_dup, inc_far, inc_separate])
         db.commit()
         dup_id = inc_dup.id
         far_id = inc_far.id
+        separate_id = inc_separate.id
 
     dup_search = operator.get(f"/api/v1/incidents/{inc1_id}/duplicates?radius_meters=1000")
     assert dup_search.status_code == 200
@@ -196,6 +207,7 @@ def test_workflow_gaps_suite(staff, authenticated):
     dup_ids = [d["id"] for d in dup_list]
     assert dup_id in dup_ids
     assert far_id not in dup_ids
+    assert separate_id not in dup_ids
 
     # Merge inc_dup into inc1
     merge_res = operator.post(

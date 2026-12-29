@@ -118,15 +118,19 @@ def settings():
     if os.getenv("VERCEL"):
         configured = urlsplit(s.database_url)
         if configured.scheme == "sqlite" or configured.hostname in ("postgres", "localhost", "127.0.0.1", "::1"):
-            s.database_url = os.environ.get("POSTGRES_URL") or "sqlite:////tmp/tera.db"
+            hosted_database_url = os.environ.get("POSTGRES_URL")
+            if not hosted_database_url:
+                raise RuntimeError("Vercel requires a hosted PostgreSQL connection")
+            s.database_url = hosted_database_url
         parsed = urlsplit(s.database_url)
-        if parsed.scheme in ("postgres", "postgresql", "postgresql+psycopg"):
-            # Marketplace connection strings can include parameters for JavaScript drivers.
-            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-            for key in ("pgbouncer", "connection_limit", "pool_timeout", "workaround", "supa"):
-                query.pop(key, None)
-            query.setdefault("sslmode", "require")
-            s.database_url = urlunsplit(parsed._replace(scheme="postgresql+psycopg", query=urlencode(query)))
+        if parsed.scheme not in ("postgres", "postgresql", "postgresql+psycopg") or not parsed.hostname:
+            raise RuntimeError("Vercel requires a hosted PostgreSQL connection")
+        # Marketplace connection strings can include parameters for JavaScript drivers.
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        for key in ("pgbouncer", "connection_limit", "pool_timeout", "workaround", "supa"):
+            query.pop(key, None)
+        query.setdefault("sslmode", "require")
+        s.database_url = urlunsplit(parsed._replace(scheme="postgresql+psycopg", query=urlencode(query)))
         if not s.public_url or "localhost" in s.public_url:
             s.public_url = "https://tera-2-0.vercel.app"
     if len(s.secret_key) < 32:
@@ -160,3 +164,7 @@ def settings():
             if ph in s.database_url.lower():
                 raise RuntimeError(f"Production mode refuses to start with placeholder DATABASE_URL password containing '{ph}'")
     return s
+
+
+def media_storage_is_ephemeral() -> bool:
+    return os.getenv("VERCEL") == "1" and not settings().s3_endpoint

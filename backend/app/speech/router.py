@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, R
 from fastapi.responses import Response as FastApiResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select, text
-from app.config import settings
+from app.config import media_storage_is_ephemeral, settings
 from app.db import get_db
 from app.models import (
     Incident,
@@ -114,6 +114,12 @@ async def speech_health():
     Check speech provider configuration, connectivity, and dependencies truthfully.
     Never reports ONLINE if API keys or provider dependencies are missing.
     """
+    if media_storage_is_ephemeral():
+        return ProviderHealth(
+            status="OFFLINE", provider=settings().speech_provider,
+            message="Recording storage is unavailable. Use the manual report form.",
+            audio_processing_ready=False, ffmpeg_available=False,
+        )
     provider = get_speech_provider()
     return await provider.get_health()
 

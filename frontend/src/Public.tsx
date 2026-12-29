@@ -34,7 +34,7 @@ import {
   User,
   Phone,
 } from "lucide-react";
-import { api, apiUrl, date, label, requestId, type ReporterMeetingLocation, type ReportingFor } from "./api";
+import { api, apiUrl, date, label, requestId, submitEmergencyReport, uploadEmergencyEvidence, type ReporterMeetingLocation, type ReportingFor } from "./api";
 import {
   PageHead,
   ErrorBox,
@@ -429,7 +429,7 @@ export function Landing() {
       <footer>
         <Brand />
         <div style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "0.78rem", color: "var(--muted)", maxWidth: "600px" }}>
-          <span>Temporal Emergency Resource Allocation & Coordination (TERA 112/108)</span>
+          <span>Temporal Emergency Resource Allocation & Coordination (TERA)</span>
           <span style={{ fontSize: "0.74rem" }}>
             For immediate emergency assistance in India, <a href="tel:112">call 112</a>.
           </span>
@@ -588,14 +588,14 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
             ? `Phone: ${v.reporter_phone}`
             : v.reporter_name || null;
 
-        return await api<{
+        return await submitEmergencyReport<{
           id: string;
           case_id: string;
           tracking_code: string;
           status: string;
           pdf_url: string;
           intake_coverage?: string | null;
-        }>("/incidents", "POST", {
+        }>("/incidents", {
           category: v.category,
           reporting_for: reportingFor,
           description: v.description,
@@ -703,7 +703,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
         const file = files[i];
         const fd = new FormData();
         fd.append("file", file);
-        const res = await api<{ id: string; object_key: string }>("/public/evidence", "POST", fd);
+        const res = await uploadEmergencyEvidence(fd);
         const previewUrl = URL.createObjectURL(file);
         setEvidenceList((prev) => [...prev, { id: res.id, name: file.name, previewUrl }]);
       }
@@ -764,6 +764,9 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
             </p>
             {submittedIncident.intake_coverage === "outside" && (
               <p role="status">No staffed pilot coverage was found when the report was received. <a href="tel:112">Call 112</a> for immediate help.</p>
+            )}
+            {submittedIncident.intake_coverage === "location_unknown" && (
+              <p role="status">Staffed coverage could not be checked without a confirmed incident pin.</p>
             )}
 
             <div
@@ -977,10 +980,10 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
             <span style={{ fontSize: "1.4rem" }}>🚨</span>
             <div>
               <strong style={{ color: "#f87171", fontSize: "0.95rem", display: "block" }}>
-                Immediate Life-Threatening Situation?
+                Need immediate emergency help in India?
               </strong>
               <span style={{ color: "#cbd5e1", fontSize: "0.82rem" }}>
-                Contact national emergency authorities immediately. Every second counts.
+                Call 112 now. TERA forwards reports for review in participating service areas.
               </span>
             </div>
           </div>
@@ -1001,25 +1004,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 boxShadow: "0 2px 8px rgba(220, 38, 38, 0.4)",
               }}
             >
-              📞 Call 112 (National)
-            </a>
-            <a
-              href="tel:108"
-              style={{
-                background: "#b91c1c",
-                color: "#ffffff",
-                padding: "8px 14px",
-                borderRadius: "6px",
-                textDecoration: "none",
-                fontWeight: 700,
-                fontSize: "0.85rem",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                boxShadow: "0 2px 8px rgba(185, 28, 28, 0.4)",
-              }}
-            >
-              🚑 Call 108 (Ambulance)
+              📞 Call 112
             </a>
           </div>
         </div>
@@ -1080,7 +1065,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               <form
                 className="data-form"
                 onSubmit={form.handleSubmit((v) => {
-                  if (!invalidMeetingLocation) m.mutate(v);
+                  if (!invalidMeetingLocation && !evidenceBusy && !m.isPending) m.mutate(v);
                 })}
               >
                 <div
@@ -1319,6 +1304,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                       <input
                         type="file"
                         multiple
+                        disabled={evidenceBusy || m.isPending}
                         accept="image/jpeg,image/png,image/webp,audio/wav,audio/webm"
                         style={{ display: "none" }}
                         onChange={(e) => handleEvidenceUpload(e.target.files)}
@@ -1337,8 +1323,8 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
 
                 <p><a href="#reporter-meeting-point">Add a separate crew meeting point (optional)</a></p>
                 {invalidMeetingLocation && <p role="alert">Enter at least three characters for the meeting landmark, or clear it.</p>}
-                <button className="primary" disabled={m.isPending || invalidMeetingLocation} style={{ marginTop: "1rem" }}>
-                  {m.isPending ? "Submitting to Dispatch…" : "Submit emergency report"}
+                <button className="primary" disabled={m.isPending || evidenceBusy || invalidMeetingLocation} style={{ marginTop: "1rem" }}>
+                  {m.isPending ? "Submitting report…" : "Submit emergency report"}
                   <ArrowUpRight size={18} />
                 </button>
               </form>

@@ -120,7 +120,7 @@ export function RecordingControls({
           />
           <span style={{ fontWeight: 600, color: "#f8fafc" }}>
             {healthData?.status === "ONLINE"
-              ? healthData.provider === "local-whisper" ? "On-device voice recognition ready" : "Voice recognition ready"
+              ? healthData.provider === "local-whisper" ? "Server-based voice recognition ready" : "Voice recognition ready"
               : healthData?.status === "DEGRADED"
                 ? "Speech Engine Degraded"
                 : healthData?.status === "OFFLINE"

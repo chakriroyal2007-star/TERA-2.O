@@ -477,6 +477,7 @@ export function ReviewForm({
             <input
               type="file"
               multiple
+              disabled={submitting || evidenceBusy}
               accept="image/jpeg,image/png,image/webp,audio/wav,audio/webm"
               style={{ display: "none" }}
               onChange={(e) => handleEvidenceUpload(e.target.files)}
@@ -498,9 +499,9 @@ export function ReviewForm({
           type="button"
           className="primary large-submit-btn"
           onClick={submitIncident}
-          disabled={submitting}
+          disabled={submitting || evidenceBusy || followBusy}
         >
-          {submitting ? "Submitting to Dispatch…" : "Confirm & Dispatch Emergency Report"}
+          {submitting ? "Submitting report…" : "Confirm & Submit Emergency Report"}
           <ArrowUpRight size={18} />
         </button>
       </div>

@@ -27,7 +27,7 @@ for (const { wav, landmark, total, safe } of scenarios) {
       );
       const page = await context.newPage();
       await page.goto("/report/voice");
-      await expect(page.getByText("On-device voice recognition ready")).toBeVisible();
+      await expect(page.getByText("Server-based voice recognition ready")).toBeVisible();
       await page.getByLabel("Spoken language selector").selectOption("en");
       await page.getByRole("button", { name: "Start Recording" }).click();
       await expect.poll(async () => {
@@ -61,7 +61,7 @@ for (const { wav, landmark, total, safe } of scenarios) {
       const submission = page.waitForResponse((response) =>
         response.url().endsWith("/api/v1/incidents") && response.request().method() === "POST",
       );
-      await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+      await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
       const saved = await submission;
       expect(saved.status()).toBe(201);
       const { id } = await saved.json();

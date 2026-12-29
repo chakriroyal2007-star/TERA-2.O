@@ -35,7 +35,7 @@ test("citizen → operator → responder → hospital → closure survives porta
   if (voiceFixture) {
     await page.context().grantPermissions(["microphone"]);
     await page.goto("/report/voice");
-    await expect(page.getByText("On-device voice recognition ready")).toBeVisible();
+    await expect(page.getByText("Server-based voice recognition ready")).toBeVisible();
     await page.getByLabel("Spoken language selector").selectOption("en");
     await page.getByRole("button", { name: "Start Recording" }).click();
     await expect(page.getByRole("button", { name: "Done", exact: true })).toBeVisible();
@@ -56,7 +56,7 @@ test("citizen → operator → responder → hospital → closure survives porta
     await page.getByLabel("Latitude (optional)").fill("13.630000");
     await page.getByLabel("Longitude (optional)").fill("79.410000");
     await capture(page, "02-extraction-and-pin");
-    await page.getByRole("button", { name: "Confirm & Dispatch Emergency Report" }).click();
+    await page.getByRole("button", { name: "Confirm & Submit Emergency Report" }).click();
     await expect(page.getByRole("heading", { name: "Emergency Report Submitted Successfully" })).toBeVisible();
     await capture(page, "03-case-and-tracking-receipt");
     const pdfLink = page.getByRole("link", { name: "Download incident report PDF" });

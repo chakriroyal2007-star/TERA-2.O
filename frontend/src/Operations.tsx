@@ -584,14 +584,14 @@ export function OperatorControlRoom({ user }: { user: User }) {
 
   // Prepare map data
   const mapIncidents: IncidentMarkerProps[] = useMemo(() => {
-    return (incidentsQuery.data?.items || []).map((i) => ({
+    return (incidentsQuery.data?.items || []).filter((i) => i.latitude != null && i.longitude != null).map((i) => ({
       id: i.id,
       case_id: i.case_id || i.id.slice(0, 8).toUpperCase(),
-      latitude: Number(i.latitude || 13.6288),
-      longitude: Number(i.longitude || 79.4192),
+      latitude: Number(i.latitude),
+      longitude: Number(i.longitude),
       priority: i.priority,
       category: i.category,
-      casualties_count: i.casualties_count || 1,
+      casualties_count: i.casualties_count,
       status: i.status,
       address: i.address,
       created_at: i.created_at,
@@ -599,22 +599,25 @@ export function OperatorControlRoom({ user }: { user: User }) {
   }, [incidentsQuery.data]);
 
   const mapAmbulances: AmbulanceMarkerProps[] = useMemo(() => {
-    return (fleetQuery.data || []).map((a: any) => {
-      const sim = simAmbulanceCoords[a.id];
-      return {
+    return (fleetQuery.data || []).flatMap((a: any) => {
+      const sim = demoMode ? simAmbulanceCoords[a.id] : undefined;
+      const latitude = sim?.lat ?? a.current_latitude;
+      const longitude = sim?.lng ?? a.current_longitude;
+      if (latitude == null || longitude == null) return [];
+      return [{
         id: a.id,
         registration: a.registration,
-        latitude: sim ? sim.lat : Number(a.current_latitude || 13.6288),
-        longitude: sim ? sim.lng : Number(a.current_longitude || 79.4192),
-        speed: sim ? sim.speed : Number(a.current_speed || 0),
+        latitude: Number(latitude),
+        longitude: Number(longitude),
+        speed: sim?.speed ?? a.current_speed ?? undefined,
         status: sim ? sim.status : a.available ? "available" : "busy",
         vehicleType: a.vehicle_type,
         driverName: a.driver_name,
         driverPhone: a.driver_phone,
-        patientCapacity: a.patient_capacity || 2,
-      };
+        patientCapacity: a.patient_capacity,
+      }];
     });
-  }, [fleetQuery.data, simAmbulanceCoords]);
+  }, [demoMode, fleetQuery.data, simAmbulanceCoords]);
 
   const mapHospitals: HospitalMarkerProps[] = useMemo(() => {
     return (hospitalsQuery.data || []).filter((h: any) => h.latitude != null && h.longitude != null).map((h: any) => ({
@@ -638,6 +641,8 @@ export function OperatorControlRoom({ user }: { user: User }) {
 
   // Ranked Queue List
   const rankedQueue = priorityRankingQuery.data?.ranked_queue || [];
+  const queueIncidents = incidentsQuery.data?.items ?? [];
+  const fleet = fleetQuery.data ?? [];
 
   return (
     <div className="control-room-shell">
@@ -779,11 +784,11 @@ export function OperatorControlRoom({ user }: { user: User }) {
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #334155", paddingBottom: "8px" }}>
             <strong style={{ fontSize: "13px", color: "#f8fafc", display: "flex", alignItems: "center", gap: "6px" }}>
               <TrendingUp size={16} color="#ef4444" />
-              Priority-Ranked Queue ({rankedQueue.length || mapIncidents.length})
+              {rankedQueue.length ? "Priority-Ranked Queue" : "Incident Queue"} ({rankedQueue.length || queueIncidents.length})
             </strong>
-            <span style={{ fontSize: "10px", color: "#94a3b8", background: "#1e293b", padding: "2px 6px", borderRadius: "4px" }}>
+            {!!rankedQueue.length && <span style={{ fontSize: "10px", color: "#94a3b8", background: "#1e293b", padding: "2px 6px", borderRadius: "4px" }}>
               Normalized 0-100
-            </span>
+            </span>}
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -822,7 +827,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
                       </div>
 
                       <div style={{ fontSize: "11px", color: "#cbd5e1" }}>
-                        {label(item.category || "emergency")} · <strong>{item.patient_count || 1} patient(s)</strong>
+                        {label(item.category || "emergency")} · Assistance count: <strong>{item.patient_count ?? "Unknown"}</strong>
                       </div>
 
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", color: "#94a3b8" }}>
@@ -834,18 +839,18 @@ export function OperatorControlRoom({ user }: { user: User }) {
                     </div>
                   );
                 })
-              : mapIncidents.map((inc, idx) => (
+              : queueIncidents.map((inc) => (
                   <div
-                    key={`pq-fallback-${inc.id || idx}`}
+                    key={inc.id}
                     className={`incident-queue-card ${selectedIncident?.id === inc.id ? "selected" : ""}`}
-                    onClick={() => setSelectedIncidentId(inc.id || null)}
+                    onClick={() => setSelectedIncidentId(inc.id)}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between" }}>
-                      <strong style={{ fontSize: "12px", color: "#38bdf8" }}>{inc.case_id}</strong>
+                      <strong style={{ fontSize: "12px", color: "#38bdf8" }}>{inc.case_id || inc.id.slice(0, 8).toUpperCase()}</strong>
                       <Badge value={inc.priority || "unassessed"} />
                     </div>
                     <div style={{ fontSize: "11px", color: "#cbd5e1" }}>
-                      {label(inc.category)} · {inc.casualties_count} patients
+                      {label(inc.category)} · Assistance count: {inc.casualties_count ?? "Unknown"}
                     </div>
                   </div>
                 ))}
@@ -882,10 +887,11 @@ export function OperatorControlRoom({ user }: { user: User }) {
                   <Badge value={selectedIncident.priority || "unassessed"} />
                 </div>
                 <div style={{ fontSize: "12px", color: "#cbd5e1", marginBottom: "2px" }}>
-                  Category: <strong>{label(selectedIncident.category)}</strong> · Casualties: <strong>{selectedIncident.casualties_count || 1}</strong>
+                  Category: <strong>{label(selectedIncident.category)}</strong> · People needing assistance: <strong>{selectedIncident.casualties_count ?? "Unknown"}</strong>
                 </div>
                 <div style={{ fontSize: "11px", color: "#94a3b8" }}>
-                  📍 {selectedIncident.address || "Location specified on map"}
+                  📍 {selectedIncident.address || "No address recorded"}
+                  {selectedIncident.latitude == null || selectedIncident.longitude == null ? " · No incident pin" : ""}
                 </div>
               </div>
 
@@ -901,14 +907,14 @@ export function OperatorControlRoom({ user }: { user: User }) {
                     Dynamic Priority Scoring Breakdown:
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-                    <div>Severity: <strong>+{selectedIncident.priority_breakdown.severity_contribution || 40} pts</strong></div>
-                    <div>Wait Time: <strong>+{selectedIncident.priority_breakdown.waiting_time_contribution || 12.5} pts</strong></div>
-                    <div>Patients: <strong>+{selectedIncident.priority_breakdown.patient_count_contribution || 10} pts</strong></div>
-                    <div>Urgency: <strong>+{selectedIncident.priority_breakdown.resource_urgency_contribution || 15} pts</strong></div>
+                    <div>Severity: <strong>{selectedIncident.priority_breakdown.severity_contribution ?? "—"}</strong></div>
+                    <div>Wait Time: <strong>{selectedIncident.priority_breakdown.waiting_time_contribution ?? "—"}</strong></div>
+                    <div>Patients: <strong>{selectedIncident.priority_breakdown.patient_count_contribution ?? "—"}</strong></div>
+                    <div>Urgency: <strong>{selectedIncident.priority_breakdown.resource_urgency_contribution ?? "—"}</strong></div>
                   </div>
                   <div style={{ marginTop: "6px", paddingTop: "6px", borderTop: "1px solid #334155", display: "flex", justifyContent: "space-between" }}>
                     <span style={{ color: "#94a3b8" }}>Calculated Score:</span>
-                    <strong style={{ color: "#10b981", fontSize: "12px" }}>{selectedIncident.priority_score || 77.5} / 100</strong>
+                    <strong style={{ color: "#10b981", fontSize: "12px" }}>{selectedIncident.priority_score ?? "—"} / 100</strong>
                   </div>
                 </div>
               )}
@@ -1039,36 +1045,16 @@ export function OperatorControlRoom({ user }: { user: User }) {
       <footer className="control-room-bottom-analytics">
         <div className="cr-metric-card">
           <span>Active Incidents</span>
-          <strong>{incidentsQuery.data?.total || mapIncidents.length}</strong>
-          <small>Monitored in real-time</small>
+          <strong>{incidentsQuery.data?.total ?? "—"}</strong>
+          <small>{mapIncidents.length} mapped on this page</small>
         </div>
 
         <div className="cr-metric-card">
           <span>Available Ambulances</span>
           <strong style={{ color: "#10b981" }}>
-            {mapAmbulances.filter((a) => a.status === "available").length}
+            {fleetQuery.data ? fleet.filter((a) => a.available).length : "—"}
           </strong>
-          <small>Of {mapAmbulances.length} fleet units</small>
-        </div>
-
-        <div className="cr-metric-card">
-          <span>Dispatched Ambulances</span>
-          <strong style={{ color: "#38bdf8" }}>
-            {mapAmbulances.filter((a) => a.status !== "available").length}
-          </strong>
-          <small>En route or on-scene</small>
-        </div>
-
-        <div className="cr-metric-card">
-          <span>Avg Response Time</span>
-          <strong style={{ color: "#f59e0b" }}>8.4 mins</strong>
-          <small>Dijkstra optimized</small>
-        </div>
-
-        <div className="cr-metric-card">
-          <span>Avg Waiting Time</span>
-          <strong style={{ color: "#38bdf8" }}>3.2 mins</strong>
-          <small>Dynamic priority queue</small>
+          <small>{mapAmbulances.length} fleet units with a mapped position</small>
         </div>
 
         <div className="cr-metric-card">
@@ -1080,11 +1066,13 @@ export function OperatorControlRoom({ user }: { user: User }) {
         </div>
 
         <div className="cr-metric-card">
-          <span>Patients Served</span>
+          <span>Known assistance count</span>
           <strong style={{ color: "#c084fc" }}>
-            {mapIncidents.reduce((acc, i) => acc + (i.casualties_count || 1), 0)}
+            {queueIncidents.some((i) => i.casualties_count != null)
+              ? queueIncidents.reduce((acc, i) => acc + (i.casualties_count ?? 0), 0)
+              : "—"}
           </strong>
-          <small>Zero capacity violations</small>
+          <small>From reports on this page</small>
         </div>
       </footer>
     </div>
@@ -3713,6 +3701,7 @@ export function Hospitals({ user }: { user: User }) {
   // If coordinator is not yet registered or wants to reconfigure:
   if (user.role === "hospital") {
     if (profile.isLoading) return <Loading />;
+    if (profile.isError) return <ErrorBox error={profile.error} />;
     if (!profile.data?.registered || isEditing) {
       return (
         <HospitalOnboardingWizard
@@ -3727,16 +3716,17 @@ export function Hospitals({ user }: { user: User }) {
       );
     }
     return (
-      <HospitalOperationsDashboard
-        hospital={profile.data.hospital}
-        referrals={referrals.data || []}
-        onEditProfile={() => setIsEditing(true)}
-        hospitalsList={allHospitals.data || []}
-        onSwitchHospital={(hId: string) => {
-          setActiveHospitalId(hId);
-          switchHospitalMutation.mutate(hId);
-        }}
-      />
+      <>
+        <ErrorBox error={switchHospitalMutation.error || referrals.error} />
+        <HospitalOperationsDashboard
+          hospital={profile.data.hospital}
+          referrals={referrals.data || []}
+          onEditProfile={() => setIsEditing(true)}
+          hospitalsList={allHospitals.data || []}
+          onSwitchHospital={(hId: string) => switchHospitalMutation.mutate(hId)}
+          switchingHospital={switchHospitalMutation.isPending}
+        />
+      </>
     );
   }
 
@@ -3762,7 +3752,7 @@ export function Hospitals({ user }: { user: User }) {
                   <div>
                     <h3 style={{ margin: 0 }}>{h.name}</h3>
                     <span style={{ fontSize: "0.8rem", color: "var(--muted)" }}>
-                      {h.hospital_type || "General Hospital"} · {h.address || h.city || "Tirupati"}
+                      {h.hospital_type || "General Hospital"}{(h.address || h.city) && ` · ${h.address || h.city}`}
                     </span>
                   </div>
                   <Badge value={h.operating_status || "Operational"} />
@@ -4500,12 +4490,14 @@ function HospitalOperationsDashboard({
   onEditProfile,
   hospitalsList,
   onSwitchHospital,
+  switchingHospital,
 }: {
   hospital: any;
   referrals: any[];
   onEditProfile: () => void;
   hospitalsList?: any[];
   onSwitchHospital?: (id: string) => void;
+  switchingHospital?: boolean;
 }) {
   const [tab, setTab] = useState<"overview" | "referrals" | "arrivals" | "beds" | "departments" | "capabilities" | "history">("overview");
   const [rejectingRefId, setRejectingRefId] = useState<string | null>(null);
@@ -4614,6 +4606,7 @@ function HospitalOperationsDashboard({
             <select
               id="hosp-station-switch"
               value={hospital.id}
+              disabled={switchingHospital}
               onChange={(e) => onSwitchHospital(e.target.value)}
               style={{
                 padding: "6px 12px",
@@ -4625,7 +4618,7 @@ function HospitalOperationsDashboard({
             >
               {hospitalsList.map((h: any) => (
                 <option key={h.id} value={h.id}>
-                  {h.name} ({h.city || "Bangalore"})
+                  {h.name}{h.city && ` (${h.city})`}
                 </option>
               ))}
             </select>

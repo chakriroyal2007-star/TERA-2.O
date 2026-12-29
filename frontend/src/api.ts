@@ -103,6 +103,29 @@ export async function api<T = any>(
   }
   return res.json();
 }
+
+async function sendEmergencyRequest<T>(path: string, body: unknown, timeout: number, timeoutMessage: string): Promise<T> {
+  const request = new AbortController();
+  const timer = setTimeout(() => request.abort(), timeout);
+  try {
+    return await api<T>(path, "POST", body, false, request.signal);
+  } catch (error) {
+    if (request.signal.aborted) {
+      throw new Error(timeoutMessage);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function submitEmergencyReport<T>(path: "/incidents" | "/public/incidents", body: unknown): Promise<T> {
+  return sendEmergencyRequest(path, body, 15_000, "TERA did not confirm receipt in time. Retry this report when connected.");
+}
+
+export function uploadEmergencyEvidence(body: FormData): Promise<{ id: string }> {
+  return sendEmergencyRequest("/public/evidence", body, 25_000, "The attachment timed out. Retry it or submit the report without it.");
+}
 export interface User {
   id: string;
   email: string;
@@ -169,7 +192,7 @@ export interface Incident {
   priority_breakdown?: any;
   detected_language?: string;
   english_translation?: string;
-  casualties_count?: number;
+  casualties_count?: number | null;
   injuries_description?: string;
   vehicles_involved?: string;
   immediate_hazards?: string;

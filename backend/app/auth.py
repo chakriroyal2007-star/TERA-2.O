@@ -280,9 +280,12 @@ class SetHospitalRequest(BaseModel):
 
 
 @router.post("/set-hospital")
-def set_hospital(data: SetHospitalRequest, user=Depends(current), db=Depends(get_db)):
+def set_hospital(data: SetHospitalRequest, user=Depends(roles("hospital")), db=Depends(get_db)):
     if data.hospital_id:
-        h = db.get(Hospital, data.hospital_id)
+        h = db.scalar(select(Hospital).where(
+            Hospital.id == data.hospital_id,
+            Hospital.organization_id == user.organization_id,
+        ))
         if not h:
             raise HTTPException(404, "Hospital not found")
         user.hospital_id = h.id

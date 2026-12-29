@@ -6,7 +6,7 @@ from PIL import Image, UnidentifiedImageError
 from fastapi import Query, APIRouter, Depends, UploadFile, File, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
-from .config import settings
+from .config import media_storage_is_ephemeral, settings
 from .db import get_db
 from .models import Evidence
 from .security import roles, limited, audit
@@ -27,6 +27,8 @@ def save_evidence_data(key: str, data: bytes, mime: str):
         except Exception as exc:
             raise HTTPException(503, "Evidence storage is temporarily unavailable. Please retry.") from exc
         return
+    if media_storage_is_ephemeral():
+        raise HTTPException(503, "Photo and audio attachments are unavailable. You can submit your report without them.")
     local_path = Path(config.recordings_dir) / "evidence" / key
     local_path.parent.mkdir(parents=True, exist_ok=True)
     local_path.write_bytes(data)

@@ -349,3 +349,9 @@ def test_account_profile_is_private_and_cannot_change_role_or_email(client, auth
     assert profile == {"name": "Updated reporter", "email": "citizen@example.com", "phone": "+91 12345 67890", "verified": True}
     assert citizen.get("/api/v1/auth/me").json()["role"] == "citizen"
     assert operator.get(path).json()["name"] != profile["name"]
+def test_password_verification_requires_the_exact_account_password():
+    from app.security import passwords, verify_password
+
+    encoded = passwords.hash("test-passphrase-123")
+    assert verify_password(encoded, "test-passphrase-123") is True
+    assert verify_password(encoded, "Emergency@2025!") is False

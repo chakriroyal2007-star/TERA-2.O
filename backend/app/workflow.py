@@ -2700,6 +2700,8 @@ def hospitals(
     user=Depends(roles(*STAFF)), db=Depends(get_db), offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)
 ):
     q = select(Hospital)
+    if user.role == "hospital":
+        q = q.where(Hospital.organization_id == user.organization_id)
     result = []
     for h in db.scalars(q.order_by(Hospital.name).offset(offset).limit(limit)):
         caps = db.execute(
@@ -3915,18 +3917,20 @@ def find_potential_duplicates(
         return {"duplicates": [], "message": "Incident has no coordinates"}
 
     since = now() - timedelta(hours=window_hours)
-    candidates = db.scalars(
-        select(Incident).where(
-            Incident.id != i.id,
-            Incident.created_at >= since,
-            Incident.latitude.isnot(None),
-            Incident.longitude.isnot(None),
-            ~Incident.status.in_(["duplicate", "rejected", "closed"]),
-        )
-    ).all()
+    candidates = select(Incident).where(
+        Incident.id != i.id,
+        Incident.created_at >= since,
+        Incident.latitude.isnot(None),
+        Incident.longitude.isnot(None),
+        ~Incident.status.in_(["duplicate", "rejected", "closed"]),
+    )
+    if user.role == "operator":
+        candidates = candidates.where(or_(
+            Incident.organization_id.is_(None), Incident.organization_id == user.organization_id,
+        ))
 
     matches = []
-    for cand in candidates:
+    for cand in db.scalars(candidates):
         dist_m = haversine(i.latitude, i.longitude, cand.latitude, cand.longitude) * 1000.0
         if dist_m <= radius_meters:
             matches.append({

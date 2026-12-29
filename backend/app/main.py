@@ -1,5 +1,9 @@
 import uuid, time, json, logging
+from functools import lru_cache
+from pathlib import Path
 from tempfile import TemporaryFile
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from fastapi import FastAPI, Request, Depends
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,7 +12,7 @@ from sqlalchemy import text, select, func
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 logger = logging.getLogger("tera.access")
-from .config import settings
+from .config import media_storage_is_ephemeral, settings
 from .db import engine
 from .security import redis, roles
 from . import auth, workflow, admin, realtime, evidence, responder_shifts, mission_support, responder_inbox, complaints, police_handoff, safety_checkins, road_hazards
@@ -108,17 +112,8 @@ async def security_headers(request: Request, call_next):
 
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = request.headers.get("origin")
-        if origin:
-            allowed = [o.strip() for o in settings().cors_origins.split(",") if o.strip()]
-            if settings().public_url not in allowed:
-                allowed.append(settings().public_url)
-            if settings().environment != "production":
-                for dev_port in ("5173", "5174", "5175", "8000", "8080", "3000"):
-                    for dev_host in ("localhost", "127.0.0.1"):
-                        allowed.append(f"http://{dev_host}:{dev_port}")
-                allowed.append("http://testserver")
-            if origin not in allowed and not origin.endswith(".vercel.app"):
-                return JSONResponse({"detail": "Origin not allowed"}, 403)
+        if origin and origin not in cors_origins_list:
+            return JSONResponse({"detail": "Origin not allowed"}, 403)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -160,12 +155,21 @@ def health():
     return {"status": "ok", "database": "connected", "rate_limiter": rate_limiter}
 
 
+@lru_cache(maxsize=1)
+def deployed_migration_heads():
+    migrations = Path(__file__).resolve().parent.parent / "alembic"
+    return frozenset(ScriptDirectory(str(migrations)).get_heads())
+
+
 def readiness_status():
     checks = {"database": "up", "redis": "up", "storage": "up", "object_storage": "disabled"}
 
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
+            current_heads = frozenset(MigrationContext.configure(connection).get_current_heads())
+            if current_heads != deployed_migration_heads():
+                checks["database"] = "migration-required"
     except Exception as exc:
         logger.warning("Readiness database check failed: %s", type(exc).__name__)
         checks["database"] = "down"
@@ -177,13 +181,16 @@ def readiness_status():
         logger.warning("Readiness Redis check failed: %s", type(exc).__name__)
         checks["redis"] = "in-memory-fallback"
 
-    try:
-        with TemporaryFile(dir=ensure_local_storage_dir()) as probe:
-            probe.write(b"ok")
-            probe.flush()
-    except Exception as exc:
-        logger.warning("Readiness local storage check failed: %s", type(exc).__name__)
-        checks["storage"] = "down"
+    if media_storage_is_ephemeral():
+        checks["storage"] = "persistent-storage-required"
+    elif not settings().s3_endpoint:
+        try:
+            with TemporaryFile(dir=ensure_local_storage_dir()) as probe:
+                probe.write(b"ok")
+                probe.flush()
+        except Exception as exc:
+            logger.warning("Readiness local storage check failed: %s", type(exc).__name__)
+            checks["storage"] = "down"
 
     if settings().s3_endpoint:
         try:

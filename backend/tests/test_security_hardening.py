@@ -11,6 +11,14 @@ def test_security_headers_present(client):
     assert "geolocation=(self)" in res.headers["Permissions-Policy"]
 
 
+def test_state_changes_use_the_explicit_origin_allowlist(client):
+    payload = {"category": "medical", "description": "Synthetic test report", "address": "Fixture entrance"}
+    res = client.post("/api/v1/incidents", json=payload, headers={"Origin": settings().public_url})
+    assert res.status_code == 201
+    res = client.post("/api/v1/incidents", json=payload, headers={"Origin": "https://unconfigured-fixture.vercel.app"})
+    assert res.status_code == 403
+
+
 def test_request_size_limit_rejects_oversized_payload(client):
     res = client.post(
         "/api/v1/public/incidents",
