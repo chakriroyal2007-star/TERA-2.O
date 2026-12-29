@@ -89,3 +89,47 @@ def test_companion_does_not_show_unreviewed_content_and_refreshes_video_on_langu
     guidance = client.get("/api/v1/companion/guidance/cpr?patient_group=adult").json()
     assert len(guidance["steps"]) == 1
     assert guidance["video_url"] is None
+
+
+
+def test_no_incident_allows_training_questions_and_remembers_age(client):
+    _, code = report(client, category="other", description="Nothing happened.")
+    start = "/api/v1/companion/start"
+    opened = client.post(start, json={"tracking_code": code}).json()
+    assert "there's no emergency" in opened["message"].lower()
+    assert opened["follow_up_question"] == ""
+    assert opened["guidance"] is None
+
+    def send(message, language="en"):
+        result = client.post("/api/v1/companion/chat", json={
+            "session_id": opened["session_id"], "message": message, "language": language,
+        })
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    question = send("How do I do CPR?")
+    assert "adult" in question["follow_up_question"]
+    assert question["video"] is None
+    child = send("a child")
+    assert child["video"]["video_id"] == "education-0aV9NS0ogiM"
+    adult = send("What about CPR for an adult?")
+    assert adult["video"]["video_id"] == "education-zuJkRpJ7Fxg"
+    restored = client.post(start, json={"tracking_code": code}).json()
+    assert restored["video"] == adult["video"]
+    assert send("What about a child?")["video"]["video_id"] == "education-0aV9NS0ogiM"
+    assert send("How do I help a choking baby?")["video"]["video_id"] == "education-oswDpwzbAV8"
+    fire = send("आग कैसे बुझाएं", "hi")
+    assert fire["video"]["video_id"] == "education-27SLfyoFuRE"
+    assert fire["video"]["language"] == "en"
+    assert "जानकारी" in fire["message"]
+    assert send("no nothing")["follow_up_question"] == ""
+
+
+def test_nothing_in_an_active_report_does_not_clear_the_case(client):
+    _, code = report(client, category="road_collision", description="A road collision occurred.")
+    opened = client.post("/api/v1/companion/start", json={"tracking_code": code}).json()
+    result = client.post("/api/v1/companion/chat", json={
+        "session_id": opened["session_id"], "message": "nothing",
+    }).json()
+    assert result["incident"]["category"] == "road_collision"
+    assert result["guidance"]["topic"] == "road_collision"

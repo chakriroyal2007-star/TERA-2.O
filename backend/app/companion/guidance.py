@@ -41,3 +41,57 @@ def guidance_for(topic='general', patient_group='unknown'):
     return {'topic': topic, 'title': title, 'steps': [CALL, *steps], 'source_url': source,
             'video_url': 'https://www.youtube-nocookie.com/embed/'+video if video else None,
             'source_checked': '2026-11-10', 'language': 'en', 'clinical_approval': 'Source-based; local clinical review pending'}
+
+
+# Publisher-hosted educational demonstrations for the local companion.
+# These are independent of the clinical publication catalog.
+def educational_video(topic, patient_group):
+    if requires_clinical_publication():
+        return None
+    if topic == "cpr" and patient_group == "adult":
+        title, youtube_id, source, summary = (
+            "Hands-Only CPR demonstration",
+            "zuJkRpJ7Fxg",
+            "https://cpr.heart.org/en/cpr-courses-and-kits/hands-only-cpr",
+            "American Heart Association training for a teen or adult who suddenly collapses.",
+        )
+    elif topic == "cpr" and patient_group == "child":
+        title, youtube_id, source, summary = (
+            "Child CPR demonstration",
+            "0aV9NS0ogiM",
+            "https://www.sja.org.uk/first-aid-advice/child-cpr/",
+            "St John Ambulance training for a child who is unresponsive and not breathing normally.",
+        )
+    elif topic == "choking" and patient_group == "infant":
+        title, youtube_id, source, summary = (
+            "First aid for a choking baby",
+            "oswDpwzbAV8",
+            "https://www.redcross.org.uk/first-aid/learn-first-aid-for-babies-and-children/choking-baby",
+            "St John Ambulance training for choking in babies under one year old.",
+        )
+    elif topic == "fire":
+        title, youtube_id, source, summary = (
+            "How to use a fire extinguisher",
+            "27SLfyoFuRE",
+            "https://www.usfa.fema.gov/prevention/home-fires/prepare-for-fire/fire-extinguishers/",
+            "NSW Rural Fire Service training. If there is an active fire and using an extinguisher is unsafe or uncertain, leave and call 112 in India.",
+        )
+    elif topic == "bleeding":
+        title, youtube_id, source, summary = (
+            "First aid for severe bleeding",
+            "L6jjyikFwmA",
+            "https://www.redcross.org.uk/first-aid/learn-first-aid/bleeding-heavily",
+            "British Red Cross training on helping someone who is bleeding heavily.",
+        )
+    else:
+        return None
+    return {
+        "video_id": "education-" + youtube_id,
+        "title": title,
+        "summary": summary,
+        "source_url": source,
+        "watch_url": f"https://www.youtube.com/watch?v={youtube_id}",
+        "embed_url": f"https://www.youtube-nocookie.com/embed/{youtube_id}?hl=en&cc_lang_pref=en",
+        "language": "en",
+        "educational": True,
+    }

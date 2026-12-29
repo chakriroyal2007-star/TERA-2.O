@@ -2,7 +2,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from sqlalchemy import select, desc, text
+from sqlalchemy import case, select, desc, text
 from app.db import get_db
 from app.workflow import get_incident
 from app.models import (
@@ -17,7 +17,7 @@ from app.security import limited
 from ..publication import requires_clinical_publication
 from ..ai_service import AICompanionService
 from ..case_intake import assess_case
-from ..guidance import guidance_for
+from ..guidance import educational_video, guidance_for
 from .media import approved_videos, published_video
 from ..schemas import (
     StartCompanionRequest,
@@ -44,11 +44,30 @@ def session_messages(db, session):
 def session_view(db, session, incident, state, message, question):
     facts = state["facts"]
     category = facts["category"]
-    video = db.scalar(approved_videos().where(
-        ClinicalVideo.language == session.selected_language,
-        ClinicalVideo.slug == category.replace("_", "-"),
-    ).order_by(ClinicalVideo.version.desc()).limit(1))
-    guidance = guidance_for(category) if category in ("road_collision", "fire") else guidance_for()
+    topic = state.get("guidance_topic", "general")
+    group = state.get("patient_group", "unknown")
+    if topic == "general" and state.get("mode") != "learning" and category in ("road_collision", "fire"):
+        topic = category
+    video = None
+    if topic != "general" or state.get("mode") != "learning":
+        slug = (category if topic == "general" else topic).replace("_", "-")
+        slugs = (slug,)
+        if topic in ("cpr", "choking"):
+            slugs = (f"{slug}-{group}",) if group != "unknown" else ()
+            if group == "adult" and topic == "cpr":
+                slugs += ("cpr",)
+        if slugs:
+            video = db.scalar(approved_videos().where(
+                ClinicalVideo.language.in_((session.selected_language, "en")),
+                ClinicalVideo.slug.in_(slugs),
+            ).order_by(
+                case((ClinicalVideo.language == session.selected_language, 0), else_=1),
+                case((ClinicalVideo.slug == slugs[0], 0), else_=1),
+                ClinicalVideo.version.desc(),
+            ).limit(1))
+    guidance = guidance_for(topic, group) if topic != "general" or state.get("mode") != "learning" else None
+    if topic in ("cpr", "choking") and group == "unknown":
+        guidance = None
     return {
         "session_id": session.id,
         "incident": {"case_id": incident.case_id, "category": category, "address": incident.address},
@@ -59,8 +78,8 @@ def session_view(db, session, incident, state, message, question):
         "message": message,
         "follow_up_question": question,
         "actions": [],
-        "video": published_video(video) if video else None,
-        "guidance": guidance if guidance["source_url"] else None,
+        "video": published_video(video) if video else educational_video(topic, group),
+        "guidance": guidance if guidance and guidance["source_url"] else None,
     }
 
 

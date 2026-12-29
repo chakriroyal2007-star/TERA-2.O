@@ -89,3 +89,41 @@ test("landing role links open sign-in without submitting credentials", async ({ 
   await expect(page.getByLabel("Email address")).toBeVisible();
   expect(attempts).toBe(0);
 });
+
+test("companion accepts a no-incident report and follows training questions", async ({ page }) => {
+  test.skip(!process.env.TERA_E2E_URL, "Requires an isolated local backend");
+  await page.goto("/report/manual");
+  await page.getByLabel("Emergency Category").selectOption("other");
+  await page.getByLabel("What is happening?").fill("Nothing happened.");
+  await page.getByLabel("Address or nearby landmark").fill("Training area");
+  await page.getByRole("button", { name: "Submit emergency report" }).click();
+  await page.getByRole("button", { name: "Launch AI First-Aid Companion" }).click();
+  const companion = page.getByRole("dialog", { name: "TERA AI Emergency Companion" });
+  const panel = companion.locator("aside");
+  await companion.getByRole("button", { name: "Mute", exact: true }).click();
+  await expect(companion.getByText(/there's no emergency/i)).toBeVisible();
+  await expect(companion.getByText(/how many people currently need help/i)).toHaveCount(0);
+
+  const ask = async (message: string) => {
+    await companion.getByPlaceholder("Type an update or answer…").fill(message);
+    await companion.getByRole("button", { name: "Send message" }).click();
+  };
+
+  await ask("How do I do CPR?");
+  await expect(companion.getByText("Is this for an adult, a child, or a baby?")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Play recommended video" })).toHaveCount(0);
+  await ask("an adult");
+  await expect(panel.getByRole("heading", { name: "Hands-Only CPR demonstration" })).toBeVisible();
+  await page.route("https://www.youtube-nocookie.com/embed/zuJkRpJ7Fxg?*", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<p>Publisher player handoff</p>" }),
+  );
+  await panel.getByRole("button", { name: "Play recommended video" }).click();
+  await expect(panel.frameLocator("iframe").getByText("Publisher player handoff")).toBeVisible();
+  await expect(panel.locator("iframe")).toHaveAttribute("src", /zuJkRpJ7Fxg.*autoplay=1/);
+
+  await companion.getByLabel("Companion language").selectOption("hi");
+  await ask("आग कैसे बुझाएं?");
+  await expect(companion.getByText("आपके सवाल की जानकारी बगल के पैनल में है।")).toBeVisible();
+  await expect(panel.getByRole("heading", { name: "How to use a fire extinguisher" })).toBeVisible();
+  await expect(panel.getByText("Audio in English")).toBeVisible();
+});

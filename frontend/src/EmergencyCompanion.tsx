@@ -28,6 +28,7 @@ type ReviewedVideo = {
   source_url: string;
   embed_url: string;
   language: Language;
+  educational?: boolean;
 };
 
 export function ReviewedVideoLibrary({ language, onSelect }: { language: Language; onSelect?: (video: ReviewedVideo) => void }) {
@@ -229,7 +230,7 @@ export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage =
     const result = await api<{ audio_base64?: string | null }>("/companion/speech", "POST", { text: reply.slice(0, 2000), language }).catch(() => null);
     playAudio(result?.audio_base64, reply, language, true);
   };
-  const video = selectedVideo?.language === language ? selectedVideo : data?.video?.language === language ? data.video : null;
+  const video = selectedVideo ?? data?.video ?? null;
   const phaseText = { connecting: "Connecting to secure emergency guidance…", listening: "Listening — speak clearly", thinking: "Assessing the situation…", speaking: "Speaking guidance…", waiting: "Waiting for your update" }[phase];
 
   return <div className="companion-shell" role="dialog" aria-modal="true" aria-label="TERA AI Emergency Companion">
@@ -237,7 +238,7 @@ export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage =
     <div className="companion-grid"><main className="companion-conversation"><div className="companion-status" data-phase={phase}><span className="pulse-dot" /> {phaseText}<span className="wave-bars" aria-hidden="true"><i/><i/><i/><i/><i/></span></div><div className="companion-safety"><PhoneCall size={18}/><div><strong><a href="tel:112">Call 112</a> for immediate danger.</strong><br/><small>TERA assists while you wait; it cannot confirm dispatch or replace emergency services.</small></div><button onClick={requestHuman} disabled={busy || !data}>Request operator</button></div>{showEscalated && <div className="companion-escalated"><CircleAlert size={18}/><span>An escalation was recorded on this case. Operator acknowledgement is pending.</span></div>}<ErrorBox error={error}/>{!data && error ? <button onClick={() => start()} disabled={busy}>Retry connection</button> : null}<section className="message-history" aria-live="polite">{(data?.messages || []).map((message) => <article className={`companion-message ${message.speaker}`} key={message.id}><strong>{message.speaker === "citizen" ? "You" : message.speaker === "operator" ? "Operator" : "TERA AI"}</strong><p>{message.content}</p></article>)}{data && data.messages.length === 0 && <p lang={language}>{data.message}</p>}{data?.follow_up_question && <p className="companion-message" lang={language}>{data.follow_up_question}</p>}<div ref={transcriptEnd}/></section>{liveTranscript && <div className="live-transcript"><Mic size={15}/> Heard: {liveTranscript}</div>}<div className="companion-controls"><button className={`mic-button ${recording ? "recording" : ""}`} onClick={toggleRecording} disabled={busy || !data} aria-label={recording ? "Stop recording" : "Start voice response"}>{recording ? <Square size={21}/> : <Mic size={23}/>}</button><form onSubmit={(event: FormEvent) => { event.preventDefault(); send(); }}><input value={text} onChange={(event) => setText(event.target.value)} disabled={busy || !data || recording} placeholder="Type an update or answer…" maxLength={5000}/><button type="submit" disabled={busy || !data || recording || !text.trim()} aria-label="Send message"><Send size={18}/></button></form><button className="icon-button" onClick={() => { setMuted(!muted); stopAudio(); }} aria-label={muted ? "Unmute" : "Mute"}>{muted ? <VolumeX size={19}/> : <MicOff size={19}/>}</button><button className="icon-button" onClick={replay} disabled={busy || !data || muted} aria-label="Replay last response"><RotateCcw size={19}/></button></div></main>
     <aside className="companion-guidance">
       <section className="video-card">
-        <div className="side-label">Reviewed video guidance</div>
+        <div className="side-label">{video?.educational ? "Training video" : "Reviewed video guidance"}</div>
         {video ? <>
           {playingVideoId === video.video_id ? (
             <div className="video-frame">
@@ -249,10 +250,12 @@ export function EmergencyCompanion({ incidentId, trackingCode, initialLanguage =
               <Play size={16} /> Play recommended video
             </button>
           )}
-          <h3 lang={video.language}>{video.title}</h3><p lang={video.language}>{video.summary}</p>
+          <h3 lang={video.language}>{video.title}</h3>
+          {video.language !== language && <small>Audio in English</small>}
+          <p lang={video.language}>{video.summary}</p>
           <a className="video-watch-link" href={video.watch_url} target="_blank" rel="noreferrer">Open video in YouTube</a>
           {" · "}<a href={video.source_url} target="_blank" rel="noreferrer">Read source</a>
-        </> : <div className="video-empty"><Play size={30}/><p>No reviewed video matches this case in the selected language.</p></div>}
+        </> : <div className="video-empty"><Play size={30}/><p>A video will appear when one matches the topic and age group. You can also browse the reviewed library below.</p></div>}
       </section>
       <ReviewedVideoLibrary language={language} onSelect={(next) => {
         setSelectedVideo(next);

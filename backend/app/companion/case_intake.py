@@ -17,14 +17,102 @@ COPY = {
 }
 FIELDS = ("location", "assistance_needed", "hazards")
 
+# Keep explicit denials narrow so a report such as "nothing helped, he is not breathing"
+# cannot silence an active emergency.
+NO_EMERGENCY = re.compile(
+    r"(?:no[, ]+)?(?:nothing(?: happen(?:ed)?| happeed)?|no emergency|false alarm|this is (?:just )?a test|"
+    r"कुछ नहीं हुआ|कोई आपात स्थिति नहीं है|ఏమీ జరగలేదు|எதுவும் நடக்கவில்லை|ಏನೂ ಆಗಿಲ್ಲ|ഒന്നും സംഭവിച്ചില്ല)",
+    re.IGNORECASE,
+)
+TOPICS = {
+    "cpr": r"\bcpr\b|not breathing|cardiac arrest|सीपीआर|सांस नहीं|సీపీఆర్|శ్వాస లేదు|சிபிஆர்|சுவாசிக்கவில்லை|ಸಿಪಿಆರ್|സിപിആർ",
+    "choking": r"chok(?:e|ing)|दम घुट|గొంతులో ఇరుక|மூச்சுத் திணற|ಉಸಿರುಗಟ್ಟ|ശ്വാസം മുട്ട",
+    "bleeding": r"bleed|रक्तस्राव|खून बह|రక్తస్రావం|இரத்தப்போக்கு|ರಕ್ತಸ್ರಾವ|രക്തസ്രാവം",
+    "burns": r"\bburns?\b|जलने|కాలిన గాయం|தீக்காயம்|ಸುಟ್ಟ ಗಾಯ|പൊള്ളൽ",
+    "electrical": r"electric shock|electrocut|बिजली का झटका|విద్యుత్ షాక్|மின்சாரம் தாக்க|ವಿದ್ಯುತ್ ಆಘಾತ|വൈദ്യുതാഘാതം",
+    "fire": r"extinguisher|put out (?:a |the )?fire|off (?:a |the )?fire|\bfire\b|आग|మంట|தீயை|ಬೆಂಕಿ|തീ അണ",
+    "drowning": r"drown|डूब|మునిగిపో|மூழ்க|ಮುಳುಗ|മുങ്ങി",
+    "flood": r"flood|बाढ़|వరద|வெள்ளம்|ಪ್ರವಾಹ|വെള്ളപ്പൊക്കം",
+    "fracture": r"fracture|broken bone|हड्डी टूट|ఎముక విరి|எலும்பு முறி|ಮೂಳೆ ಮುರಿತ|അസ്ഥി ഒടിവ്",
+    "unconscious": r"unconscious|unresponsive|बेहोश|స్పృహ లేదు|மயக்கம்|ಪ್ರಜ್ಞಾಹೀನ|ബോധമില്ല",
+    "road_collision": r"road (?:crash|accident)|collision|सड़क दुर्घटना|రోడ్డు ప్రమాదం|சாலை விபத்து|ರಸ್ತೆ ಅಪಘಾತ|റോഡ് അപകടം",
+}
+PATIENT_GROUPS = {
+    "infant": r"\b(?:infant|baby)\b|शिशु|శిశువు|கைக்குழந்தை|ಶಿಶು|ശിശു",
+    "child": r"\bchild\b|बच्चा|పిల్లవాడు|குழந்தை|ಮಗು|കുട്ടി",
+    "adult": r"\badult\b|वयस्क|పెద్దవారు|வயது வந்தவர்|ವಯಸ್ಕ|മുതിർന്നയാൾ",
+}
+# No incident, topic selected, clarify age, ask what the person wants.
+RESPONSES = {
+    "en": ("Understood. There's no emergency. You can still ask how to handle a situation, such as CPR or a fire.", "I’ve opened the guidance for your question in the side panel.", "Is this for an adult, a child, or a baby?", "What would you like help with? You can describe what’s happening or ask about a technique."),
+    "hi": ("समझ गया। कोई आपात स्थिति नहीं है। आप सीपीआर या आग से बचाव के बारे में पूछ सकते हैं।", "आपके सवाल की जानकारी बगल के पैनल में है।", "यह किसी वयस्क, बच्चे या शिशु के लिए है?", "आपको किस बारे में मदद चाहिए? स्थिति बताएं या कोई तरीका पूछें।"),
+    "te": ("అర్థమైంది. అత్యవసర పరిస్థితి లేదు. సీపీఆర్ లేదా అగ్ని భద్రత గురించి అడగవచ్చు.", "మీ ప్రశ్నకు సంబంధించిన మార్గదర్శకం పక్క ప్యానెల్‌లో ఉంది.", "ఇది పెద్దవారి కోసమా, పిల్లల కోసమా, శిశువు కోసమా?", "మీకు ఏ విషయంలో సహాయం కావాలి? పరిస్థితిని వివరించండి లేదా ఒక పద్ధతి గురించి అడగండి."),
+    "ta": ("புரிந்தது. அவசரநிலை இல்லை. சிபிஆர் அல்லது தீ பாதுகாப்பு பற்றிக் கேட்கலாம்.", "உங்கள் கேள்விக்கான வழிகாட்டுதல் பக்கப் பகுதியில் உள்ளது.", "இது பெரியவர், குழந்தை அல்லது கைக்குழந்தைக்கானதா?", "உங்களுக்கு என்ன உதவி வேண்டும்? நிலைமையை விவரிக்கவும் அல்லது ஒரு முறையைப் பற்றிக் கேட்கவும்."),
+    "kn": ("ಅರ್ಥವಾಯಿತು. ತುರ್ತು ಪರಿಸ್ಥಿತಿ ಇಲ್ಲ. ಸಿಪಿಆರ್ ಅಥವಾ ಅಗ್ನಿ ಸುರಕ್ಷತೆ ಬಗ್ಗೆ ಕೇಳಬಹುದು.", "ನಿಮ್ಮ ಪ್ರಶ್ನೆಗೆ ಸಂಬಂಧಿಸಿದ ಮಾರ್ಗದರ್ಶನ ಪಕ್ಕದ ಫಲಕದಲ್ಲಿದೆ.", "ಇದು ವಯಸ್ಕರಿಗೆ, ಮಗುವಿಗೆ ಅಥವಾ ಶಿಶುವಿಗೆ ಸಂಬಂಧಿಸಿದ್ದೇ?", "ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು? ಪರಿಸ್ಥಿತಿಯನ್ನು ವಿವರಿಸಿ ಅಥವಾ ವಿಧಾನವನ್ನು ಕೇಳಿ."),
+    "ml": ("മനസ്സിലായി. അടിയന്തര സാഹചര്യമില്ല. സിപിആർ അല്ലെങ്കിൽ അഗ്നി സുരക്ഷയെക്കുറിച്ച് ചോദിക്കാം.", "നിങ്ങളുടെ ചോദ്യത്തിനുള്ള മാർഗനിർദേശം വശത്തെ പാനലിലുണ്ട്.", "ഇത് മുതിർന്നയാൾക്കോ കുട്ടിക്കോ ശിശുവിനോ വേണ്ടിയാണോ?", "എന്ത് സഹായമാണ് വേണ്ടത്? സാഹചര്യം വിവരിക്കുകയോ ഒരു രീതി ചോദിക്കുകയോ ചെയ്യാം."),
+}
+
+
+def match_topic(text):
+    for topic, pattern in TOPICS.items():
+        if re.search(pattern, text, re.IGNORECASE):
+            return topic
+    return "general"
+
+
+def no_emergency(text):
+    return bool(NO_EMERGENCY.fullmatch(text.strip().rstrip(".!?।").strip()))
+
 
 async def assess_case(incident, language, state, history, update=None):
     opened, saved, *prompts = COPY[language]
+    acknowledged, guidance_reply, ask_age, clarify = RESPONSES[language]
     new_state = state is None
     state = dict(state or {})
     old_facts = state.get("facts", {})
     facts = dict(old_facts)
-    if new_state or update is not None:
+    turn = update.strip() if update is not None else incident.description
+    if (update is not None or "guidance_topic" not in state) and no_emergency(turn) and (
+        turn.lower() not in {"nothing", "no nothing"} or facts.get("category") in (None, "other")
+    ):
+        state.update(mode="learning", guidance_topic="general", patient_group="unknown", pending=None,
+                     facts={"category": incident.category, "location": None, "assistance_needed": None, "hazards": None})
+        return state, acknowledged, ""
+    topic = match_topic(turn) if update is not None or new_state else "general"
+    group = next((group for group, pattern in PATIENT_GROUPS.items() if re.search(pattern, turn, re.IGNORECASE)), "unknown")
+    previous_topic = state.get("guidance_topic", "general")
+    age_answer = (
+        topic == "general" and group != "unknown" and previous_topic in {"cpr", "choking"}
+        and (state.get("awaiting_age") or re.match(r"what about|and (?:for|a)|for (?:an? )?", turn, re.IGNORECASE))
+    )
+    if age_answer:
+        topic = previous_topic
+    if topic != "general":
+        if topic == previous_topic and group == "unknown":
+            group = state.get("patient_group", "unknown")
+        state.update(guidance_topic=topic, patient_group=group)
+        state["awaiting_age"] = topic in ("cpr", "choking") and group == "unknown"
+    is_question = update is not None and (
+        re.search(r"[?？]|कैसे|क्या करूँ|ఎలా|ఏం చేయాలి|எப்படி|என்ன செய்ய|ಹೇಗೆ|ಏನು ಮಾಡ|എങ്ങനെ|എന്ത് ചെയ്യ", turn)
+        or re.match(r"how |show |what |can i |should i ", turn, re.IGNORECASE)
+    )
+    if update is None and state.get("mode") == "learning":
+        return state, acknowledged, ask_age if state.get("awaiting_age") else ""
+    if is_question and topic == "general" and re.search(r"what (?:should|can|do) (?:i|we) do|what now|next step", turn, re.IGNORECASE):
+        topic = previous_topic
+        if topic == "general" and facts.get("category") in {"road_collision", "fire"}:
+            topic = facts["category"]
+        state["guidance_topic"] = topic
+    if update is not None and topic != "general" and (is_question or state.get("mode") == "learning"):
+        if not is_question and not age_answer:
+            state.update(mode="active", asked=[], pending=None)
+        else:
+            question = ask_age if state.get("awaiting_age") else ""
+            return state, guidance_reply, question
+    if update is not None and (is_question or state.get("mode") == "learning" and topic == "general"):
+        pending = state.get("pending")
+        return state, clarify, prompts[FIELDS.index(pending)] if pending else ""
+    if new_state or not facts or update is not None:
         source = "\n".join([incident.description, *history, *([update] if update else [])])
         try:
             extracted = await asyncio.wait_for(extract_context(source, language), timeout=8)
@@ -57,9 +145,15 @@ async def assess_case(incident, language, state, history, update=None):
     pending = state.get("pending")
     asked = list(state.get("asked", []))
     if update is not None and pending:
-        value = update.strip()
-        if pending == "assistance_needed" and re.fullmatch(r"\d{1,6}", value) and int(value) <= 100000:
-            facts[pending] = int(value)
+        value = update.strip().rstrip(".!।")
+        denied = value.lower() in {"none", "no one", "nobody", "no hazards", "nothing", "no nothing", "లేదు", "नहीं", "இல்லை", "ಇಲ್ಲ", "ഇല്ല"}
+        if pending == "assistance_needed":
+            if re.fullmatch(r"\d{1,6}", value) and int(value) <= 100000:
+                facts[pending] = int(value)
+            elif denied and value.lower() != "no hazards":
+                facts[pending] = 0
+        elif pending == "hazards" and denied:
+            facts[pending] = value
         pending = None
     # The outstanding question survives reloads and language changes.
     if pending is None:
@@ -67,4 +161,10 @@ async def assess_case(incident, language, state, history, update=None):
         if pending:
             asked.append(pending)
     state.update(facts=facts, asked=asked, pending=pending)
+    if update is not None and topic != "general":
+        return state, guidance_reply, ask_age if state.get("awaiting_age") else (
+            prompts[FIELDS.index(pending)] if pending else ""
+        )
+    if update is None and state.get("awaiting_age"):
+        return state, opened, ask_age
     return state, opened if update is None else saved, prompts[FIELDS.index(pending)] if pending else ""
