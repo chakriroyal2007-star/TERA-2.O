@@ -8,6 +8,8 @@ The source changes preserve unknown incident locations and assistance counts in 
 
 The audit passed 238 backend tests and 16 frontend tests. A focused backend rerun covered the final duplicate-review change. The production web build succeeded. Across the main Chrome run and focused runs, 60 distinct scenarios passed, including two local Whisper inputs, consent-based submission, single- and multi-crew handover, map fallback, and reconnecting staff and responder workflows. The native PostgreSQL recovery drill restored migration `0066`, cases, missions and referrals into an empty database and rejected a restore into a populated target. A production-mode loopback HTTPS smoke test verified secure staff cookies, retry-safe receipt, private tracking and a live reservation worker on the restored database. Podman's Linux VM was unavailable locally, and DNS failures prevented the npm advisory check.
 
+The first GitHub run stopped in dependency-audit setup and during Compose startup. The audit now launches the scanner in an isolated tool environment. The pinned MinIO images returned 404 on Docker Hub, so the disposable Compose drill uses verified public Silo image digests. For a fresh operational installation, specify approved images with `TERA_OBJECT_STORAGE_IMAGE` and `TERA_OBJECT_STORAGE_CLIENT_IMAGE`, or supply a managed private S3 endpoint. [Silo release and deployment documentation](https://silo.pgsty.com/download/)
+
 Before relying on TERA operationally, record the following on the intended deployment:
 
 1. A healthy migrated database, shared Redis, protected receipt and attachment storage, a live reservation worker, and an approved alerting and recovery drill that restores both records and evidence.
