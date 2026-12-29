@@ -2,7 +2,7 @@
 
 ## Public preview and path to a staffed pilot
 
-TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. Keep `PUBLIC_EMERGENCY_INTAKE_ENABLED=false` on the published site. Safety information, the 112 call link and existing tracking routes remain available. Existing tracking requires a reachable database. New reports, voice recordings and standalone evidence are refused by the API while intake is closed. The public reporting pages also check `GET /api/v1/public/intake-status` before collecting information. A missing or failed status check displays the emergency number and tracking link.
+TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. Keep `PUBLIC_EMERGENCY_INTAKE_ENABLED=false` on the published site. Safety information, the 112 call link and existing tracking routes remain available. Existing tracking requires a reachable database. New reports, voice recordings and standalone evidence are refused by the API while intake is closed. The original manual, voice and SOS forms remain visible in preview. A closed or failed check of `GET /api/v1/public/intake-status` disables report controls and displays the emergency number.
 
 | Readiness gap | Deployment acceptance |
 | --- | --- |

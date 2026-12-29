@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError, ExtractedIncidentData, requestId, submitEmergencyReport, uploadEmergencyEvidence, type TranscriptRevision } from "./api";
+import { usePublicIntake } from "./PublicIntake";
 import {
   ProviderHealth,
   VoiceReporterProps,
@@ -28,6 +29,7 @@ export function VoiceReporter({
   onCoverageCategoryChange,
 }: VoiceReporterProps) {
   const nav = useNavigate();
+  const intakeOpen = usePublicIntake() === "open";
   const [language, setLanguage] = useState("auto");
 
   // Real-time provider health monitor
@@ -290,12 +292,13 @@ export function VoiceReporter({
   }, [stage, recordingId]);
 
   useEffect(() => {
-    if (stage !== "recorded" || !audioBlob || audioBlob.size < 300 || lastAutomaticallyTranscribed.current === audioBlob) return;
+    if (!intakeOpen || stage !== "recorded" || !audioBlob || audioBlob.size < 300 || lastAutomaticallyTranscribed.current === audioBlob) return;
     lastAutomaticallyTranscribed.current = audioBlob;
     void processVoiceRecording();
-  }, [stage, audioBlob]);
+  }, [intakeOpen, stage, audioBlob]);
 
   async function processVoiceRecording() {
+    if (!intakeOpen) return;
     draftGeneration.current++;
     if (!audioBlob || audioBlob.size < 300) {
       setError(
@@ -531,7 +534,7 @@ export function VoiceReporter({
   }
 
   async function submitIncident() {
-    if (submitting || evidenceBusy) return;
+    if (!intakeOpen || submitting || evidenceBusy) return;
     if (invalidMeetingLocation) {
       setError("Enter at least three characters for the meeting landmark, or clear it.");
       return;

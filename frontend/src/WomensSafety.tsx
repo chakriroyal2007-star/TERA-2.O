@@ -5,7 +5,7 @@ import { MapPin, Phone, ShieldAlert } from "lucide-react";
 import { api, requestId } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { PublicNav } from "./Public";
-import { IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
 
 type Coordinates = Pick<GeolocationCoordinates, "latitude" | "longitude">;
 type SafetyLocation = { address: string; coordinates?: Coordinates };
@@ -95,16 +95,13 @@ export function WomensSafety() {
         <a className="primary" href="tel:112"><Phone size={18} /> Call 112</a>
         <div style={{ marginTop: "1.25rem" }}>
           <Panel title={submission.data ? "TERA received your SOS" : phase === "confirm" ? "Are you in trouble?" : "Send an SOS to TERA"}>
+            {intake !== "open" && !submission.data && <IntakeNotice state={intake} />}
+            <IntakeFields open={intake === "open" || !!submission.data}>
             <div className="data-form">
               {submission.data ? (
                 <>
                   <p role="status">Case {submission.data.case_id}. TERA received your report for operator review. Police dispatch is unconfirmed.</p>
                   <Link to={`/track/${encodeURIComponent(submission.data.tracking_code)}`}>Track case or attach photo or audio evidence</Link>
-                </>
-              ) : intake !== "open" && !submission.isPending ? (
-                <>
-                  <IntakeNotice state={intake} />
-                  {intake !== "checking" && <Link to="/report/sos">Try a practice SOS</Link>}
                 </>
               ) : submission.isError && lastLocation ? (
                 <>
@@ -165,6 +162,7 @@ export function WomensSafety() {
                 </>
               )}
             </div>
+            </IntakeFields>
           </Panel>
           <Panel title="Get Home Safely">
             <p>Set a check-in deadline and choose a trusted contact who can be emailed if you miss it.</p>

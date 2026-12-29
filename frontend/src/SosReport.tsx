@@ -5,8 +5,11 @@ import { requestId, submitEmergencyReport, type ReportingFor } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { ReportingForField } from "./components/ReportingForField";
 import { PublicNav } from "./Public";
+import { IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
 
 export function SosReport() {
+  const intake = usePublicIntake();
+  const intakeOpen = intake === "open";
   const [key] = useState(requestId);
   const [reportingFor, setReportingFor] = useState<ReportingFor>();
   const [category, setCategory] = useState("other");
@@ -71,7 +74,9 @@ export function SosReport() {
       <PublicNav />
       <main className="public-content narrow">
         <PageHead eyebrow="Emergency reporting" title="Quick SOS report">
-          <a href="tel:112">Call 112</a> for immediate help. A submitted report confirms receipt by TERA.
+          {intakeOpen
+            ? <><a href="tel:112">Call 112</a> for immediate help. A submitted report confirms receipt by TERA.</>
+            : <IntakeNotice state={intake} />}
         </PageHead>
         <Panel title={submission.data ? "Report received" : "Tell us where help is needed"}>
           {submission.data ? (
@@ -86,9 +91,10 @@ export function SosReport() {
               <Link to={"/track/" + encodeURIComponent(submission.data.tracking_code)}>Track this report</Link>
             </>
           ) : (
+            <IntakeFields open={intakeOpen}>
             <form className="data-form" onSubmit={(event) => {
               event.preventDefault();
-              if (!submission.isPending && address.trim().length >= 3 && description.trim().length >= 10) {
+              if (intakeOpen && !submission.isPending && address.trim().length >= 3 && description.trim().length >= 10) {
                 submission.mutate();
               }
             }}>
@@ -135,6 +141,7 @@ export function SosReport() {
               </button>
               <Link to="/report/manual">Open the full report form</Link>
             </form>
+            </IntakeFields>
           )}
         </Panel>
       </main>

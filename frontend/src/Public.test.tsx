@@ -39,7 +39,9 @@ describe("Public workflows", () => {
     mockOpenIntake(request);
     vi.stubGlobal("navigator", { geolocation: { getCurrentPosition } });
     mount(<WomensSafety />);
-    fireEvent.click(await screen.findByRole("button", { name: "Start SOS" }));
+    const start = screen.getByRole("button", { name: "Start SOS" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
     expect(getCurrentPosition).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Yes, send my SOS" }));
@@ -63,7 +65,9 @@ describe("Public workflows", () => {
       geolocation: { getCurrentPosition: (_resolve: unknown, reject: () => void) => reject() },
     });
     mount(<WomensSafety />);
-    fireEvent.click(await screen.findByRole("button", { name: "Start SOS" }));
+    const start = screen.getByRole("button", { name: "Start SOS" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
     fireEvent.click(screen.getByRole("button", { name: "Yes, send my SOS" }));
     const landmark = await screen.findByLabelText("Location or nearby landmark");
     expect(request).not.toHaveBeenCalled();
@@ -83,14 +87,14 @@ describe("Public workflows", () => {
     ).toHaveAttribute("href", "/report");
   });
   it("validates emergency detail before contacting backend", async () => {
-    const fetch = vi.fn();
-    vi.stubGlobal("fetch", fetch);
+    const request = vi.fn();
+    mockOpenIntake(request);
     mount(<ReportPage />);
-    fireEvent.click(
-      screen.getByRole("button", { name: /Submit emergency report/ }),
-    );
+    const submit = screen.getByRole("button", { name: /Submit emergency report/ });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
     await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
-    expect(fetch).not.toHaveBeenCalledWith(
+    expect(request).not.toHaveBeenCalledWith(
       expect.stringContaining("/incidents"),
       expect.anything(),
     );
@@ -124,8 +128,7 @@ describe("Public workflows", () => {
       .toHaveAttribute("href", "/api/v1/auth/google");
   });
   it("shows server errors instead of a success screen", async () => {
-    vi.stubGlobal(
-      "fetch",
+    mockOpenIntake(
       vi
         .fn()
         .mockResolvedValue({
@@ -135,15 +138,15 @@ describe("Public workflows", () => {
         }),
     );
     mount(<ReportPage />);
+    const submit = screen.getByRole("button", { name: /Submit emergency report/ });
+    await waitFor(() => expect(submit).toBeEnabled());
     fireEvent.change(screen.getByLabelText("What is happening?"), {
       target: { value: "A clear emergency description" },
     });
     fireEvent.change(screen.getByLabelText("Address or nearby landmark"), {
       target: { value: "A known location" },
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: /Submit emergency report/ }),
-    );
+    fireEvent.click(submit);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Reporting service unavailable",
     );

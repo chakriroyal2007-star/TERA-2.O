@@ -47,7 +47,7 @@ import { Map } from "./Map";
 import { VoiceReporter } from "./VoiceRecorder";
 import { loadGuidedDraft } from "./components/voice/guidedDraft";
 import { EmergencyCompanion } from "./EmergencyCompanion";
-import { IntakeNotice, usePublicIntake } from "./PublicIntake";
+import { IntakeFields, IntakeNotice, usePublicIntake } from "./PublicIntake";
 import { LANGUAGES, SupportedLanguage, getPreferredLanguage, setPreferredLanguage, t } from "./i18n";
 
 export function useLanguage() {
@@ -252,7 +252,7 @@ export function Landing() {
             </p>
             <div className="hero-actions">
               <Link className="primary bright" to="/report">
-                {intake === "open" ? "Start Emergency Report" : "Practice reporting"} <ArrowUpRight size={19} />
+                Start Emergency Report <ArrowUpRight size={19} />
               </Link>
               <a className="secondary" href="tel:112">Call 112</a>
               <Link className="text-link" to="/report/sos">Quick SOS</Link>
@@ -500,6 +500,8 @@ async function reverseGeocode(lat: number, lng: number): Promise<string> {
 
 export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } = {}) {
   const nav = useNavigate();
+  const intake = usePublicIntake();
+  const intakeOpen = intake === "open";
   const submissionKey = useRef<string | null>(null);
   const [reportMode, setReportMode] = useState<"voice" | "text">(() => initialMode ?? (loadGuidedDraft() ? "voice" : "text"));
   const [reportingFor, setReportingFor] = useState<ReportingFor | undefined>(() =>
@@ -571,7 +573,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
         latitude, longitude, ...(coverageCategory ? { category: coverageCategory } : {}),
       }),
     ),
-    enabled: !!latitude && !!longitude && Math.abs(Number(latitude)) <= 90 && Math.abs(Number(longitude)) <= 180,
+    enabled: intakeOpen && !!latitude && !!longitude && Math.abs(Number(latitude)) <= 90 && Math.abs(Number(longitude)) <= 180,
     retry: false,
     refetchInterval: 30000,
   });
@@ -961,7 +963,9 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
           eyebrow="TERA Emergency Assistance"
           title="Report an emergency."
         >
-          Speak in your language or enter details below. After you submit, launch the AI Companion with your saved incident details.
+          {intakeOpen
+            ? "Speak in your language or enter details below. After you submit, launch the AI Companion with your saved incident details."
+            : <IntakeNotice state={intake} />}
         </PageHead>
 
         {/* National Emergency Hotline Direct Call Guidance */}
@@ -986,7 +990,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 Need immediate emergency help in India?
               </strong>
               <span style={{ color: "#cbd5e1", fontSize: "0.82rem" }}>
-                Call 112 now. TERA forwards reports for review in participating service areas.
+                Call 112 now.{intakeOpen && " TERA forwards reports for review in participating service areas."}
               </span>
             </div>
           </div>
@@ -1035,6 +1039,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               </div>
             }
           >
+            <IntakeFields open={intakeOpen}>
             <div className="data-form">
               <ReportingForField value={reportingFor} onChange={changeReportingFor} />
               {reportingFor === "elsewhere" && <p>Enter the emergency address or place its pin on the map.</p>}
@@ -1068,7 +1073,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
               <form
                 className="data-form"
                 onSubmit={form.handleSubmit((v) => {
-                  if (!invalidMeetingLocation && !evidenceBusy && !m.isPending) m.mutate(v);
+                  if (intakeOpen && !invalidMeetingLocation && !evidenceBusy && !m.isPending) m.mutate(v);
                 })}
               >
                 <div
@@ -1332,11 +1337,13 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 </button>
               </form>
             )}
+            </IntakeFields>
           </Panel>
 
           {/* Right Column: Interactive Location Map & Status */}
           <div>
             <Panel title="Emergency Location Map">
+              <IntakeFields open={intakeOpen}>
               <div id="incident-location-controls">
                 <button type="button" className="secondary" onClick={locate} disabled={geoBusy}>
                   <LocateFixed size={16} />
@@ -1402,7 +1409,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                     : []
                 }
                 pinAccuracy={pinAccuracy}
-                onLocationSelect={handleMapLocationSelect}
+                onLocationSelect={intakeOpen ? handleMapLocationSelect : undefined}
                 showControls={false}
                 interactive={true}
               />
@@ -1430,6 +1437,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                   </span>
                 </div>
               </div>
+              </IntakeFields>
             </Panel>
 
             <div className="info-card" style={{ marginTop: "1rem" }}>
