@@ -14,6 +14,7 @@ from .workflow import tracked, get_incident, record
 from .speech.storage import get_s3 as storage
 
 router = APIRouter(tags=["Private evidence"])
+EVIDENCE_IMAGE_FORMATS = ("JPEG", "PNG", "WEBP")
 
 
 def save_evidence_data(key: str, data: bytes, mime: str):
@@ -72,12 +73,11 @@ def validate_evidence_payload(file_name: str, content_type: str, data: bytes) ->
     if mime in ("image/jpeg", "image/png", "image/webp"):
         try:
             Image.MAX_IMAGE_PIXELS = 20000000
-            im = Image.open(io.BytesIO(data))
-            im.verify()
-            im = Image.open(io.BytesIO(data))
-            im = im.convert("RGB")
+            with Image.open(io.BytesIO(data), formats=EVIDENCE_IMAGE_FORMATS) as image:
+                image.verify()
             out = io.BytesIO()
-            im.save(out, format="JPEG", quality=90)
+            with Image.open(io.BytesIO(data), formats=EVIDENCE_IMAGE_FORMATS) as image:
+                image.convert("RGB").save(out, format="JPEG", quality=90)
             data = out.getvalue()
             mime = "image/jpeg"
         except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError):

@@ -1,4 +1,5 @@
 from app.config import settings
+import pytest
 
 
 def test_security_headers_present(client):
@@ -27,6 +28,20 @@ def test_request_size_limit_rejects_oversized_payload(client):
     )
     assert res.status_code == 413
     assert "exceeds maximum allowed size" in res.json()["detail"]
+
+
+@pytest.mark.parametrize(("image_format", "mime"), [
+    ("JPEG", "image/jpeg"), ("PNG", "image/png"), ("WEBP", "image/webp"),
+    ("GIF", "image/jpeg"),
+])
+def test_evidence_only_decodes_supported_image_formats(client, image_format, mime):
+    from io import BytesIO
+    from PIL import Image
+
+    photo = BytesIO()
+    Image.new("RGB", (8, 8), "green").save(photo, format=image_format)
+    res = client.post("/api/v1/public/evidence", files={"file": ("fixture", photo.getvalue(), mime)})
+    assert res.status_code == (422 if image_format == "GIF" else 201)
 
 
 def test_captcha_pow_verification(client, monkeypatch):
