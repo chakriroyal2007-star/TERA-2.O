@@ -6,6 +6,7 @@ TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. Keep 
 
 | Readiness gap | Deployment acceptance |
 | --- | --- |
+| API signing and encryption key | Vercel rejected a development placeholder key. The hosted API returns closed intake status and disables all other API routes when startup configuration fails. Restore database connectivity and inventory any material encrypted or hashed with the current key before replacing it through the Vercel secret manager. Review session, tracking and MFA recovery as part of that change. |
 | PostgreSQL | The available Vercel production URLs pointed at Supabase's shared pooler. Both the transaction and session connections resolved over IPv4 but timed out in the read-only probe. Restore access from the intended API and worker network, verify encrypted connections, and apply the migrations after confirming the backup and restore path. |
 | Redis and private media | The linked production project had no `REDIS_URL` or S3 environment configuration. Provision deployment-specific shared Redis and a private bucket, configure the API and worker to use the same Redis instance, and verify object writes, authorized reads, and restoration. Never place provider secrets in repository files or client build variables. |
 | Continuous operations | Run the reservation worker and any enabled notification worker outside request lifetimes. Verify a current worker heartbeat, missed acknowledgement alerts, desk shift coverage and the independent telephone or radio fallback. |

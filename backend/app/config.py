@@ -1,6 +1,7 @@
 import os
 from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 from pydantic import BaseModel, EmailStr, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -113,6 +114,10 @@ class Settings(BaseSettings):
     routing_circuit_breaker_reset_seconds: int = 60
 
 
+class ConfigurationError(RuntimeError):
+    pass
+
+
 @lru_cache
 def settings():
     s = Settings()
@@ -121,11 +126,11 @@ def settings():
         if configured.scheme == "sqlite" or configured.hostname in ("postgres", "localhost", "127.0.0.1", "::1"):
             hosted_database_url = os.environ.get("POSTGRES_URL")
             if not hosted_database_url:
-                raise RuntimeError("Vercel requires a hosted PostgreSQL connection")
+                raise ConfigurationError("Vercel requires a hosted PostgreSQL connection")
             s.database_url = hosted_database_url
         parsed = urlsplit(s.database_url)
         if parsed.scheme not in ("postgres", "postgresql", "postgresql+psycopg") or not parsed.hostname:
-            raise RuntimeError("Vercel requires a hosted PostgreSQL connection")
+            raise ConfigurationError("Vercel requires a hosted PostgreSQL connection")
         # Marketplace connection strings can include parameters for JavaScript drivers.
         query = dict(parse_qsl(parsed.query, keep_blank_values=True))
         for key in ("pgbouncer", "connection_limit", "pool_timeout", "workaround", "supa"):
@@ -138,20 +143,20 @@ def settings():
             s.environment = "production"
             s.cookie_secure = True
     if len(s.secret_key) < 32:
-        raise RuntimeError("SECRET_KEY must contain at least 32 characters")
+        raise ConfigurationError("SECRET_KEY must contain at least 32 characters")
     if s.demo_mode and (s.environment != "development" or not s.database_url.rsplit("/", 1)[-1].endswith("_demo")):
-        raise RuntimeError("Demo mode requires development and a dedicated *_demo database")
+        raise ConfigurationError("Demo mode requires development and a dedicated *_demo database")
     if s.environment == "production":
         if (s.safety_check_in_enabled or s.dispatch_backup_desks) and (not s.smtp_host or not s.smtp_tls or not s.public_url.startswith("https://")):
-            raise RuntimeError("Safety check-ins and backup desk email require SMTP TLS and an HTTPS public URL in production")
+            raise ConfigurationError("Safety check-ins and backup desk email require SMTP TLS and an HTTPS public URL in production")
         if s.responder_email_notifications and (not s.smtp_host or not s.smtp_tls):
-            raise RuntimeError("Responder notification email requires an SMTP host and TLS in production")
+            raise ConfigurationError("Responder notification email requires an SMTP host and TLS in production")
         if s.testing:
-            raise RuntimeError("Production mode refuses to start with TESTING=true")
+            raise ConfigurationError("Production mode refuses to start with TESTING=true")
         if not s.cookie_secure or not s.public_url.startswith("https://"):
-            raise RuntimeError("Production requires HTTPS and secure cookies")
+            raise ConfigurationError("Production requires HTTPS and secure cookies")
         if s.dev_mode:
-            raise RuntimeError("Production mode refuses to start with DEV_MODE=true")
+            raise ConfigurationError("Production mode refuses to start with DEV_MODE=true")
         placeholders = (
             "local-development",
             "replace-with",
@@ -162,11 +167,11 @@ def settings():
         )
         for ph in placeholders:
             if ph in s.secret_key.lower():
-                raise RuntimeError(f"Production mode refuses to start with placeholder SECRET_KEY containing '{ph}'")
+                raise ConfigurationError(f"Production mode refuses to start with placeholder SECRET_KEY containing '{ph}'")
             if s.s3_endpoint and ph in s.s3_secret_key.lower():
-                raise RuntimeError(f"Production mode refuses to start with placeholder S3_SECRET_KEY containing '{ph}'")
+                raise ConfigurationError(f"Production mode refuses to start with placeholder S3_SECRET_KEY containing '{ph}'")
             if ph in s.database_url.lower():
-                raise RuntimeError(f"Production mode refuses to start with placeholder DATABASE_URL password containing '{ph}'")
+                raise ConfigurationError(f"Production mode refuses to start with placeholder DATABASE_URL password containing '{ph}'")
     return s
 
 
