@@ -1144,7 +1144,7 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 </label>
 
                 <details>
-                  <summary>Add directions for the ambulance</summary>
+                  <summary>{intake === "report_only" ? "Add access directions" : "Add directions for the ambulance"}</summary>
                   {!!campusAccess.data?.length && (
                     <label>
                       Campus pickup point
@@ -1377,7 +1377,9 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                     aria-invalid={invalidMeetingLocation}
                     onChange={(event) => setMeetingLandmark(event.target.value)} />
                 </label>
-                <p>The meeting point goes to dispatch when you submit. Your incident pin identifies where help is needed.</p>
+                <p>{intake === "report_only"
+                  ? "TERA saves this meeting point with the report."
+                  : "The meeting point goes to dispatch when you submit."} Your incident pin identifies where help is needed.</p>
                 {meetingGps && (
                   <p role="status">
                     GPS added as a separate meeting point. Estimated accuracy is {Math.ceil(meetingGps.accuracy)} m.{" "}
@@ -1386,7 +1388,9 @@ export function ReportPage({ initialMode }: { initialMode?: "text" | "voice" } =
                 )}
               </div>
               <p role="status">
-                {coverage.data?.covered
+                {intake === "report_only"
+                  ? "The location pin is saved with your report. Dispatch is unavailable."
+                  : coverage.data?.covered
                   ? `Scheduled pilot coverage: ${coverage.data.organizations.join(", ")}. Dispatch requires operator confirmation.`
                   : coverage.data
                     ? "No staffed pilot coverage was found for this pin and emergency type."
