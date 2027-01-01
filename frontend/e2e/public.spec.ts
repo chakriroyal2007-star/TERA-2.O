@@ -55,6 +55,38 @@ test("a failed availability check leaves the manual draft editable", async ({ pa
   await expect(page.getByLabel("What is happening?")).toHaveValue("Example incident for testing");
   await expect(page.getByRole("button", { name: "Submit emergency report" })).toBeDisabled();
 });
+
+test("Quick SOS restores an unconfirmed receipt after reloading with intake closed", async ({ page }) => {
+  let state = "open";
+  let submittedKey = "";
+  let submissions = 0;
+  await page.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state } }));
+  await page.route("**/api/v1/public/incidents", route => {
+    submissions++;
+    submittedKey = route.request().postDataJSON().idempotency_key;
+    return route.abort();
+  });
+  await page.route("**/api/v1/public/incident-receipts", route => {
+    expect(route.request().postDataJSON()).toEqual({ idempotency_key: submittedKey });
+    return route.fulfill({ json: { case_id: "TERA-TEST-SOS", tracking_code: "TRK-synthetic", intake_coverage: "outside" } });
+  });
+  await page.goto("/report/sos");
+  await page.getByLabel("Emergency address or landmark").fill("Synthetic entrance");
+  await page.getByLabel("What happened?").fill("Synthetic connection loss drill");
+  await page.getByRole("button", { name: "Send SOS report" }).click();
+  await expect(page.getByRole("button", { name: "Check last SOS receipt" })).toBeEnabled();
+  expect(submissions).toBe(1);
+
+  state = "preview";
+  await page.reload();
+  await expect(page.getByText(/New emergency reports are closed/)).toBeVisible();
+  await expect(page.getByLabel("What happened?")).toHaveValue("");
+  await page.getByRole("button", { name: "Check last SOS receipt" }).click();
+  await expect(page.getByText("Case TERA-TEST-SOS")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Track this report" })).toHaveAttribute("href", "/track/TRK-synthetic");
+  expect(submissions).toBe(1);
+});
+
 test("public reporting persists across a page reload", async ({ page }) => {
   test.skip(
     !process.env.TERA_E2E_URL,

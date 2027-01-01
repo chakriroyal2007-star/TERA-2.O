@@ -123,6 +123,11 @@ export function submitEmergencyReport<T>(path: "/incidents" | "/public/incidents
   return sendEmergencyRequest(path, body, 15_000, "TERA did not confirm receipt in time. Retry this report when connected.");
 }
 
+export function recoverEmergencyReceipt<T>(key: string): Promise<T> {
+  return sendEmergencyRequest("/public/incident-receipts", { idempotency_key: key }, 10_000,
+    "TERA did not confirm receipt in time. Check again when connected.");
+}
+
 export function uploadEmergencyEvidence(body: FormData): Promise<{ id: string }> {
   return sendEmergencyRequest("/public/evidence", body, 25_000, "The attachment timed out. Retry it or submit the report without it.");
 }

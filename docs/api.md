@@ -15,7 +15,7 @@ The browser and API must use the same configured `PUBLIC_URL` origin. Cross-orig
 | Authentication | `POST /auth/register`, `/auth/login`, `/auth/otp/request`, `/auth/otp/verify`, `/auth/refresh`, `/auth/logout` |
 | Google | `GET /auth/google`, `GET /auth/google/callback`; enabled only with provider configuration |
 | Account | `GET /auth/me`, `/auth/sessions`, `/auth/history`; `DELETE /auth/sessions/{id}`; `POST /auth/mfa/setup`, `/auth/mfa/confirm` |
-| Public reporting | `POST /public/incidents`; `GET /public/track/{code}`; `POST /public/track/{code}/notes`, `/evidence` |
+| Public reporting | `POST /public/incidents`, `POST /public/incident-receipts`; `GET /public/track/{code}`; `POST /public/track/{code}/notes`, `/evidence` |
 | Incidents | `GET /incidents`, `/incidents/{id}`, `/incidents/{id}/suggestions` |
 | Coordination | `POST /incidents/{id}/verify`, `/priority`, `/duplicate`, `/dispatch`, `/referrals`, `/close` |
 | Missions | `GET /missions`; `POST /missions/{id}/progress`, `/location` |
@@ -46,6 +46,8 @@ Content-Type: application/json
 ```
 
 Success returns HTTP 201 with a generated `tracking_code` and `status`. Save the tracking code: its plaintext is not stored and administrators cannot retrieve it. Both coordinates must be present or both null.
+
+To recover an unconfirmed submission, send a cryptographically random UUIDv4 as `idempotency_key` when submitting. If the connection drops after sending, post that same key to `/public/incident-receipts` in the JSON body. The lookup is read-only and available when new intake is closed. It returns HTTP 200 and the existing receipt when the original tracking code is still active, 404 when no committed receipt is visible, 409 when the original tracking code was rotated or expired, and 429 when the lookup rate limit is exceeded. A 404 can also occur while the original submission is still in progress. Protect the request key like a tracking code and keep it out of URLs and logs.
 
 ## State-changing examples
 

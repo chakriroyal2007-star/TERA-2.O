@@ -1,16 +1,28 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
-import { requestId, submitEmergencyReport, type ReportingFor } from "./api";
+import { recoverEmergencyReceipt, requestId, submitEmergencyReport, type ReportingFor } from "./api";
 import { ErrorBox, PageHead, Panel } from "./components";
 import { ReportingForField } from "./components/ReportingForField";
 import { PublicNav } from "./Public";
 import { acceptsPublicReports, IntakeNotice, usePublicIntake } from "./PublicIntake";
 
+const pendingReceiptKey = "tera.sos.pending-receipt";
+type Receipt = { case_id: string; tracking_code: string; intake_coverage?: string };
+
+function readPendingReceipt() {
+  try {
+    return window.sessionStorage.getItem(pendingReceiptKey);
+  } catch {
+    return null;
+  }
+}
+
 export function SosReport() {
   const intake = usePublicIntake();
   const intakeOpen = acceptsPublicReports(intake);
-  const [key] = useState(requestId);
+  const [pendingKey, setPendingKey] = useState(readPendingReceipt);
+  const [key, setKey] = useState(() => pendingKey ?? requestId());
   const [reportingFor, setReportingFor] = useState<ReportingFor>();
   const [category, setCategory] = useState("other");
   const [address, setAddress] = useState("");
@@ -57,8 +69,17 @@ export function SosReport() {
     );
   }
 
+  function clearPendingReceipt() {
+    setPendingKey(null);
+    try {
+      window.sessionStorage.removeItem(pendingReceiptKey);
+    } catch {
+      // The in-memory receipt remains usable when session storage is disabled.
+    }
+  }
+
   const submission = useMutation({
-    mutationFn: () => submitEmergencyReport<{ case_id: string; tracking_code: string; intake_coverage?: string }>("/public/incidents", {
+    mutationFn: () => submitEmergencyReport<Receipt>("/public/incidents", {
       category,
       reporting_for: reportingFor,
       address: address.trim(),
@@ -67,7 +88,14 @@ export function SosReport() {
       longitude: confirmed && reportingFor !== "elsewhere" ? fix?.longitude : undefined,
       idempotency_key: key,
     }),
+    onSuccess: clearPendingReceipt,
   });
+  const recovery = useMutation({
+    mutationFn: () => recoverEmergencyReceipt<Receipt>(key),
+    onSuccess: clearPendingReceipt,
+  });
+  const receipt = submission.data ?? recovery.data;
+  const busy = submission.isPending || recovery.isPending;
 
   return (
     <>
@@ -78,22 +106,29 @@ export function SosReport() {
             ? <><a href="tel:112">Call 112</a> for immediate help. A submitted report confirms receipt by TERA.</>
             : <IntakeNotice state={intake} />}
         </PageHead>
-        <Panel title={submission.data ? "Report received" : "Tell us where help is needed"}>
-          {submission.data ? (
+        <Panel title={receipt ? "Report received" : "Tell us where help is needed"}>
+          {receipt ? (
             <>
-              <p>Case {submission.data.case_id}</p>
-              {submission.data.intake_coverage === "outside" && (
+              <p>Case {receipt.case_id}</p>
+              {receipt.intake_coverage === "outside" && (
                 <p role="status">No staffed TERA coverage was found for this location and emergency type.</p>
               )}
-              {submission.data.intake_coverage === "location_unknown" && (
+              {receipt.intake_coverage === "location_unknown" && (
                 <p role="status">Staffed coverage could not be checked without a confirmed incident pin.</p>
               )}
-              <Link to={"/track/" + encodeURIComponent(submission.data.tracking_code)}>Track this report</Link>
+              <Link to={"/track/" + encodeURIComponent(receipt.tracking_code)}>Track this report</Link>
             </>
           ) : (
             <form className="data-form" onSubmit={(event) => {
               event.preventDefault();
-              if (intakeOpen && !submission.isPending && address.trim().length >= 3 && description.trim().length >= 10) {
+              if (intakeOpen && !busy && address.trim().length >= 3 && description.trim().length >= 10) {
+                setPendingKey(key);
+                try {
+                  window.sessionStorage.setItem(pendingReceiptKey, key);
+                } catch {
+                  // The request can still be retried while this page stays open.
+                }
+                recovery.reset();
                 submission.mutate();
               }
             }}>
@@ -134,9 +169,38 @@ export function SosReport() {
                 </div>
               )}
               <ErrorBox error={submission.error} />
-              {submission.isError && <p role="status">Delivery is unconfirmed. You can retry this report.</p>}
+              {pendingKey && !submission.isPending && (
+                <>
+                  <p role="status">Receipt for the last SOS is unconfirmed. Check before resending. To retry, enter the same report details.</p>
+                  <button type="button" className="secondary" disabled={busy} onClick={() => {
+                    submission.reset();
+                    recovery.mutate();
+                  }}>
+                    {recovery.isPending ? "Checking SOS receipt…" : "Check last SOS receipt"}
+                  </button>
+                  <ErrorBox error={recovery.error} />
+                  <button type="button" className="secondary" disabled={busy} onClick={() => {
+                    if (!window.confirm("Starting a different SOS clears receipt recovery for the last attempt in this tab. Continue?")) return;
+                    clearPendingReceipt();
+                    setKey(requestId());
+                    submission.reset();
+                    recovery.reset();
+                    locationCall.current++;
+                    setFix(undefined);
+                    setConfirmed(false);
+                    setLocating(false);
+                    setLocationError("");
+                    setReportingFor(undefined);
+                    setCategory("other");
+                    setAddress("");
+                    setDescription("");
+                  }}>
+                    Start a different SOS
+                  </button>
+                </>
+              )}
               {!intakeOpen && <p>You can edit this draft. Sending requires TERA intake to be available.</p>}
-              <button className="primary" disabled={!intakeOpen || submission.isPending || address.trim().length < 3 || description.trim().length < 10}>
+              <button className="primary" disabled={!intakeOpen || busy || address.trim().length < 3 || description.trim().length < 10}>
                 {submission.isPending ? "Sending SOS…" : "Send SOS report"}
               </button>
               <Link to="/report/manual">Open the full report form</Link>

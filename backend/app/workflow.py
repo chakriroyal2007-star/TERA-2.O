@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, UUID4, model_validator
 from sqlalchemy import select, func, or_, and_, text, case, event as sqlalchemy_event
 from sqlalchemy.orm import aliased
 from .responder_inbox import enqueue_mission_notification
@@ -593,6 +593,33 @@ def recover_tracking(
     return {"tracking_code": replacement, "expires_at": expires_at}
 
 
+class IncidentReceiptLookup(BaseModel):
+    idempotency_key: UUID4
+
+
+def existing_incident_receipt(incident, key):
+    code = submission_tracking_code(incident, key)
+    return {
+        "id": incident.id,
+        "case_id": incident.case_id,
+        "tracking_code": code,
+        "pdf_url": f"/api/v1/public/track/{code}/report",
+        "status": incident.status,
+        "duplicate": True,
+        "intake_coverage": incident.intake_coverage,
+    }
+
+
+@router.post("/public/incident-receipts")
+def incident_receipt(data: IncidentReceiptLookup, request: Request, db=Depends(get_db)):
+    limited("report-receipt:" + (request.client.host if request.client else "unknown"), 30, 60)
+    key = str(data.idempotency_key)
+    incident = db.scalar(select(Incident).where(Incident.idempotency_key == key))
+    if incident is None:
+        raise HTTPException(404, "TERA has no confirmed receipt for this submission")
+    return existing_incident_receipt(incident, key)
+
+
 @router.post("/public/incidents", status_code=201)
 @router.post("/incidents", status_code=201)
 async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
@@ -605,23 +632,11 @@ async def report(data: IncidentCreate, request: Request, db=Depends(get_db)):
     if idem_key:
         if not 16 <= len(idem_key) <= 64:
             raise HTTPException(422, "Idempotency key must contain 16 to 64 characters")
-        try:
-            if db.bind and db.bind.dialect.name == "postgresql":
-                db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": idem_key})
-        except Exception:
-            pass
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": idem_key})
         existing = db.scalar(select(Incident).where(Incident.idempotency_key == idem_key))
         if existing:
-            existing_code = submission_tracking_code(existing, idem_key)
-            return {
-                "id": existing.id,
-                "case_id": existing.case_id,
-                "tracking_code": existing_code,
-                "pdf_url": f"/api/v1/public/track/{existing_code}/report",
-                "status": existing.status,
-                "duplicate": True,
-                "intake_coverage": existing.intake_coverage,
-            }
+            return existing_incident_receipt(existing, idem_key)
 
     intake_coverage = public_submission_coverage(db, data.latitude, data.longitude, data.category)
     meeting_fields = meeting_location_fields(data.reporter_meeting_location) if data.reporter_meeting_location else None

@@ -1,0 +1,9 @@
+# TERA security review
+
+The receipt lookup is a public capability endpoint. The generated UUIDv4 key acts as a bearer credential. Quick SOS keeps the key in session storage for the current tab while delivery is unconfirmed. It clears the key on successful receipt or when the caller explicitly starts a different report. The tab does not persist the draft's address, report text or coordinates. The endpoint accepts the key in the request body, limits lookups per client IP and sends `Cache-Control: no-store` with a recovered receipt. Rotating or expiring the original tracking code prevents recovery with the old key.
+
+The database remains authoritative for intake. A receipt lookup performs no write. The incident submission path retains its PostgreSQL transaction lock and unique key, and a failed lock aborts the request. Staffed intake requires shared dependency readiness and the reservation worker heartbeat. The deployed preview was inspected with read-only HTTPS requests.
+
+The backend suite exercises authentication, session rotation, role scope, hospital access, tracking revocation and receipt recovery. Staging must still verify same-origin cookies, privileged MFA enrollment, trusted proxy behavior, access logging and retention, private evidence recovery, production secret controls and independent security assessment. See the [privacy notes](PRIVACY.md) and [production readiness tracker](PRODUCTION_READINESS.md).
+
+The Python lockfile scan still flags Pillow 13.0.0 for CVE-2026-137940. The advisory feed returned no fixed version. The application evidence path does not use the affected ImageMath operation. The public npm registry reported zero advisories for the locked production frontend dependencies. [Pillow advisory](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)

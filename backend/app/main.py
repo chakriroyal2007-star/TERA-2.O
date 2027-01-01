@@ -1,4 +1,5 @@
 import uuid, time, json, logging
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -10,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import text, select, func
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
 
 logger = logging.getLogger("tera.access")
 from .config import media_storage_is_ephemeral, settings
@@ -161,11 +163,11 @@ def deployed_migration_heads():
     return frozenset(ScriptDirectory(str(migrations)).get_heads())
 
 
-def readiness_status():
+def readiness_status(db: Session | None = None):
     checks = {"database": "up", "redis": "up", "storage": "up", "object_storage": "disabled"}
 
     try:
-        with engine.connect() as connection:
+        with (nullcontext(db.connection()) if db is not None else engine.connect()) as connection:
             connection.execute(text("SELECT 1"))
             current_heads = frozenset(MigrationContext.configure(connection).get_current_heads())
             if current_heads != deployed_migration_heads():

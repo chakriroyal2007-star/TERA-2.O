@@ -2,7 +2,7 @@
 **8 to 10-Minute Academic Viva Presentation Script**  
 **Course:** Database Management Systems (CS / IT / AI / DS)  
 **System:** TERA (Temporal Emergency Resource Allocation & Coordination Platform)  
-**Live URL:** `https://tera-project-dbms.vercel.app`  
+**Public preview:** `https://tera-2-0.vercel.app`
 
 ---
 
@@ -25,7 +25,7 @@
 ## DETAILED STEP-BY-STEP SCRIPT FOR STUDENT
 
 ### Minute 0:00 – 1:00: Introduction & Problem Statement
-1. **Action**: Open `https://tera-project-dbms.vercel.app` on browser.
+1. **Action**: Open `https://tera-2-0.vercel.app` in a browser. Use the isolated evaluation environment for all synthetic reports and staff actions.
 2. **Student Script**:
    > *"Good morning, respected evaluators. Today I am presenting **TERA** — Temporal Emergency Resource Allocation & Coordination Platform.  
    > In critical trauma emergencies, data integrity and transactional consistency are life-or-death requirements. Legacy dispatch systems fail because disconnected records cause concurrent operators to allocate the same ambulance to multiple emergencies.  

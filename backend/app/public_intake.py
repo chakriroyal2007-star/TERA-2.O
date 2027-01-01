@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .config import is_production_intake_environment, media_storage_is_ephemeral, settings, uses_public_intake_gate
+from .config import is_production_intake_environment, settings, uses_public_intake_gate
 from .db import get_db
 from .models import now
 from .worker_status import worker_statuses
@@ -16,22 +16,22 @@ router = APIRouter(tags=["Public emergency reporting"])
 
 
 def public_intake_state(db: Session):
+    from .main import readiness_status
+
     config = settings()
     if config.hosted_workflow_demo:
-        from .main import readiness_status
-
-        return "workflow_demo" if readiness_status()["status"] == "ready" else "unavailable"
+        return "workflow_demo" if readiness_status(db)["status"] == "ready" else "unavailable"
     if not uses_public_intake_gate():
         return "open"
     if (not is_production_intake_environment() or not config.public_emergency_intake_enabled
             or config.testing or config.demo_mode or config.dev_mode):
         return "preview"
-    if not config.pilot_dispatch_enforced:
-        from .main import readiness_status
-
-        return "report_only" if readiness_status()["status"] == "ready" else "unavailable"
-    if media_storage_is_ephemeral() or worker_statuses(False)["reservation"]["status"] != "running":
+    if config.pilot_dispatch_enforced and worker_statuses(False)["reservation"]["status"] != "running":
         return "unavailable"
+    if readiness_status(db)["status"] != "ready":
+        return "unavailable"
+    if not config.pilot_dispatch_enforced:
+        return "report_only"
     try:
         staffed = staffed_coverage_areas(db, now())
         return "open" if any(area.supported_categories for area, _ in staffed) else "unstaffed"

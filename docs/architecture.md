@@ -19,7 +19,7 @@ flowchart LR
 
 ## Workflow and transaction boundaries
 
-1. A public report creates an incident, initial report and durable event atomically. A cryptographically random tracking capability is returned once; only its HMAC is stored.
+1. A public report creates an incident, initial report and durable event atomically. PostgreSQL stores the tracking code's HMAC. Reports sent with an idempotency key can recover the original receipt while its tracking code is active. Quick SOS keeps a random pending key in the current browser tab so it can use the read-only lookup after a lost response.
 2. An operator verifies a report and claims it for their organization. Priority is a human decision.
 3. Dispatch locks the incident, ambulance and responder. Partial unique indexes independently enforce at most one active mission per ambulance and responder. A mission belongs to exactly one incident.
 4. The responder acknowledges, goes en route and records being on scene. A hospital referral can be requested after dispatch.

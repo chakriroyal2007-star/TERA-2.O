@@ -1,5 +1,21 @@
 # TERA production readiness
 
+## 2027-01-01 delivery status
+
+| Scope | Priority | Status | Evidence and pilot acceptance | Owner |
+| --- | --- | --- | --- | --- |
+| Public intake and Quick SOS receipts | High | Tested | PostgreSQL and Chrome exercise receipt recovery. Rehearse poor connectivity at the pilot site and confirm callers can use an independent fallback. | Platform lead |
+| Operator, ambulance and hospital lifecycle | Critical | Tested | Chrome exercised both single- and two-crew handover against PostgreSQL. Obtain staffed end-to-end drill acceptance on the target deployment. | Dispatch, fleet and hospital leads |
+| Live pilot dependencies | Critical | Requires External Approval | The public host reported healthy dependencies in report-only mode. Pilot activation needs a persistent coordination worker, staffed coverage, participating fleet and receiving hospitals. | Platform and operations leads |
+| Real-time delivery and interoperability | High | Tested | Chrome delivered new incidents through WebSocket and recovered through polling. Verify server capacity, physical-device notification delivery and partner fallback. | Platform and communications leads |
+| Offline citizen intake and rural channels | High | In Progress | Landmark and assisted reporting, tab-local receipt recovery and emergency phone links exist. Durable citizen drafts, safe delayed submission and approved SMS/IVR providers remain open. | Product and communications leads |
+| Advanced coordination | High | In Progress | Duplicate review, multi-patient transport, support requests and capacity reservations have local coverage. Inter-hospital transfers, partner escalation, disaster command and verified community responder acceptance remain open. | Operations lead |
+| Voice, routing and external notifications | High | Requires External Approval | Local fallbacks and test adapters exist. Production language support, route accuracy, delivery receipts and clinical content require provider and partner acceptance. | Clinical, fleet and communications leads |
+| Privacy, security and fleet devices | Critical | Requires External Approval | Local authorization tests and native bundle exports exist. Verify privacy, clinical and security controls with independent reviewers and signed builds on real phones. | Privacy, security and fleet leads |
+| Recovery and performance | High | Tested | The database-only drill verified 100 synthetic cases and migration `0067`. Stage evidence restore and measure production-equivalent intake, routing, notifications and concurrent WebSockets. | Platform lead |
+
+See the [bug tracker](BUG_TRACKER.md), [test report](TEST_REPORT.md), [deployment guide](DEPLOYMENT.md), [security review](SECURITY_REVIEW.md) and [pilot plan](PILOT_PLAN.md).
+
 ## Public preview and path to a staffed pilot
 
 TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. The report-only mode saves reports without dispatching responders. Keep intake closed while storage, Redis, or the database is unavailable. The manual and Quick SOS forms allow drafting while intake is closed or its status cannot be confirmed. Submissions, voice recording and evidence uploads require an available intake status from `GET /api/v1/public/intake-status`. The pages display the emergency number.
@@ -14,7 +30,7 @@ TERA has no confirmed dispatch, ambulance, or receiving-hospital partners. The r
 
 On the intended HTTPS platform, first verify `GET /api/v1/ready` and the admin System page. To accept and save reports before dispatch coverage exists, set `PUBLIC_EMERGENCY_INTAKE_ENABLED=true` with `PILOT_DISPATCH_ENFORCED=false`. This returns `report_only` only when PostgreSQL is migrated and shared Redis and private evidence storage are healthy. Receipts and tracking record that dispatch coverage is unavailable, and public callers cannot address reports directly to a hospital.
 
-An approved dispatch pilot must deliberately set `PUBLIC_EMERGENCY_INTAKE_ENABLED=true` and `PILOT_DISPATCH_ENFORCED=true`. Pilot intake opens with a current reservation-worker heartbeat and an approved, staffed service area with a checked-in operator. Hosted preview deployments stay closed, and a closed intake still allows retrying an already saved receipt. Verify both an accepted report inside coverage and a declined report with a confirmed pin outside coverage.
+An approved dispatch pilot must deliberately set `PUBLIC_EMERGENCY_INTAKE_ENABLED=true` and `PILOT_DISPATCH_ENFORCED=true`. Pilot intake opens with successful readiness checks, a current reservation-worker heartbeat and an approved, staffed service area with a checked-in operator. Hosted preview deployments stay closed. Quick SOS can check an existing receipt while intake is closed if the original tracking code is active and the browser still holds the request key. Verify an accepted report inside coverage, a declined report outside coverage and receipt recovery after a disconnected submission.
 
 The hosted workflow demo uses the separate `tera-workflow-demo` Vercel project with authentication on all URLs, its own Supabase database and private evidence bucket, and synthetic accounts. Demo intake runs only with the dedicated project and database settings. It exercises the manual report, dispatch, transport, handover and closure workflow with fictional cases. Hosted demo requests use polling and database-backed case state. Real dispatch, outbound alerts, server-side speech transcription and shared Redis are disabled in this environment.
 

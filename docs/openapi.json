@@ -10996,6 +10996,45 @@
           }
         }
       }
+    },
+    "/api/v1/public/incident-receipts": {
+      "post": {
+        "tags": [
+          "Emergency workflow"
+        ],
+        "summary": "Incident Receipt",
+        "operationId": "incident_receipt_api_v1_public_incident_receipts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentReceiptLookup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -13873,6 +13912,20 @@
           "address"
         ],
         "title": "VoiceIncidentSubmit"
+      },
+      "IncidentReceiptLookup": {
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "format": "uuid4",
+            "title": "Idempotency Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "idempotency_key"
+        ],
+        "title": "IncidentReceiptLookup"
       }
     }
   }

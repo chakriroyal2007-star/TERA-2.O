@@ -1,4 +1,5 @@
 from datetime import timedelta
+from uuid import uuid4
 
 from sqlalchemy import func, select
 
@@ -40,7 +41,9 @@ def test_preview_closes_new_reports_and_drafts_but_preserves_tracking(client, mo
     assert saved.status_code == 201
     ticket = saved.json()
     make_production(monkeypatch)
-    assert client.get(STATUS).json() == {"state": "preview"}
+    status = client.get(STATUS)
+    assert status.json() == {"state": "preview"}
+    assert status.headers["cache-control"] == "no-store"
     rejected = client.post(INTAKE, json={**REPORT, "idempotency_key": "new-report-when-preview"})
     assert rejected.status_code == 503
     assert "112" in rejected.json()["detail"]
@@ -51,6 +54,29 @@ def test_preview_closes_new_reports_and_drafts_but_preserves_tracking(client, mo
     assert retry.status_code == 201
     assert retry.json()["id"] == ticket["id"]
     assert client.get(f'/api/v1/public/track/{ticket["tracking_code"]}').status_code == 200
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Incident)) == 1
+
+
+def test_receipt_recovery_is_read_only_and_available_with_intake_closed(client, monkeypatch):
+    path = "/api/v1/public/incident-receipts"
+    key = str(uuid4())
+    payload = {"idempotency_key": key}
+    assert client.post(path, json=payload).status_code == 404
+    assert client.post(path, json={"idempotency_key": "short"}).status_code == 422
+    saved = client.post(INTAKE, json={**REPORT, **payload})
+    assert saved.status_code == 201
+
+    make_production(monkeypatch)
+    recovered = client.post(path, json=payload)
+    assert recovered.status_code == 200
+    assert recovered.headers["cache-control"] == "no-store"
+    assert recovered.json()["case_id"] == saved.json()["case_id"]
+    assert recovered.json()["tracking_code"] == saved.json()["tracking_code"]
+    assert client.post(path, json={"idempotency_key": str(uuid4())}).status_code == 404
+    code = saved.json()["tracking_code"]
+    assert client.post(f"/api/v1/public/track/{code}/rotate", json={"request_key": str(uuid4())}).status_code == 200
+    assert client.post(path, json=payload).status_code == 409
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(Incident)) == 1
 
@@ -111,6 +137,10 @@ def test_open_intake_requires_worker_current_approval_and_desk(client, staff, au
         db.commit()
 
     assert client.get(STATUS).json() == {"state": "open"}
+    with monkeypatch.context() as outage:
+        outage.setattr("app.main.readiness_status", lambda db: {"status": "degraded"})
+        assert client.get(STATUS).json() == {"state": "unavailable"}
+        assert client.post(INTAKE, json=REPORT).status_code == 503
     assert client.post(INTAKE, json={**REPORT, "latitude": 19.0}).status_code == 409
     assert client.post(INTAKE, json={**REPORT, "category": "fire"}).status_code == 409
     saved = client.post(INTAKE, json=REPORT)
