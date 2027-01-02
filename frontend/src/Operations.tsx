@@ -1085,7 +1085,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
 interface AcknowledgementAlert {
   incident_id: string;
   case_id: string;
-  kind: "owner" | "owner_unavailable" | "incoming_handoff" | "handoff" | "awaiting_crew" | "crew" | "hospital" | "police" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
+  kind: "external_response" | "owner" | "owner_unavailable" | "incoming_handoff" | "handoff" | "awaiting_crew" | "crew" | "hospital" | "police" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
   mission_id?: string;
   referral_id?: string;
   patient_name?: string | null;
@@ -1111,6 +1111,7 @@ function AcknowledgementAlerts() {
             <Link to={"/app/incidents/" + alert.incident_id}>{alert.case_id}</Link>
             {" · "}{alert.recipient}{alert.patient_name && ` · ${alert.patient_name}`}
             {" · "}{{
+              external_response: "External response follow-up due · confirm with the partner desk",
               owner: "Case ownership overdue · confirm who is taking the report",
               owner_unavailable: "Case owner unavailable",
               incoming_handoff: "Handoff awaiting your acceptance",
@@ -2424,7 +2425,10 @@ export function IncidentDetail({ user }: { user: User }) {
                 {["verified", "dispatched", "en_route", "on_scene", "transporting", "active", "handover", "hospital_handover"].includes(i.status) && (
                   <IncidentPatientReferralManager incident={i} user={user} />
                 )}{" "}
-                {!activeMissions.length && (i.status === "handover" || (i.status === "active" && !!dispatchPatients.data?.length &&
+                {!activeMissions.length && !["closed", "resolved", "rejected", "duplicate"].includes(i.status) &&
+                  !["requested", "accepted"].includes(i.dispatch_ownership?.external_response?.state ?? "") &&
+                  (i.dispatch_ownership?.can_close_external_only && i.dispatch_ownership.owner?.id === user.id ||
+                  i.status === "handover" || (i.status === "active" && !!dispatchPatients.data?.length &&
                   dispatchPatients.data.every((patient) => patient.arrival_status === "no_transport_required" &&
                     patient.mission_status === "completed"))) && (
                   <DataForm

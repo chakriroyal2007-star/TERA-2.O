@@ -144,3 +144,11 @@ The case owner can submit `POST /api/v1/incidents/{id}/dispatch-ownership` with:
 ```
 
 Use `verified_pickup_point` when the desk has verified the pickup point independently. The operation checks current staffed coverage for the case owner's organization and incident category. It fills an unknown incident pin once and records the confirmation in the case history. The operator still verifies the case and assigns the crew through the existing dispatch flow. If coverage cannot be confirmed, follow the partner's fallback procedure.
+
+### Record an outside response
+
+Under `POST /api/v1/incidents/{id}/dispatch-ownership`, send `action: "external_response"` with an `external_response` object. For a new request, supply a client-generated UUIDv4 `request_id`, `state: "requested"`, `provider`, `channel` (`phone`, `radio`, or `partner_console`), and `note`. Reuse the request ID when retrying an uncertain submission.
+
+For an outcome, reuse the same request ID and supply the most recently returned `version`, the new `state`, and a `note`. A requested response can become accepted, declined, or cancelled. An accepted response can become completed or cancelled. Acceptance, completion, and stand-down after acceptance require a `confirmation` with the partner reference or duty staff name.
+
+This operation records a contact made by the current case owner through an agreed channel. It creates an audit event and leaves ownership with the dispatch desk. General outcome milestones can appear in private tracking. Partner contact details and notes are available to authorized dispatch staff.

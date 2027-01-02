@@ -168,7 +168,20 @@ export interface DispatchTrackingUpdate {
   created_at: string;
 }
 
+export interface ExternalResponse {
+  request_id: string;
+  state: "requested" | "accepted" | "declined" | "cancelled" | "completed";
+  provider: string;
+  channel: "phone" | "radio" | "partner_console";
+  note: string;
+  confirmation: string | null;
+  version: number;
+  updated_at: string;
+}
+
 export interface DispatchOwnership {
+  external_response?: ExternalResponse | null;
+  can_close_external_only?: boolean;
   owner: { id: string; name: string } | null;
   owner_since: string | null;
   handoff_recipient: { id: string; name: string } | null;

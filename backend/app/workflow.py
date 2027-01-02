@@ -55,6 +55,7 @@ from .routing.service import RoutingService
 
 router = APIRouter(tags=["Emergency workflow"])
 OPS = ("operator", "admin")
+EXTERNAL_HANDOFF_EVENT = "dispatch.external_response"
 DISPATCH_TERMINAL_STATES = ("closed", "resolved", "rejected", "duplicate")
 STAFF = ("operator", "admin", "hospital", "responder", "analyst")
 IncidentCategory = Literal["medical", "road_collision", "fire", "disaster", "other"]
@@ -361,7 +362,7 @@ def scoped_patients(incident_id, user):
 
 def scope_staff_events(query, user):
     if user.role not in OPS:
-        query = query.where(~Event.kind.startswith("dispatch.ownership_", autoescape=True))
+        query = query.where(~Event.kind.startswith("dispatch.ownership_", autoescape=True), Event.kind != EXTERNAL_HANDOFF_EVENT)
     if user.role not in ("hospital", "responder"):
         return query
     patient_ids = scoped_patients(None, user).with_only_columns(Patient.id).order_by(None)
@@ -1000,7 +1001,12 @@ def track(code: str, request: Request, response: Response, db=Depends(get_db)):
         current_assignment = db.scalar(select(Mission.status).where(
             Mission.incident_id == i.id, Mission.status.in_(("assigned", "acknowledged")),
         ).order_by(case((Mission.status == "acknowledged", 0), else_=1)).limit(1))
-        response_stage = current_assignment or (
+        external = current_external_response(db, i.id)
+        external_stage = {
+            "accepted": "external_response_accepted",
+            "completed": "external_response_completed",
+        }.get(external.payload["state"]) if external else None
+        response_stage = current_assignment or external_stage or (
             "handover" if i.status in ("hospital_handover", "handover")
             else "dispatch_review" if i.dispatch_owner_id or i.status not in ("reported", "submitted", "pending_verification")
             else "received"
@@ -1197,6 +1203,7 @@ def review_cancellation(id: str, data: CancellationReview, user=Depends(roles(*O
     if latest_cancellation_event(db, incident.id) != CANCELLATION_EVENTS[0]:
         raise HTTPException(409, "There is no pending cancellation request")
     if data.decision == "accept":
+        require_external_response_settled(db, incident.id)
         if incident.status not in ("reported", "submitted", "pending_verification", "verified"):
             raise HTTPException(409, "Review the operational incident before accepting cancellation")
         if db.scalar(select(Mission.id).where(Mission.incident_id == incident.id,
@@ -1423,7 +1430,14 @@ class StatusUpdate(BaseModel):
 TERMINAL_PATIENT_OUTCOMES = ("handed_over", "no_transport_required")
 
 
-def require_incident_ready_to_close(db, incident: Incident):
+def require_incident_ready_to_close(db, incident: Incident, user, text: str):
+    external = require_external_response_settled(db, incident.id)
+    if can_close_external_only(db, incident.id, external):
+        if incident.dispatch_owner_id != user.id:
+            raise HTTPException(403, "The case owner must close an external response")
+        if len(text.strip()) < 3:
+            raise HTTPException(422, "Record the closure summary")
+        return
     completed = db.scalar(
         select(Mission.id).where(Mission.incident_id == incident.id, Mission.status == "completed").limit(1)
     )
@@ -1454,7 +1468,11 @@ def update_status(id: str, data: StatusUpdate, user=Depends(roles(*OPS)), db=Dep
     i = get_incident(db, id, user, True)
     old_status = i.status
     if data.status == "closed":
-        require_incident_ready_to_close(db, i)
+        require_incident_ready_to_close(db, i, user, data.note)
+    elif data.status in DISPATCH_TERMINAL_STATES:
+        external = require_external_response_settled(db, i.id)
+        if data.status == "resolved" and external and external.payload["state"] == "completed":
+            raise HTTPException(409, "Close the incident with the documented outcome")
     if data.status in ("rejected", "duplicate") and not data.note.strip():
         raise HTTPException(422, "A mandatory reason note is required when rejecting or marking duplicate")
     i.status = data.status
@@ -1512,6 +1530,92 @@ def set_dispatch_owner(db, incident, user, reason=None):
     record(db, "dispatch.ownership_accepted", incident, user, previous_owner_id=previous, reason=reason)
 
 
+def external_response_history(incident_id):
+    return select(Event).where(Event.incident_id == incident_id, Event.kind == EXTERNAL_HANDOFF_EVENT)
+
+
+def current_external_response(db, incident_id):
+    return db.scalar(external_response_history(incident_id).order_by(Event.id.desc()).limit(1))
+
+
+def require_external_response_settled(db, incident_id):
+    current = current_external_response(db, incident_id)
+    if current and current.payload["state"] in ("requested", "accepted"):
+        raise HTTPException(409, "Settle the open external response before finalizing the incident")
+    return current
+
+
+def can_close_external_only(db, incident_id, external):
+    return bool(
+        external and external.payload["state"] == "completed"
+        and not db.scalar(select(Mission.id).where(
+            Mission.incident_id == incident_id, Mission.status != "cancelled",
+        ).limit(1))
+        and not db.scalar(select(Patient.id).where(Patient.incident_id == incident_id).limit(1))
+        and not db.scalar(select(Referral.id).where(
+            Referral.incident_id == incident_id, Referral.status.in_(("pending", "accepted", "arrived")),
+        ).limit(1))
+    )
+
+
+class ExternalResponseChange(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    request_id: UUID4
+    state: Literal["requested", "accepted", "declined", "cancelled", "completed"]
+    provider: str | None = Field(default=None, min_length=2, max_length=120)
+    channel: Literal["phone", "radio", "partner_console"] | None = None
+    confirmation: str | None = Field(default=None, min_length=2, max_length=120)
+    note: str = Field(min_length=3, max_length=500)
+    version: int | None = Field(default=None, ge=1)
+
+
+def change_external_response(db, incident, user, data: ExternalResponseChange):
+    if incident.dispatch_owner_id != user.id:
+        raise HTTPException(403, "Only the current case owner can record an external response")
+
+    current = current_external_response(db, incident.id)
+    request_id = str(data.request_id)
+    if data.state == "requested":
+        if not data.provider or not data.channel or data.version is not None or data.confirmation is not None:
+            raise HTTPException(422, "Provide the partner desk, contact channel and request details")
+        replay = db.scalar(external_response_history(incident.id).where(
+            Event.payload["request_id"].as_string() == request_id,
+            Event.payload["state"].as_string() == "requested",
+        ).limit(1))
+        if replay:
+            if (replay.payload["provider"], replay.payload["channel"], replay.payload["note"]) != (
+                data.provider, data.channel, data.note,
+            ):
+                raise HTTPException(409, "This request reference already belongs to a different contact attempt")
+            return
+        if current and current.payload["state"] in ("requested", "accepted"):
+            raise HTTPException(409, "Resolve the open external response before recording another request")
+        record(db, EXTERNAL_HANDOFF_EVENT, incident, user, request_id=request_id, state=data.state,
+               provider=data.provider, channel=data.channel, note=data.note, confirmation=None, prior_version=None)
+        return
+
+    if not current or current.payload["request_id"] != request_id:
+        raise HTTPException(409, "The external response has changed. Refresh before recording an outcome.")
+    if data.provider is not None or data.channel is not None:
+        raise HTTPException(422, "Keep the partner and contact channel from the original request")
+    previous = current.payload
+    if (previous["prior_version"] == data.version and previous["state"] == data.state
+            and previous["note"] == data.note and previous["confirmation"] == data.confirmation):
+        return
+    if current.id != data.version or data.state not in {
+        "requested": ("accepted", "declined", "cancelled"), "accepted": ("completed", "cancelled"),
+    }.get(previous["state"], ()):
+        raise HTTPException(409, "The response has changed or this transition is unavailable. Refresh the case.")
+    requires_confirmation = data.state in ("accepted", "completed") or (
+        data.state == "cancelled" and previous["state"] == "accepted"
+    )
+    if requires_confirmation and not data.confirmation:
+        raise HTTPException(422, "Enter the partner's confirmation reference or duty staff name")
+    record(db, EXTERNAL_HANDOFF_EVENT, incident, user, request_id=request_id, state=data.state,
+           provider=previous["provider"], channel=previous["channel"], note=data.note,
+           confirmation=data.confirmation, prior_version=current.id)
+
+
 def dispatch_ownership_view(db, incident, user):
     owner = db.get(User, incident.dispatch_owner_id) if incident.dispatch_owner_id else None
     recipient = db.get(User, incident.dispatch_transfer_id) if incident.dispatch_transfer_id else None
@@ -1523,7 +1627,10 @@ def dispatch_ownership_view(db, incident, user):
                 User.verified.is_(True), User.suspended.is_(False), User.id != user.id,
             ).order_by(User.name, User.id)
         )]
+    external = current_external_response(db, incident.id)
     return {
+        "external_response": {**external.payload, "version": external.id, "updated_at": external.created_at} if external else None,
+        "can_close_external_only": can_close_external_only(db, incident.id, external),
         "owner": {"id": owner.id, "name": owner.name} if owner else None,
         "owner_since": incident.dispatch_owner_since.astimezone(timezone.utc) if owner and incident.dispatch_owner_since else None,
         "handoff_recipient": {"id": recipient.id, "name": recipient.name} if recipient else None,
@@ -1559,8 +1666,9 @@ def confirm_incident_location(db, incident, user, data: ConfirmIncidentLocation)
 
 
 class DispatchOwnershipChange(BaseModel):
-    action: Literal["request_handoff", "accept_handoff", "cancel_handoff", "supervisor_takeover", "log_fallback", "confirm_location"]
+    action: Literal["request_handoff", "accept_handoff", "cancel_handoff", "supervisor_takeover", "log_fallback", "confirm_location", "external_response"]
     location: ConfirmIncidentLocation | None = None
+    external_response: ExternalResponseChange | None = None
     recipient_id: str | None = Field(default=None, max_length=36)
     reason: str = Field(default="", max_length=500)
     channel: Literal["supervisor", "emergency_control_room", "crew_phone_or_radio", "hospital_phone", "police_control_room"] | None = None
@@ -1571,7 +1679,11 @@ def change_dispatch_ownership(id: str, data: DispatchOwnershipChange, user=Depen
     incident = get_incident(db, id, user, True)
     require_dispatch_ownership_scope(incident, user)
     reason = data.reason.strip()
-    if data.action == "confirm_location":
+    if data.action == "external_response":
+        if data.external_response is None:
+            raise HTTPException(422, "Provide the external response update")
+        change_external_response(db, incident, user, data.external_response)
+    elif data.action == "confirm_location":
         if data.location is None:
             raise HTTPException(422, "Provide a confirmed incident location")
         confirm_incident_location(db, incident, user, data.location)
@@ -1637,6 +1749,7 @@ def duplicate(id: str, data: Duplicate, user=Depends(roles(*OPS)), db=Depends(ge
     target = get_incident(db, data.duplicate_of, user)
     if i.status != "reported" or target.status in ("duplicate", "closed") or not target.organization_id:
         raise HTTPException(409, "Link an unverified report to an active verified incident")
+    require_external_response_settled(db, i.id)
     i.organization_id = target.organization_id
     i.duplicate_of = target.id
     i.status = "duplicate"
@@ -2090,7 +2203,18 @@ def overdue_acknowledgements(user=Depends(roles(*OPS)), db=Depends(get_db)):
     ).where(*active_cases, PoliceHandoff.acknowledgement_id.is_(None), or_(
         PoliceHandoff.status == "unconfirmed", PoliceHandoff.created_at <= ownership_deadline,
     ))
+    latest_external_id = select(func.max(Event.id)).where(
+        Event.incident_id == Incident.id, Event.kind == EXTERNAL_HANDOFF_EVENT,
+    ).correlate(Incident).scalar_subquery()
+    external_overdue = select(Incident.id, Incident.case_id, Event.created_at.label("since"),
+                              Event.payload["provider"].as_string()).join(
+        Event, Event.id == latest_external_id,
+    ).where(
+        *active_cases, Event.payload["state"].as_string().in_(("requested", "accepted")),
+        Event.created_at <= current_time - timedelta(minutes=config.external_response_followup_minutes),
+    )
     for kind, query in (
+        ("external_response", external_overdue),
         ("owner", unclaimed), ("owner_unavailable", unavailable_owner), ("incoming_handoff", incoming),
         ("handoff", handoff), ("awaiting_crew", waiting_for_crew), ("crew", crew), ("hospital", hospital), ("police", police),
     ):
@@ -3520,7 +3644,7 @@ def verify_hospital(id: str, action: str = Query(...), reason: str | None = None
 @router.post("/incidents/{id}/close")
 def close(id: str, data: Note, user=Depends(roles(*OPS)), db=Depends(get_db)):
     i = get_incident(db, id, user, True)
-    require_incident_ready_to_close(db, i)
+    require_incident_ready_to_close(db, i, user, data.text)
     i.status = "closed"
     record(db, "incident.closed", i, user, note=data.text)
     db.commit()
@@ -4054,14 +4178,13 @@ def merge_duplicate_incident(
     db=Depends(get_db),
 ):
     primary = get_incident(db, id, user, True)
-    duplicate = db.get(Incident, data.duplicate_incident_id)
-    if not duplicate:
-        raise HTTPException(404, "Duplicate incident not found")
+    duplicate = get_incident(db, data.duplicate_incident_id, user, True)
     if duplicate.id == primary.id:
         raise HTTPException(422, "Cannot merge incident into itself")
     if duplicate.status == "duplicate":
         raise HTTPException(409, "Incident is already merged")
 
+    require_external_response_settled(db, duplicate.id)
     prev_status = duplicate.status
     duplicate.status = "duplicate"
     duplicate.duplicate_of = primary.id
@@ -4139,6 +4262,7 @@ def flag_incident_hoax(
     i.hoax_flagged_by_id = user.id if data.is_hoax else None
 
     if data.is_hoax:
+        require_external_response_settled(db, i.id)
         active_m = db.scalar(
             select(Mission).where(
                 Mission.incident_id == i.id,

@@ -84,3 +84,12 @@ Record the observed timestamps, responsible person, fallback outcome and pass/fa
 - **Recovery and peak load:** Restore the database and private evidence into an isolated environment, verify case and attachment access, and exercise the agreed load with the worker, polling and realtime delivery active.
 
 The pilot lead records the release decision and owner for each failed drill. Keep real intake closed until the designated operating, clinical, privacy, security and platform leads approve the evidence.
+
+## 6. Onboard the first dispatch partners
+
+1. In **People & access**, invite the dispatch operators and ambulance responders into the control organization. Create the hospital organizations and invite the receiving staff. Have each person accept the invitation and verify access on their assigned device.
+2. In **Resources**, register the verified ambulances with the controlling organization. Register the participating hospitals, emergency entrances, receiving departments and capacities. Select approved receiving hospitals for the pilot area. Include the alternate facility in the drill.
+3. Define the covered categories, hours and geographic area. Record the duty contacts and independent phone or radio procedure. Complete the release acceptance record and have the operating authority approve the reviewed pilot configuration.
+4. Have the operator start desk duty and each crew start its responder shift and confirm readiness. Run a synthetic report through ownership, dispatch, crew acknowledgement, transport, hospital handover and closure. Repeat it with crew decline and hospital diversion.
+5. If no internal unit can take the case, contact the agreed external desk. Under **Dispatch ownership → External response**, record the partner and contact channel. Record acceptance when the partner provides a reference or duty staff name. The TERA case owner still follows up. Record the confirmed outcome or stand-down and keep all linked TERA patients, missions, and referrals accountable. Set `EXTERNAL_RESPONSE_FOLLOWUP_MINUTES` with the operating partner to surface overdue external updates.
+6. Enable supervised live intake only on the agreed deployment after the partner signs off on the drill evidence and staffing. Keep the partner's independent channel available during the pilot.

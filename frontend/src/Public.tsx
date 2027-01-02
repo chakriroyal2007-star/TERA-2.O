@@ -1491,6 +1491,8 @@ const publicMilestones: Record<string, string> = {
 const responseStages: Record<string, string> = {
   received: "Report saved · Awaiting operator review",
   dispatch_review: "Dispatch is reviewing your report",
+  external_response_accepted: "An outside response desk accepted the request",
+  external_response_completed: "Dispatch recorded the outside response outcome",
   assigned: "Crew assigned · Awaiting crew acceptance",
   acknowledged: "Crew accepted the assignment",
   en_route: "Crew travelling to the scene",

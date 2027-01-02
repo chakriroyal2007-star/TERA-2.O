@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { api, date, queryClient, type Incident, type User } from "./api";
+import { api, date, queryClient, requestId, type ExternalResponse, type Incident, type User } from "./api";
 import { ErrorBox, Panel } from "./components";
 
 const fallbackChannels = [
@@ -44,6 +44,103 @@ function ConfirmLocation({ incidentId }: { incidentId: string }) {
       <button type="submit" className="secondary" disabled={save.isPending}>Confirm incident pin</button>
       <ErrorBox error={save.error} />
     </form>
+  );
+}
+
+const externalChannels = { phone: "Phone", radio: "Radio", partner_console: "Partner console" };
+const externalStates = {
+  requested: "Awaiting partner confirmation",
+  accepted: "Partner accepted the request",
+  declined: "Partner declined the request",
+  cancelled: "External request stood down",
+  completed: "External outcome confirmed",
+};
+const externalActions = {
+  requested: [["accepted", "Record acceptance"], ["declined", "Record decline"], ["cancelled", "Record stand-down"]],
+  accepted: [["completed", "Record confirmed outcome"], ["cancelled", "Record stand-down"]],
+} as const;
+
+function ExternalResponsePanel({ incidentId, current, canEdit }: {
+  incidentId: string;
+  current?: ExternalResponse | null;
+  canEdit: boolean;
+}) {
+  const [newRequestId] = useState(requestId);
+  const [decision, setDecision] = useState("");
+  const actions = current?.state === "requested" || current?.state === "accepted" ? externalActions[current.state] : null;
+  const needsConfirmation = decision === "accepted" || decision === "completed" ||
+    (decision === "cancelled" && current?.state === "accepted");
+  const save = useMutation({
+    mutationFn: (data: Record<string, string | number>) =>
+      api(`/incidents/${incidentId}/dispatch-ownership`, "POST", { action: "external_response", external_response: data }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["incident"] }),
+        queryClient.invalidateQueries({ queryKey: ["acknowledgement-alerts"] }),
+      ]);
+    },
+  });
+  return (
+    <Panel title="External response">
+      {current && (
+        <>
+          <p role="status"><strong>{externalStates[current.state]}</strong> · {current.provider} · {externalChannels[current.channel]} · {date(current.updated_at)}</p>
+          {current.confirmation && <p>Partner confirmation {current.confirmation}</p>}
+          <p>{current.note}</p>
+        </>
+      )}
+      {canEdit && (
+        <details open={actions ? true : undefined}>
+          <summary>{actions ? "Update partner response" : "Record a partner request"}</summary>
+          <p>Use the agreed partner contact channel. Record the contact here so the dispatch desk can follow up.</p>
+          <form className="stack" onSubmit={(event) => {
+            event.preventDefault();
+            const form = new FormData(event.currentTarget);
+            const note = String(form.get("note")).trim();
+            if (actions && current) {
+              save.mutate({
+                request_id: current.request_id, state: decision, version: current.version, note,
+                ...(needsConfirmation ? { confirmation: String(form.get("confirmation")).trim() } : {}),
+              });
+              return;
+            }
+            save.mutate({
+              request_id: newRequestId, state: "requested", note,
+              provider: String(form.get("provider")).trim(), channel: String(form.get("channel")),
+            });
+          }}>
+            {actions ? (
+              <>
+                <label>Partner response
+                  <select required value={decision} onChange={(event) => setDecision(event.target.value)}>
+                    <option value="">Select outcome</option>
+                    {actions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </label>
+                {needsConfirmation && <label>Partner reference or duty staff name<input name="confirmation" required minLength={2} maxLength={120} /></label>}
+              </>
+            ) : (
+              <>
+                <label>Partner desk<input name="provider" required minLength={2} maxLength={120} /></label>
+                <label>External contact channel
+                  <select name="channel" required defaultValue="">
+                    <option value="" disabled>Select channel</option>
+                    {Object.entries(externalChannels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </label>
+              </>
+            )}
+            <label>{actions ? "Confirmed outcome or follow-up" : "Assistance requested"}
+              <textarea name="note" required minLength={3} maxLength={500} />
+            </label>
+            <button type="submit" className="secondary" disabled={save.isPending || Boolean(actions && !decision)}>
+              {actions ? "Save partner response" : "Save request record"}
+            </button>
+            <ErrorBox error={save.error} />
+          </form>
+        </details>
+      )}
+    </Panel>
   );
 }
 
@@ -133,6 +230,10 @@ export function DispatchOwnershipPanel({ incident, user }: { incident: Incident;
             <button className="secondary" disabled={update.isPending || !channel || !note.trim()}>Save contact outcome</button>
           </form>
         </details>
+      )}
+      {(ownCase && canAct || ownership.external_response) && (
+        <ExternalResponsePanel key={ownership.external_response?.version ?? incident.id}
+          incidentId={incident.id} current={ownership.external_response} canEdit={Boolean(ownCase && canAct)} />
       )}
       {update.isSuccess && <p role="status">Dispatch record updated.</p>}
     </Panel>

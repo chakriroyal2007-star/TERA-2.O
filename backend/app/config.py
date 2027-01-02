@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     police_stations: list[PoliceStation] = Field(default_factory=list, max_length=2000)
     police_gateway_url: str = ""
     police_gateway_token: str = ""
+    external_response_followup_minutes: int = Field(default=5, ge=1, le=120)
     dispatch_owner_acknowledgement_minutes: int = Field(default=2, ge=1, le=60)
     crew_acknowledgement_minutes: int = Field(default=3, ge=1, le=60)
     hospital_capacity_fresh_minutes: int = Field(default=30, ge=1, le=1440)

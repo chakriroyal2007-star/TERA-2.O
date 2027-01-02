@@ -418,3 +418,46 @@ test("voice auto-submits exactly once after consent and a confirmed GPS pin", as
   await expect(page.getByRole("heading", { name: "Emergency Report Submitted Successfully" })).toBeVisible({ timeout: 30000 });
   expect(timedReports).toEqual([expect.objectContaining({ latitude: 13.6321, longitude: 79.4123, recording_id: expect.any(String) })]);
 });
+
+test("dispatch confirms and closes an outside response with an auditable partner handoff", async ({ browser, page }) => {
+  test.skip(!process.env.TERA_E2E_URL, "Requires explicitly seeded isolated E2E database");
+  const landmark = `Synthetic mutual aid gate ${Date.now()}`;
+  await page.goto("/report");
+  await page.getByLabel("What is happening?").fill("Synthetic request for outside ambulance coordination");
+  await page.getByLabel("Address or nearby landmark").fill(landmark);
+  await page.getByRole("button", { name: "Submit emergency report" }).click();
+  await page.getByRole("link", { name: "Track My Incident Status", exact: true }).click();
+  const operator = await signIn(browser, "operator");
+  try {
+    await operator.page.getByRole("button", { name: /Incident Register/ }).click();
+    await operator.page.getByRole("row").filter({ hasText: landmark }).getByRole("link").first().click();
+    await operator.page.getByRole("button", { name: "Acknowledge and take ownership" }).click();
+    await operator.page.getByText("Record a partner request", { exact: true }).click();
+    await operator.page.getByLabel("Partner desk").fill("Synthetic mutual aid desk");
+    await operator.page.getByLabel("External contact channel").selectOption("radio");
+    await operator.page.getByLabel("Assistance requested").fill("Requested an alternate ambulance for this synthetic drill.");
+    await operator.page.getByRole("button", { name: "Save request record" }).click();
+    await expect(operator.page.getByText("Awaiting partner confirmation", { exact: true })).toBeVisible();
+    await operator.page.getByLabel("Partner response").selectOption("accepted");
+    await operator.page.getByLabel("Partner reference or duty staff name").fill("DRILL-ACCEPTED");
+    await operator.page.getByLabel("Confirmed outcome or follow-up").fill("Synthetic desk confirmed the response.");
+    await operator.page.getByRole("button", { name: "Save partner response" }).click();
+    await expect(operator.page.getByText("Partner accepted the request", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("An outside response desk accepted the request", { exact: true })).toBeVisible();
+    await expect(page.getByText("DRILL-ACCEPTED")).toHaveCount(0);
+    await operator.page.getByLabel("Partner response").selectOption("completed");
+    await operator.page.getByLabel("Partner reference or duty staff name").fill("DRILL-CONCLUDED");
+    await operator.page.getByLabel("Confirmed outcome or follow-up").fill("Synthetic partner confirmed the outcome.");
+    await operator.page.getByRole("button", { name: "Save partner response" }).click();
+    await expect(operator.page.getByText("External outcome confirmed", { exact: true })).toBeVisible();
+    await operator.page.reload();
+    await operator.page.getByLabel("Closure summary").fill("Synthetic outside response confirmed and closed");
+    await operator.page.getByRole("button", { name: "Close incident" }).click();
+    await expect(operator.page.getByText("This incident is finalized. Its history remains available.")).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("status").filter({ hasText: /^Incident closed$/ })).toBeVisible();
+  } finally {
+    await operator.context.close();
+  }
+});

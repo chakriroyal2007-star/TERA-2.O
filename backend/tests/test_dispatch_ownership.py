@@ -121,3 +121,80 @@ def test_verified_medical_case_without_an_active_crew_stays_in_dispatch_follow_u
     assert outsider.get(alerts).json() == []
     dispatch(operator, incident_id, staff)
     assert not any(row["kind"] == "awaiting_crew" for row in operator.get(alerts).json())
+
+
+def test_external_response_requires_confirmed_partner_and_preserves_case_ownership(client, staff, authenticated, monkeypatch):
+    from uuid import uuid4
+
+    from app.models import Event, Patient
+    from app.workflow import EXTERNAL_HANDOFF_EVENT
+
+    operator = authenticated("operator")
+    outsider = authenticated("outsider")
+    incident_id, tracking_code = report(client)
+    verify(operator, incident_id)
+    case_path = f"/api/v1/incidents/{incident_id}"
+    path = case_path + "/dispatch-ownership"
+    tracker = f"/api/v1/public/track/{tracking_code}"
+
+    def update(payload, actor=operator):
+        return actor.post(path, json={"action": "external_response", "external_response": payload})
+
+    request = {
+        "request_id": str(uuid4()), "state": "requested", "provider": "Synthetic mutual aid desk",
+        "channel": "radio", "note": "Synthetic request for backup ambulance",
+    }
+    assert update(request, outsider).status_code == 404
+    requested = update(request)
+    assert requested.status_code == 200, requested.text
+    snapshot = requested.json()["external_response"]
+    assert update(request).json()["external_response"] == snapshot
+    assert update({**request, "request_id": str(uuid4())}).status_code == 409
+    assert update({**request, "note": "Different request"}).status_code == 409
+    assert client.get(tracker).json()["response_stage"] == "dispatch_review"
+
+    alerts = "/api/v1/operations/acknowledgements"
+    with monkeypatch.context() as clock:
+        clock.setattr("app.workflow.now", lambda: now() + timedelta(minutes=15))
+        assert any(a["kind"] == "external_response" for a in operator.get(alerts).json())
+        assert outsider.get(alerts).json() == []
+    assert operator.post(case_path + "/close", json={"text": "Premature closure"}).status_code == 409
+    assert operator.post(case_path + "/status", json={"status": "resolved"}).status_code == 409
+
+    acceptance = {
+        "request_id": request["request_id"], "state": "accepted", "version": snapshot["version"],
+        "note": "Partner confirmed the request",
+    }
+    assert update(acceptance).status_code == 422
+    acceptance["confirmation"] = "Synthetic duty officer"
+    accepted = update(acceptance).json()
+    assert accepted["owner"]["id"] == staff["operator"]
+    assert accepted["external_response"]["state"] == "accepted"
+    assert update(acceptance).json()["external_response"] == accepted["external_response"]
+    assert update({**acceptance, "state": "declined"}).status_code == 409
+    tracking = client.get(tracker)
+    assert tracking.json()["response_stage"] == "external_response_accepted"
+    assert request["provider"] not in tracking.text
+    assert acceptance["confirmation"] not in tracking.text
+    assert request["provider"] not in authenticated("analyst").get(case_path).text
+
+    completion = {
+        "request_id": request["request_id"], "state": "completed", "version": accepted["external_response"]["version"],
+        "confirmation": "Synthetic outcome reference", "note": "Partner verbally confirmed their response outcome",
+    }
+    with SessionLocal.begin() as db:
+        patient = Patient(incident_id=incident_id)
+        db.add(patient)
+        db.flush()
+        patient_id = patient.id
+    assert update(completion).json()["can_close_external_only"] is False
+    assert operator.post(case_path + "/status", json={"status": "resolved"}).status_code == 409
+    assert operator.post(case_path + "/close", json={"text": "Synthetic conclusion"}).status_code == 409
+    assert client.get(tracker).json()["response_stage"] == "external_response_completed"
+    assert not any(a["kind"] == "external_response" for a in operator.get(alerts).json())
+    with SessionLocal.begin() as db:
+        assert len(db.scalars(select(Event).where(Event.incident_id == incident_id, Event.kind == EXTERNAL_HANDOFF_EVENT)).all()) == 3
+        db.delete(db.get(Patient, patient_id))
+
+    assert operator.post(case_path + "/close", json={"text": "Synthetic conclusion"}).json()["status"] == "closed"
+    assert client.get(tracker).json()["response_stage"] == "closed"
