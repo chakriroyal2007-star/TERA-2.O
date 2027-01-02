@@ -11,6 +11,7 @@ import { ClinicalVideoReviews } from "./ClinicalVideoReviews";
 import { WomensSafety } from "./WomensSafety";
 import { Awareness } from "./Awareness";
 import { GameStudio } from "./GameStudio";
+import { PoliceAlertDrill } from "./PoliceAlertDrill";
 import { SosReport } from "./SosReport";
 import { lazy, Suspense, useEffect, useState } from "react";
 import {
@@ -398,6 +399,7 @@ function Shell() {
             <Route path="saathi-reviews" element={authorized(["admin"], <ClinicalVideoReviews userId={user.id} />)} />
             <Route path="users" element={authorized(["admin"], <Users />)} />
             <Route path="audit" element={authorized(["admin"], <Audit />)} />
+            <Route path="police-alert-drill" element={authorized(["admin"], <PoliceAlertDrill />)} />
             <Route path="system" element={authorized(["admin"], <System />)} />
             <Route path="account" element={<Account user={user} />} />
             <Route

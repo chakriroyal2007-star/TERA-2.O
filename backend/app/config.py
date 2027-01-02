@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     campus_access_points: list[CampusAccessPoint] = Field(default_factory=list, max_length=100)
     pilot_dispatch_enforced: bool = False
     public_emergency_intake_enabled: bool = False
+    police_alert_drill_enabled: bool = False
     police_stations: list[PoliceStation] = Field(default_factory=list, max_length=2000)
     police_gateway_url: str = ""
     police_gateway_token: str = ""
@@ -127,6 +128,13 @@ class ConfigurationError(RuntimeError):
 @lru_cache
 def settings():
     s = Settings()
+    if s.police_alert_drill_enabled and (
+        s.environment != "development" or not s.testing
+        or not urlsplit(s.database_url).path.endswith("_test")
+        or os.getenv("VERCEL") or s.hosted_workflow_demo or s.public_emergency_intake_enabled
+        or s.pilot_dispatch_enforced or s.police_gateway_url or s.police_gateway_token
+    ):
+        raise ConfigurationError("Police alert drills require a dedicated development test database and disabled live routing")
     if os.getenv("VERCEL"):
         configured = urlsplit(s.database_url)
         if configured.scheme == "sqlite" or configured.hostname in ("postgres", "localhost", "127.0.0.1", "::1"):

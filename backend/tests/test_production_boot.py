@@ -372,3 +372,19 @@ def test_vercel_requires_a_hosted_database(monkeypatch):
             settings()
     finally:
         settings.cache_clear()
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("ENVIRONMENT", "production"),
+    ("TESTING", "false"),
+    ("DATABASE_URL", "postgresql://fixture@localhost/tera"),
+    ("PUBLIC_EMERGENCY_INTAKE_ENABLED", "true"),
+    ("POLICE_GATEWAY_URL", "https://fixture.invalid/police"),
+])
+def test_police_drill_refuses_live_or_unisolated_settings(monkeypatch, key, value):
+    monkeypatch.setenv("POLICE_ALERT_DRILL_ENABLED", "true")
+    monkeypatch.setenv("TESTING", "true")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://fixture@localhost/tera_police_test")
+    monkeypatch.setenv(key, value)
+    with pytest.raises(RuntimeError, match="Police alert drills require"):
+        settings.__wrapped__()

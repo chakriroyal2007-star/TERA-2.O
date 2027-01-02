@@ -1402,6 +1402,10 @@ def verify(id: str, data: Verify, user=Depends(roles(*OPS)), db=Depends(get_db))
         )
     )
     record(db, "incident.verified", i, user, note=data.note, priority=data.priority)
+    if settings().police_alert_drill_enabled:
+        from .police_handoff import queue_police_alert_drill
+
+        queue_police_alert_drill(db, i, user)
     db.commit()
     return serial(i)
 

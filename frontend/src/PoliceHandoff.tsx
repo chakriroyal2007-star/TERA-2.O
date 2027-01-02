@@ -1,21 +1,22 @@
+import { Link } from "react-router-dom";
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api } from "./api";
 import { ErrorBox, Panel } from "./components";
 
-type Station = { id: string; name: string; phone: string };
+type Station = { id: string; name: string; phone?: string };
 type Handoff = {
-  status: "prepared" | "unconfirmed" | "acknowledged";
+  status: "prepared" | "unconfirmed" | "acknowledged" | "en_route";
   acknowledgement_id: string | null;
   payload: {
     case_id: string | null; category: string; priority: string; reported_at: string;
     address: string; latitude: number; longitude: number; people_needing_assistance: number | null;
-    verified_summary: string; station: Station | null;
+    drill?: boolean; verified_summary: string; station: Station | null;
   };
 };
 type HandoffView = {
   station: Station | null; candidates: Station[]; can_prepare: boolean; has_exact_pin: boolean;
-  gateway_configured: boolean; handoff: Handoff | null;
+  gateway_configured: boolean; drill_enabled?: boolean; handoff: Handoff | null;
 };
 
 export function PoliceHandoff({ incidentId }: { incidentId: string }) {
@@ -25,11 +26,12 @@ export function PoliceHandoff({ incidentId }: { incidentId: string }) {
   const [acknowledgement, setAcknowledgement] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const path = `/incidents/${encodeURIComponent(incidentId)}/police-handoff`;
-  const info = useQuery({ queryKey: [path], queryFn: () => api<HandoffView>(path), enabled: open, retry: false });
+  const info = useQuery({ queryKey: [path], queryFn: () => api<HandoffView>(path), enabled: open, retry: false,
+    refetchInterval: (query) => query.state.data?.drill_enabled ? 1500 : false });
   const submit = useMutation({ mutationFn: (body: object) => api<Handoff>(path, "POST", body),
     onSuccess: () => { void info.refetch(); } });
   const data = info.data;
-  const handoff = submit.data ?? data?.handoff;
+  const handoff = data?.drill_enabled ? data.handoff : submit.data ?? data?.handoff;
   const station = handoff ? handoff.payload.station : data?.candidates.find(({ id }) => id === recipientId);
   const canSend = Boolean(station && data?.gateway_configured && data.candidates.some(({ id }) => id === station.id));
   const payload = handoff?.payload;
@@ -43,7 +45,7 @@ export function PoliceHandoff({ incidentId }: { incidentId: string }) {
       {info.isPending && <p role="status">Checking verified police coverage…</p>}
       {data && <>
         {station ? <p>Selected station: <strong>{station.name}</strong>{" "}
-          <a href={`tel:${station.phone}`}>{station.phone}</a></p> :
+          {station.phone && <a href={`tel:${station.phone}`}>{station.phone}</a>}</p> :
           <p>Use <a href="tel:112">112</a> to reach the control room if station jurisdiction is unclear.</p>}
         {!handoff && (!data.can_prepare || !data.has_exact_pin) && <p>Verify the case and confirm its exact pin first.</p>}
         {!handoff && data.can_prepare && data.has_exact_pin && <form className="data-form" onSubmit={(event) => {
@@ -65,7 +67,13 @@ export function PoliceHandoff({ incidentId }: { incidentId: string }) {
             {canSend ? "Send police handoff" : "Prepare police handoff"}
           </button>
         </form>}
-        {handoff && payload && <>
+        {handoff && payload?.drill && <>
+          <p role="status">{handoff.status === "en_route" ? "Drill unit en route"
+            : handoff.status === "acknowledged" ? `Drill accepted by ${handoff.acknowledgement_id}`
+            : "Drill alert queued · Awaiting station acknowledgement"}</p>
+          <Link to="/app/police-alert-drill">Open station drill receiver (test administrator)</Link>
+        </>}
+        {handoff && payload && !payload.drill && <>
           <p role="status">{handoff.status === "acknowledged"
             ? `Police acknowledgement recorded: ${handoff.acknowledgement_id}`
             : handoff.status === "unconfirmed" ? "Delivery unconfirmed. Call the verified station or 112."

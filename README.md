@@ -100,6 +100,8 @@ each environment.
 
 ## Community safety workflows
 
+- **Police alert drill** uses synthetic crash reports and a station receiver that plays an audible alert. It requires a separate test database. See the [police alert drill instructions](docs/PILOT_PLAN.md#7-simulate-an-audible-police-station-alert).
+
 - **Find Me and Confirmed Response** uses the private incident tracker. The incident pin, optional caller location and verified crew entrance are separate. Configure entrances with `CAMPUS_ACCESS_POINTS`. Dispatch sees overdue acknowledgements under **Dispatch follow-up**. Set `DISPATCH_BACKUP_DESKS` to a JSON map of participating organization names to approved backup desk email addresses to enable additional alerts during staffed coverage.
 - **Get Home Safely** is available to signed-in citizens from Women’s Safety and the citizen workspace. Enable `SAFETY_CHECK_IN_ENABLED`, configure SMTP and set `PUBLIC_URL` to the user-facing URL. The reservation worker also sends reminders and missed check-in emails. Location snapshots are optional. A contact link expires two hours after the deadline and closes early when the citizen checks in or cancels.
 - **Road hazards** accepts non-emergency reports at `/hazards` and gives the reporter a private status link. Administrators verify, group nearby reports and assign a participating organization. Its operators see assigned reports in the **Road hazards** workspace and can mark them fixed. Photos are visible to authorized staff.
