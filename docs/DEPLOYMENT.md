@@ -9,3 +9,9 @@ Use the isolated Compose setup in the [README](../README.md) for development. CI
 5. Record the staging checks in the [readiness tracker](PRODUCTION_READINESS.md) before enabling a supervised pilot on the intended deployment.
 
 If release checks fail, suspend new pilot intake and use the partner's phone or radio fallback for active cases. Roll back the web, API and workers together to the last verified compatible revision. Confirm schema compatibility first. For a database recovery, restore into an empty target, reconcile accepted cases with the operating desk, restore private evidence and validate sample records before reconnecting the application. The [readiness tracker](PRODUCTION_READINESS.md) records the native recovery commands, and the [pilot plan](PILOT_PLAN.md) covers operational handoffs.
+
+### Reports with a landmark and no confirmed pin
+
+For staffed pilot intake, set `DISPATCH_INTAKE_BACKUP_EMAIL` only after the operating partner designates a central triage desk. The central desk must be able to review the partner intake queue and establish location and coverage. Use the host's server environment settings and an approved SMTP service with TLS. Only supported categories can enter this review path. A report awaiting location review has no verified coverage. If the mailbox is absent, pilot callers submitting without a pin receive the emergency fallback promptly.
+
+The reservation worker sends overdue unclaimed location-review alerts to this mailbox. It can also use the mailbox for covered cases without a unique configured backup. Organization-specific backups can receive overdue alerts for cases their organization already owns after the primary desk goes offline. Email carries a case reference and a link to the staff workspace. During the drill, verify the backup desk takes human ownership and can use the independent phone or radio fallback.

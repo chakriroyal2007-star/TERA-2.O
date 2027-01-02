@@ -100,3 +100,24 @@ def test_reporter_can_distinguish_a_saved_report_assignment_and_crew_acceptance(
     response = responder.post(f"/api/v1/missions/{mission}/progress", json={"status": "acknowledged", "expected_status": "assigned"})
     assert response.status_code == 200, response.text
     assert client.get(tracking).json()["response_stage"] == "acknowledged"
+
+
+def test_verified_medical_case_without_an_active_crew_stays_in_dispatch_follow_up(client, staff, authenticated):
+    from app.models import IncidentStatusHistory
+
+    operator = authenticated("operator")
+    outsider = authenticated("outsider")
+    incident_id, _ = report(client, category="medical")
+    verify(operator, incident_id)
+    with SessionLocal.begin() as db:
+        verified = db.scalar(select(IncidentStatusHistory).where(
+            IncidentStatusHistory.incident_id == incident_id, IncidentStatusHistory.new_status == "verified",
+        ))
+        verified.created_at = now() - timedelta(minutes=15)
+        db.get(Incident, incident_id).intake_coverage = "covered"
+
+    alerts = "/api/v1/operations/acknowledgements"
+    assert any(row["kind"] == "awaiting_crew" and row["incident_id"] == incident_id for row in operator.get(alerts).json())
+    assert outsider.get(alerts).json() == []
+    dispatch(operator, incident_id, staff)
+    assert not any(row["kind"] == "awaiting_crew" for row in operator.get(alerts).json())

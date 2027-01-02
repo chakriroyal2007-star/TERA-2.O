@@ -1009,7 +1009,10 @@ def track(code: str, request: Request, response: Response, db=Depends(get_db)):
     config = settings()
     timestamp = now()
     intake_overdue = (
-        response_stage == "received" and i.intake_coverage == "covered"
+        response_stage == "received" and (
+            i.intake_coverage == "covered"
+            or (i.intake_coverage == "location_unknown" and config.pilot_dispatch_enforced and config.dispatch_intake_backup_email)
+        )
         and i.created_at <= timestamp - timedelta(minutes=config.dispatch_owner_acknowledgement_minutes)
     )
     crew_overdue = response_stage == "assigned" and db.scalar(select(Mission.id).where(
@@ -1529,8 +1532,35 @@ def dispatch_ownership_view(db, incident, user):
     }
 
 
+class ConfirmIncidentLocation(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    source: Literal["caller_confirmed", "verified_pickup_point"]
+
+
+def confirm_incident_location(db, incident, user, data: ConfirmIncidentLocation):
+    if incident.dispatch_owner_id != user.id or incident.organization_id != user.organization_id:
+        raise HTTPException(403, "Take ownership before confirming the incident location")
+    if (incident.status not in ("reported", "submitted", "pending_verification", "verified")
+            or incident.intake_coverage != "location_unknown"
+            or (incident.latitude is not None and incident.longitude is not None)):
+        raise HTTPException(409, "Only a case awaiting location review can receive a confirmed pin")
+    current = now()
+    if not any(
+        area.organization_id == incident.organization_id
+        and area_covers_incident(area, data.latitude, data.longitude, incident.category, current)
+        for area, _ in staffed_coverage_areas(db, current)
+    ):
+        raise HTTPException(409, "The confirmed location is outside this desk's staffed coverage. Use the agreed fallback.")
+    incident.latitude = data.latitude
+    incident.longitude = data.longitude
+    incident.intake_coverage = "covered"
+    record(db, "dispatch.location_confirmed", incident, user, source=data.source)
+
+
 class DispatchOwnershipChange(BaseModel):
-    action: Literal["request_handoff", "accept_handoff", "cancel_handoff", "supervisor_takeover", "log_fallback"]
+    action: Literal["request_handoff", "accept_handoff", "cancel_handoff", "supervisor_takeover", "log_fallback", "confirm_location"]
+    location: ConfirmIncidentLocation | None = None
     recipient_id: str | None = Field(default=None, max_length=36)
     reason: str = Field(default="", max_length=500)
     channel: Literal["supervisor", "emergency_control_room", "crew_phone_or_radio", "hospital_phone", "police_control_room"] | None = None
@@ -1541,7 +1571,11 @@ def change_dispatch_ownership(id: str, data: DispatchOwnershipChange, user=Depen
     incident = get_incident(db, id, user, True)
     require_dispatch_ownership_scope(incident, user)
     reason = data.reason.strip()
-    if data.action == "accept_handoff":
+    if data.action == "confirm_location":
+        if data.location is None:
+            raise HTTPException(422, "Provide a confirmed incident location")
+        confirm_incident_location(db, incident, user, data.location)
+    elif data.action == "accept_handoff":
         if incident.dispatch_owner_id == user.id:
             return dispatch_ownership_view(db, incident, user)
         if incident.dispatch_transfer_id != user.id:
@@ -2020,6 +2054,22 @@ def overdue_acknowledgements(user=Depends(roles(*OPS)), db=Depends(get_db)):
     unclaimed = select(Incident.id, Incident.case_id, Incident.created_at.label("since"),
                        func.coalesce(Organization.name, "Intake desk")).outerjoin(Organization).where(
         *active_cases, Incident.dispatch_owner_id.is_(None), Incident.created_at <= ownership_deadline,
+        Incident.intake_coverage.is_distinct_from("outside"),
+    )
+    last_verified = select(func.max(IncidentStatusHistory.created_at)).where(
+        IncidentStatusHistory.incident_id == Incident.id, IncidentStatusHistory.new_status == "verified",
+    ).scalar_subquery()
+    waiting_for_crew_since = func.coalesce(last_verified, Incident.created_at)
+    waiting_for_crew = select(Incident.id, Incident.case_id, waiting_for_crew_since.label("since"),
+                              func.coalesce(User.name, "Dispatch desk")).outerjoin(
+        User, User.id == Incident.dispatch_owner_id,
+    ).where(
+        *active_cases, Incident.status == "verified", Incident.category.in_(("medical", "road_collision")),
+        Incident.intake_coverage.is_distinct_from("outside"),
+        waiting_for_crew_since <= current_time - timedelta(minutes=config.crew_acknowledgement_minutes),
+        ~select(Mission.id).where(
+            Mission.incident_id == Incident.id, Mission.status.not_in(("cancelled", "completed")),
+        ).exists(),
     )
     handoff = select(Incident.id, Incident.case_id, Incident.dispatch_transfer_since.label("since"), User.name).join(
         User, User.id == Incident.dispatch_transfer_id,
@@ -2042,7 +2092,7 @@ def overdue_acknowledgements(user=Depends(roles(*OPS)), db=Depends(get_db)):
     ))
     for kind, query in (
         ("owner", unclaimed), ("owner_unavailable", unavailable_owner), ("incoming_handoff", incoming),
-        ("handoff", handoff), ("crew", crew), ("hospital", hospital), ("police", police),
+        ("handoff", handoff), ("awaiting_crew", waiting_for_crew), ("crew", crew), ("hospital", hospital), ("police", police),
     ):
         if user.role != "admin" and kind == "owner":
             query = query.where(or_(Incident.organization_id == user.organization_id, Incident.organization_id.is_(None)))
@@ -2684,8 +2734,14 @@ def public_submission_coverage(db, latitude, longitude, category):
     if intake == "report_only":
         return "outside"
     coverage = assess_intake_coverage(db, latitude, longitude, category)
-    if intake != "workflow_demo" and uses_public_intake_gate() and coverage == "outside":
-        raise HTTPException(409, "TERA has no confirmed staffed coverage for this location and emergency type. Call 112 for immediate help in India.")
+    if intake != "workflow_demo" and uses_public_intake_gate():
+        if coverage == "outside":
+            raise HTTPException(409, "TERA has no confirmed staffed coverage for this location and emergency type. Call 112 for immediate help in India.")
+        if coverage == "location_unknown" and (
+            not settings().dispatch_intake_backup_email
+            or not any(category in (area.supported_categories or []) for area, _ in staffed_coverage_areas(db, now()))
+        ):
+            raise HTTPException(409, "TERA cannot route this report without a confirmed incident location. Call 112 for immediate help in India.")
     return coverage
 
 

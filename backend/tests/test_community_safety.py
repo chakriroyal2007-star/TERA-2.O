@@ -141,3 +141,27 @@ def test_staffed_overdue_case_notifies_configured_backup_once(client, monkeypatc
     assert delivered[0][0] == "backup@example.com"
     assert "17.41" not in delivered[0][2]
     assert not dispatch_backup.process_backup_alert(lambda *args, **kwargs: delivered.append(args))
+
+
+def test_pilot_landmark_escalates_without_contacting_a_report_only_case(client, monkeypatch):
+    from app import dispatch_backup
+
+    landmark_id, _ = report(client)
+    outside_id, _ = report(client)
+    monkeypatch.setattr(settings(), "pilot_dispatch_enforced", True)
+    monkeypatch.setattr(settings(), "dispatch_intake_backup_email", "triage@example.com")
+    with SessionLocal.begin() as db:
+        for incident_id, coverage in ((landmark_id, "location_unknown"), (outside_id, "outside")):
+            incident = db.get(Incident, incident_id)
+            incident.latitude = incident.longitude = None
+            incident.created_at = now() - timedelta(minutes=15)
+            incident.intake_coverage = coverage
+
+    delivered = []
+    dispatch_backup.queue_backup_alerts()
+    assert dispatch_backup.process_backup_alert(lambda *args, **kwargs: delivered.append(args))
+    assert delivered[0][0] == "triage@example.com"
+    with SessionLocal() as db:
+        assert db.get(Incident, landmark_id).case_id in delivered[0][2]
+        assert db.get(Incident, outside_id).case_id not in delivered[0][2]
+    assert not dispatch_backup.process_backup_alert(lambda *args, **kwargs: delivered.append(args))

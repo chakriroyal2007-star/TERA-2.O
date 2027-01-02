@@ -1085,7 +1085,7 @@ export function OperatorControlRoom({ user }: { user: User }) {
 interface AcknowledgementAlert {
   incident_id: string;
   case_id: string;
-  kind: "owner" | "owner_unavailable" | "incoming_handoff" | "handoff" | "crew" | "hospital" | "police" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
+  kind: "owner" | "owner_unavailable" | "incoming_handoff" | "handoff" | "awaiting_crew" | "crew" | "hospital" | "police" | "reservation_expired" | "reservation_cancelled" | "gps_delayed";
   mission_id?: string;
   referral_id?: string;
   patient_name?: string | null;
@@ -1111,10 +1111,11 @@ function AcknowledgementAlerts() {
             <Link to={"/app/incidents/" + alert.incident_id}>{alert.case_id}</Link>
             {" · "}{alert.recipient}{alert.patient_name && ` · ${alert.patient_name}`}
             {" · "}{{
-              owner: "Case ownership overdue · backup desk follow-up",
+              owner: "Case ownership overdue · confirm who is taking the report",
               owner_unavailable: "Case owner unavailable",
               incoming_handoff: "Handoff awaiting your acceptance",
               handoff: "Handoff acceptance overdue",
+              awaiting_crew: "No active crew assignment · check fleet availability and use the agreed fallback",
               crew: "Crew confirmation overdue",
               hospital: "Hospital decision overdue",
               police: "Police acknowledgement pending · verify by phone if needed",

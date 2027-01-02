@@ -24,6 +24,17 @@ test("landing and reporting are accessible on desktop and mobile", async ({
   ).toBe(true);
 });
 
+test("report-only preview offers the emergency call before report intake", async ({ page }) => {
+  await page.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "report_only" } }));
+  await page.goto("/");
+  const hero = page.locator(".hero");
+  await expect(hero.getByText(/Emergency dispatch is unavailable/)).toBeVisible();
+  await expect(hero.locator(".hero-actions a").first()).toHaveAttribute("href", "tel:112");
+  await expect(hero.getByRole("link", { name: "Quick SOS" })).toHaveCount(0);
+  await page.goto("/report/sos");
+  await expect(page.getByRole("button", { name: "Save report", exact: true })).toBeVisible();
+});
+
 test("preview allows manual and Quick SOS drafts while intake is closed", async ({ page }) => {
   await page.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "preview" } }));
   for (const path of ["/report", "/report/manual", "/report/sos"]) {
@@ -85,6 +96,45 @@ test("Quick SOS restores an unconfirmed receipt after reloading with intake clos
   await expect(page.getByText("Case TERA-TEST-SOS")).toBeVisible();
   await expect(page.getByRole("link", { name: "Track this report" })).toHaveAttribute("href", "/track/TRK-synthetic");
   expect(submissions).toBe(1);
+});
+
+test("a saved SOS reference recovers a receipt in a fresh browser session", async ({ browser }) => {
+  const previous = await browser.newContext();
+  const fresh = await browser.newContext();
+  try {
+    const original = await previous.newPage();
+    let submittedKey = "";
+    await original.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "open" } }));
+    await original.route("**/api/v1/public/incidents", route => {
+      submittedKey = route.request().postDataJSON().idempotency_key;
+      return route.abort();
+    });
+    await original.goto("/report/sos");
+    await original.getByText("Recover a receipt after closing this tab", { exact: true }).click();
+    const reference = await original.getByLabel("Reference for this SOS").inputValue();
+    await original.getByLabel("Emergency address or landmark").fill("Synthetic entrance");
+    await original.getByLabel("What happened?").fill("Synthetic lost response.");
+    await original.getByRole("button", { name: "Send SOS report" }).click();
+    await expect(original.getByRole("button", { name: "Check last SOS receipt" })).toBeEnabled();
+    expect(reference).toBe(submittedKey);
+    await previous.close();
+
+    const reopened = await fresh.newPage();
+    await reopened.route("**/api/v1/public/intake-status", route => route.fulfill({ json: { state: "preview" } }));
+    await reopened.route("**/api/v1/public/incidents", () => { throw new Error("Receipt recovery submitted a new report"); });
+    await reopened.route("**/api/v1/public/incident-receipts", route => {
+      expect(route.request().postDataJSON()).toEqual({ idempotency_key: reference });
+      return route.fulfill({ json: { case_id: "TERA-TEST-SOS", tracking_code: "TRK-synthetic" } });
+    });
+    await reopened.goto("/report/sos");
+    await reopened.getByText("Recover a receipt after closing this tab", { exact: true }).click();
+    await reopened.getByLabel("Previously saved reference").fill(reference);
+    await reopened.getByRole("button", { name: "Check saved reference" }).click();
+    await expect(reopened.getByText("Case TERA-TEST-SOS")).toBeVisible();
+  } finally {
+    await previous.close();
+    await fresh.close();
+  }
 });
 
 test("public reporting persists across a page reload", async ({ page }) => {

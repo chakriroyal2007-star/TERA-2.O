@@ -251,11 +251,12 @@ export function Landing() {
               dispatch operators, rescue units, and emergency departments into one coordinated workflow.
             </p>
             <div className="hero-actions">
-              <Link className="primary bright" to="/report">
-                Start Emergency Report <ArrowUpRight size={19} />
+              {intake !== "workflow_demo" && <a className="primary bright" href="tel:112">Call 112</a>}
+              <Link className="secondary" to="/report">
+                {intake === "open" || intake === "workflow_demo" ? "Start emergency report" : "Open report form"} <ArrowUpRight size={19} />
               </Link>
-              <a className="secondary" href="tel:112">Call 112</a>
-              <Link className="text-link" to="/report/sos">Quick SOS</Link>
+              {(intake === "open" || intake === "workflow_demo") &&
+                <Link className="text-link" to="/report/sos">Quick SOS</Link>}
               <Link className="text-link" to="/track">
                 Track a Report <ArrowRight size={17} />
               </Link>

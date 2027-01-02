@@ -147,6 +147,27 @@ def test_open_intake_requires_worker_current_approval_and_desk(client, staff, au
     assert saved.status_code == 201
     assert saved.json()["intake_coverage"] == "covered"
 
+    landmark_report = {**REPORT, "latitude": None, "longitude": None, "idempotency_key": "pilot-landmark-report"}
+    assert client.post(INTAKE, json=landmark_report).status_code == 409
+    monkeypatch.setattr(config, "dispatch_intake_backup_email", "triage@example.com")
+    assert client.post(INTAKE, json={**landmark_report, "category": "fire"}).status_code == 409
+    landmark = client.post(INTAKE, json=landmark_report)
+    assert landmark.status_code == 201
+    assert landmark.json()["intake_coverage"] == "location_unknown"
+    case_path = f'/api/v1/incidents/{landmark.json()["id"]}'
+    pin = {"latitude": 13.63, "longitude": 79.42, "source": "caller_confirmed"}
+    ownership = case_path + "/dispatch-ownership"
+    location_change = {"action": "confirm_location", "location": pin}
+    assert operator.post(ownership, json=location_change).status_code == 403
+    assert operator.post(case_path + "/acknowledge").status_code == 200
+    assert operator.post(ownership, json={**location_change, "location": {**pin, "latitude": 19}}).status_code == 409
+    assert operator.post(ownership, json=location_change).status_code == 200
+    assert operator.post(ownership, json=location_change).status_code == 409
+    detail = operator.get(case_path).json()
+    assert detail["latitude"] == pin["latitude"]
+    assert detail["intake_coverage"] == "covered"
+    assert any(event["kind"] == "dispatch.location_confirmed" for event in detail["events"])
+
     with SessionLocal() as db:
         duty = db.scalar(select(OperatorDeskDuty).join(Session, Session.family_id == OperatorDeskDuty.session_family_id))
         duty.expires_at = start - timedelta(seconds=1)

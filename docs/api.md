@@ -127,3 +127,20 @@ Citizen tracking response includes public routing transparency without exposing 
 - `eta_seconds`: Raw duration in seconds.
 - `distance_meters`: Driving or straight-line distance.
 - `route_polyline`: Route coordinates for live visual tracking.
+
+### Confirm a landmark-only incident location
+
+The case owner can submit `POST /api/v1/incidents/{id}/dispatch-ownership` with:
+
+```json
+{
+  "action": "confirm_location",
+  "location": {
+    "latitude": 13.63,
+    "longitude": 79.42,
+    "source": "caller_confirmed"
+  }
+}
+```
+
+Use `verified_pickup_point` when the desk has verified the pickup point independently. The operation checks current staffed coverage for the case owner's organization and incident category. It fills an unknown incident pin once and records the confirmation in the case history. The operator still verifies the case and assigns the crew through the existing dispatch flow. If coverage cannot be confirmed, follow the partner's fallback procedure.

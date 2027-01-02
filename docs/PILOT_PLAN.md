@@ -60,3 +60,27 @@ Week 1: Infrastructure & Training ──► Week 2: Shadow Dispatch ──► We
 2. Agree on when to suspend TERA intake or assignments and follow the established dispatch procedure. Rehearse the decision with a missed alert, lost connectivity, a failed restoration, and unavailable coverage.
 3. Record the approved data access and retention rules for recordings, patient records, contacts, location and audit history. Validate the rules on the actual deployment. The platform and privacy leads sign off on the evidence before using real case data.
 
+
+## 5. Release acceptance record
+
+Complete one record per service area and deployment before enabling dispatch. The operating lead records the people, decisions, and evidence references in the partner's restricted workspace. Use synthetic reports for pre-launch drills.
+
+| Sign-off | Evidence to record |
+| --- | --- |
+| Operating lead | Written authority, coverage map, supported categories and hours, targets for acknowledgement and crew assignment, on-duty and backup supervisors, and who can suspend intake. |
+| Dispatch and fleet leads | Primary and alternate fleet duty contacts, vehicles and equipment, verified pickup entrances, and the agreed procedure when nobody acknowledges, no crew is available, or the desk loses connectivity. |
+| Hospital leads | Primary and alternate receiving departments with verified capabilities, current capacity procedures, duty contacts, and referral, diversion and handover acknowledgement targets. |
+| Platform lead | Release and migration revision, worker monitoring, alert routing, provider delivery on signed physical devices, staging load results, independent communications fallback, and a timed restoration of records and private evidence. |
+| Clinical, privacy and security leads | Approved languages and guidance, access and retention rules, device and accessibility checks, and any unresolved findings and their disposition. |
+| Agency leads, for each additional service | Jurisdiction, duty desk, handoff agreement and a drill with an acknowledgement from the receiving agency. |
+
+Record the observed timestamps, responsible person, fallback outcome and pass/fail decision for these drills:
+
+- **Normal response:** Submit a synthetic report, acknowledge it as a named operator, dispatch a crew, confirm pickup, transfer to the receiving team and close the case. Reconcile each milestone with the case record.
+- **Landmark only:** Deny GPS permission and submit a supported case. Confirm the desk can establish coverage from the landmark. If the central triage mailbox is enabled, leave the case unclaimed for the acknowledgement interval and confirm a human takes over after the alert. Exercise the rejection path with the mailbox disabled.
+- **No crew and shift loss:** Decline the only assignment and take the primary desk offline. Confirm the outstanding case remains visible, call the agreed alternate, and record who accepts. Confirm the public tracker never shows an accepted crew until a crew accepts.
+- **Hospital diversion:** Expire or cancel the original reservation during a synthetic transport. Confirm dispatch and the crew use the agreed alternate and the receiving team confirms handover for each patient.
+- **Connectivity and provider failure:** Lose the response to an SOS submission, recover its receipt, then cut off web access entirely and exercise the independent channel. Test alert receipt with devices locked and test a failed push or email delivery.
+- **Recovery and peak load:** Restore the database and private evidence into an isolated environment, verify case and attachment access, and exercise the agreed load with the worker, polling and realtime delivery active.
+
+The pilot lead records the release decision and owner for each failed drill. Keep real intake closed until the designated operating, clinical, privacy, security and platform leads approve the evidence.

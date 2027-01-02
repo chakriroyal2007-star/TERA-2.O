@@ -1,5 +1,13 @@
 # TERA production readiness
 
+## 2027-01-02 dispatch and receipt safeguards
+
+The public landing page prioritizes the emergency number and identifies report-only mode. A caller can voluntarily save a private Quick SOS reference and use it in a new browser session to recover an existing receipt, even with intake closed. TERA sends no new report during the lookup.
+
+A staffed pilot can enable a central intake mailbox for overdue landmark-only reports in supported categories. A case owner can confirm the pin after checking the location with the caller or against a verified pickup point. The API checks the organization's current coverage before recording the location. Dispatch follow-up includes overdue verified medical and road-collision cases with no active crew assignment. Mail submission and a dashboard alert still require a human to take responsibility.
+
+The [pilot acceptance record](PILOT_PLAN.md#5-release-acceptance-record) covers the remaining field evidence, operating approvals, provider delivery and recovery drills. Use the [deployment instructions](DEPLOYMENT.md#reports-with-a-landmark-and-no-confirmed-pin) to configure the optional mailbox after approval.
+
 ## 2027-01-01 delivery status
 
 | Scope | Priority | Status | Evidence and pilot acceptance | Owner |

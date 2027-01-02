@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     referral_acknowledgement_minutes: int = Field(default=5, ge=1, le=120)
     backup_status_dir: str = ""
     backup_max_age_hours: int = Field(default=24, ge=1, le=720)
+    dispatch_intake_backup_email: EmailStr | None = None
     dispatch_backup_desks: dict[str, EmailStr] | None = None
     safety_check_in_enabled: bool = False
     responder_email_notifications: bool = False
@@ -171,6 +172,7 @@ def settings():
         s.redis_url = "redis://127.0.0.1:1/0"
         s.smtp_host = ""
         s.dispatch_backup_desks = None
+        s.dispatch_intake_backup_email = None
         s.responder_email_notifications = False
         s.responder_push_notifications = False
         s.safety_check_in_enabled = False
@@ -185,7 +187,7 @@ def settings():
     if s.demo_mode and (s.environment != "development" or not s.database_url.rsplit("/", 1)[-1].endswith("_demo")):
         raise ConfigurationError("Demo mode requires development and a dedicated *_demo database")
     if s.environment == "production":
-        if (s.safety_check_in_enabled or s.dispatch_backup_desks) and (not s.smtp_host or not s.smtp_tls or not s.public_url.startswith("https://")):
+        if (s.safety_check_in_enabled or s.dispatch_backup_desks or s.dispatch_intake_backup_email) and (not s.smtp_host or not s.smtp_tls or not s.public_url.startswith("https://")):
             raise ConfigurationError("Safety check-ins and backup desk email require SMTP TLS and an HTTPS public URL in production")
         if s.responder_email_notifications and (not s.smtp_host or not s.smtp_tls):
             raise ConfigurationError("Responder notification email requires an SMTP host and TLS in production")

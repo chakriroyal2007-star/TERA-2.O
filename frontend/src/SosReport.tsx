@@ -23,6 +23,7 @@ export function SosReport() {
   const intakeOpen = acceptsPublicReports(intake);
   const [pendingKey, setPendingKey] = useState(readPendingReceipt);
   const [key, setKey] = useState(() => pendingKey ?? requestId());
+  const [savedReference, setSavedReference] = useState("");
   const [reportingFor, setReportingFor] = useState<ReportingFor>();
   const [category, setCategory] = useState("other");
   const [address, setAddress] = useState("");
@@ -91,8 +92,10 @@ export function SosReport() {
     onSuccess: clearPendingReceipt,
   });
   const recovery = useMutation({
-    mutationFn: () => recoverEmergencyReceipt<Receipt>(key),
-    onSuccess: clearPendingReceipt,
+    mutationFn: (reference: string) => recoverEmergencyReceipt<Receipt>(reference),
+    onSuccess: (_receipt, reference) => {
+      if (reference === pendingKey) clearPendingReceipt();
+    },
   });
   const receipt = submission.data ?? recovery.data;
   const busy = submission.isPending || recovery.isPending;
@@ -174,11 +177,11 @@ export function SosReport() {
                   <p role="status">Receipt for the last SOS is unconfirmed. Check before resending. To retry, enter the same report details.</p>
                   <button type="button" className="secondary" disabled={busy} onClick={() => {
                     submission.reset();
-                    recovery.mutate();
+                    recovery.mutate(pendingKey);
                   }}>
                     {recovery.isPending ? "Checking SOS receipt…" : "Check last SOS receipt"}
                   </button>
-                  <ErrorBox error={recovery.error} />
+
                   <button type="button" className="secondary" disabled={busy} onClick={() => {
                     if (!window.confirm("Starting a different SOS clears receipt recovery for the last attempt in this tab. Continue?")) return;
                     clearPendingReceipt();
@@ -201,8 +204,26 @@ export function SosReport() {
               )}
               {!intakeOpen && <p>You can edit this draft. Sending requires TERA intake to be available.</p>}
               <button className="primary" disabled={!intakeOpen || busy || address.trim().length < 3 || description.trim().length < 10}>
-                {submission.isPending ? "Sending SOS…" : "Send SOS report"}
+                {submission.isPending ? "Sending SOS…" : intake === "report_only" ? "Save report" : "Send SOS report"}
               </button>
+              <details>
+                <summary>Recover a receipt after closing this tab</summary>
+                <p>Save this private reference before sending if you need to check the receipt later. Anyone with the reference can access the receipt.</p>
+                <label>Reference for this SOS<input readOnly value={key} /></label>
+                <label>Previously saved reference
+                  <input value={savedReference} maxLength={36}
+                    onChange={(event) => setSavedReference(event.target.value)} autoComplete="off" spellCheck={false} />
+                </label>
+                <button type="button" className="secondary"
+                  disabled={busy || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(savedReference.trim())}
+                  onClick={() => {
+                    submission.reset();
+                    recovery.mutate(savedReference.trim().toLowerCase());
+                  }}>
+                  Check saved reference
+                </button>
+              </details>
+              <ErrorBox error={recovery.error} />
               <Link to="/report/manual">Open the full report form</Link>
             </form>
           )}

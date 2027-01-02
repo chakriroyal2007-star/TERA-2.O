@@ -11,6 +11,42 @@ const fallbackChannels = [
   ["police_control_room", "Police control room"],
 ];
 
+function ConfirmLocation({ incidentId }: { incidentId: string }) {
+  const save = useMutation({
+    mutationFn: (data: { latitude: number; longitude: number; source: string }) =>
+      api(`/incidents/${incidentId}/dispatch-ownership`, "POST", { action: "confirm_location", location: data }),
+    onSuccess: () => Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["incident"] }),
+      queryClient.invalidateQueries({ queryKey: ["incidents"] }),
+      queryClient.invalidateQueries({ queryKey: ["acknowledgement-alerts"] }),
+    ]),
+  });
+  return (
+    <form className="stack" onSubmit={(event) => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget);
+      save.mutate({
+        latitude: Number(form.get("latitude")),
+        longitude: Number(form.get("longitude")),
+        source: String(form.get("source")),
+      });
+    }}>
+      <p>Confirm the incident pin with the caller or an approved pickup point.</p>
+      <label>Latitude<input name="latitude" type="number" min="-90" max="90" step="any" required /></label>
+      <label>Longitude<input name="longitude" type="number" min="-180" max="180" step="any" required /></label>
+      <label>Confirmation source
+        <select name="source" defaultValue="" required>
+          <option value="" disabled>Select source</option>
+          <option value="caller_confirmed">Confirmed with caller</option>
+          <option value="verified_pickup_point">Verified pickup point</option>
+        </select>
+      </label>
+      <button type="submit" className="secondary" disabled={save.isPending}>Confirm incident pin</button>
+      <ErrorBox error={save.error} />
+    </form>
+  );
+}
+
 export function DispatchOwnershipPanel({ incident, user }: { incident: Incident; user: User }) {
   const [recipient, setRecipient] = useState("");
   const [channel, setChannel] = useState("");
@@ -48,6 +84,9 @@ export function DispatchOwnershipPanel({ incident, user }: { incident: Incident;
         <p role="status">Awaiting handoff acceptance from <strong>{ownership.handoff_recipient.name}</strong>. The current owner stays responsible.</p>
       )}
       <ErrorBox error={update.error} />
+      {canAct && ownCase && incident.intake_coverage === "location_unknown" &&
+        ["reported", "submitted", "pending_verification", "verified"].includes(incident.status) &&
+        <ConfirmLocation key={incident.id} incidentId={incident.id} />}
       {canAct && !ownership.owner && (
         <button type="button" className="primary" disabled={update.isPending} onClick={() => update.mutate({ action: "claim" })}>
           Acknowledge and take ownership

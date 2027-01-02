@@ -18,17 +18,25 @@ MAX_ATTEMPTS = 4
 
 def backup_recipient(db, incident):
     if (not incident or incident.status in DISPATCH_TERMINAL_STATES or (incident.case_id or "").startswith("DEMO-")
-            or incident.intake_coverage != "covered" or incident.latitude is None or incident.longitude is None):
+            or incident.intake_coverage not in ("covered", "location_unknown")):
         return None
-    desks = settings().dispatch_backup_desks or {}
-    staffed = staffed_coverage_organizations(db, incident.latitude, incident.longitude, incident.category)
+    config = settings()
+    central_desk = config.dispatch_intake_backup_email if config.pilot_dispatch_enforced else None
+    if incident.intake_coverage == "location_unknown":
+        return central_desk
+
+    desks = config.dispatch_backup_desks or {}
     if incident.organization_id:
+        # The case is already assigned to an organization. Its backup still owns
+        # the response if the primary desk stops checking in.
         organization = db.get(Organization, incident.organization_id)
-        if organization and organization.name in staffed:
-            return desks.get(organization.name)
-    elif len(staffed) == 1:
-        return desks.get(staffed[0])
-    return None
+        return (desks.get(organization.name) if organization else None) or central_desk
+    if incident.latitude is None or incident.longitude is None:
+        return central_desk
+    staffed = staffed_coverage_organizations(db, incident.latitude, incident.longitude, incident.category)
+    if len(staffed) == 1:
+        return desks.get(staffed[0]) or central_desk
+    return central_desk
 
 
 def enqueue(db, incident_id, trigger):
@@ -44,15 +52,18 @@ def enqueue(db, incident_id, trigger):
 
 def queue_backup_alerts():
     config = settings()
-    if config.demo_mode or not config.dispatch_backup_desks:
+    if config.demo_mode or config.hosted_workflow_demo or not (config.dispatch_backup_desks or config.dispatch_intake_backup_email):
         return
     current = now()
     acknowledgement_due = current - timedelta(minutes=config.dispatch_owner_acknowledgement_minutes)
     crew_due = current - timedelta(minutes=config.crew_acknowledgement_minutes)
+    intake_coverages = ["covered"]
+    if config.pilot_dispatch_enforced and config.dispatch_intake_backup_email:
+        intake_coverages.append("location_unknown")
     with SessionLocal.begin() as db:
         intake = db.scalars(select(Incident).where(
             Incident.status.in_(("reported", "submitted", "pending_verification")),
-            Incident.intake_coverage == "covered", Incident.dispatch_owner_id.is_(None),
+            Incident.intake_coverage.in_(intake_coverages), Incident.dispatch_owner_id.is_(None),
             Incident.created_at.between(current - timedelta(hours=2), acknowledgement_due),
             ~exists(select(DispatchBackupAlert.id).where(
                 DispatchBackupAlert.incident_id == Incident.id, DispatchBackupAlert.trigger == INTAKE,
@@ -78,7 +89,7 @@ def queue_backup_alerts():
 
 def process_backup_alert(sender=send_email):
     config = settings()
-    if config.demo_mode or not config.dispatch_backup_desks:
+    if config.demo_mode or config.hosted_workflow_demo or not (config.dispatch_backup_desks or config.dispatch_intake_backup_email):
         return False
     with SessionLocal.begin() as db:
         current = now()
